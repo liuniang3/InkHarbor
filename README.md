@@ -6,7 +6,7 @@
 
 1. 先安装并配置官方 Claude Code，确认原版 CLI 可以工作。可使用官方登录、自定义 HTTPS 兼容端点、受 CLI 支持的云平台，或自己的本机代理。无需在墨港中输入模型 Key。
 2. 从 [GitHub Releases](https://github.com/liuniang3/InkHarbor/releases/latest) 下载 Windows 便携包，完整解压到可写目录，双击 **`InkHarbor.exe`**。不必安装 Python 或 Node.js。
-3. 点「连接与设置」查看当前 CLI 连接。使用 CC Switch 时，选择任意可用的 Claude 配置，关闭自动故障转移后重新检测；未用 CC Switch 则无需安装它。能识别配置不等于账号或余额已验证，发送才会交给 CLI 并可能计费。
+3. 输入框下方会显示当前 CLI 连接；点它或「连接与设置」可核对详情。使用 CC Switch 时，选择任意可用的 Claude 配置，关闭自动故障转移后重新检测；未用 CC Switch 则无需安装它。能识别配置不等于账号或余额已验证，发送才会交给 CLI 并可能计费。
 
 ## 聊天、项目与隐私
 

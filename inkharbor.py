@@ -263,6 +263,17 @@ def main():
                 time.sleep(0.2)
         else:
             raise RuntimeError("另一个工作台正在启动，请稍后再试。")
+        if info.get("app") != "InkHarbor" and root.name == "PingDesk":
+            if WIN and not args.no_browser:
+                import ctypes
+
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    "请先在旧工作台中点击「连接与设置 → 退出工作台」，再打开墨港。已有历史不会改变。",
+                    "墨港 InkHarbor",
+                    0x40,
+                )
+            return 1
         if not args.no_browser:
             webbrowser.open(url(info))
         return
@@ -274,7 +285,7 @@ def main():
         server.updater = Updater(root, launch_args)
         server.token = secrets.token_urlsafe(36)
         server.touched = time.monotonic()
-        info = {"port": server.server_port, "key": server.token}
+        info = {"port": server.server_port, "key": server.token, "app": "InkHarbor"}
         temp = root / "instance.tmp"
         temp.write_text(json.dumps(info), "ascii")
         if not WIN:

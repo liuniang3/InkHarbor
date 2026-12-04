@@ -1144,7 +1144,7 @@ function App() {
                     另一个对话正在生成 · 查看
                   </button>
                 ) : (
-                  "通过本机 Claude Code 发送"
+                  <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接">Claude Code · {health?.ready ? health.route : "连接待设置"}</button>
                 )}
               </span>
               <span>Enter 发送 · Shift + Enter 换行</span>
@@ -1332,7 +1332,7 @@ function App() {
               普通对话不开放文件工具；选择项目后仅开放 Claude Code
               的读取与查找工具，不提供终端、修改文件或
               MCP。历史保存在本机；删除工作台记录不会删除 Claude Code
-              自己的会话文件。工作台不会读取飞书看板授权或替你切换账号。
+              自己的会话文件。工作台不保存供应商密钥，也不会替你切换账号。
             </p>
             <a
               className="localnotice"

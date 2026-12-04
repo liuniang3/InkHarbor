@@ -33,6 +33,11 @@ def test_browser_workflows(tmp_path):
                 pg.get_by_role("heading", name="今天，想从哪里开始？")
             ).to_be_visible()
             expect(pg.get_by_role("button", name="CLI 已就绪")).to_be_visible()
+            route_hint = pg.get_by_role("button", name="查看当前 CLI 连接", exact=True)
+            expect(route_hint).to_contain_text("示例供应商")
+            route_hint.click()
+            expect(pg.get_by_role("dialog", name="连接与设置")).to_be_visible()
+            pg.get_by_role("button", name="关闭弹窗").click()
             assert "#key=" not in pg.url
             screenshots = os.getenv("INKHARBOR_QA_DIR")
             if screenshots:
