@@ -97,12 +97,22 @@ def main():
         api("preferences", "PATCH", {"lastProject": pid, "defaultEffort": "high"})
         texts = ["升级验收：保留此记录", "此为本地夹具，不是实时模型回复"]
         now = int(time.time() * 1000)
+        # Seed a reference as plain text in the unmodified older app. Its stable IDs
+        # must still open the original row after this real signed EXE replacement.
+        ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+        citing = api("chats", "POST", {"project": pid})["id"]
+        api("chats/" + citing, "PATCH", {"title": "升级前保存的内部引用"})
+        link = f"inkharbor://chat/{cid}/message/{ids[1]}"
         with sqlite3.connect(data / "history.sqlite3") as db:
-            for role, text in zip(("user", "assistant"), texts):
+            for mid, role, text in zip(ids, ("user", "assistant"), texts):
                 db.execute(
                     "insert into messages(id,chat,role,text,files,state,note,created) values(?,?,?,?,?,?,?,?)",
-                    (str(uuid.uuid4()), cid, role, text, "[]", "done", "", now),
+                    (mid, cid, role, text, "[]", "done", "", now),
                 )
+            db.execute(
+                "insert into messages(id,chat,role,text,files,state,note,created) values(?,?,'user',?,'[]','done','',?)",
+                (str(uuid.uuid4()), citing, link, now),
+            )
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True)
             pg = browser.new_page(
@@ -147,6 +157,16 @@ def main():
                 locale="zh-CN", viewport={"width": 1280, "height": 855}
             )
             pg2.goto(origin + "/#key=" + new["key"])
+            pg2.get_by_role("navigation", name="对话记录").get_by_role(
+                "button", name="升级前保存的内部引用", exact=True
+            ).click()
+            pg2.locator(".messageRef").click()
+            expect(pg2.locator(".refTarget")).to_have_attribute(
+                "data-message-id", ids[1]
+            )
+            expect(pg2.locator(".refTarget")).to_contain_text(texts[1])
+            pg2.get_by_role("button", name="返回引用处", exact=True).click()
+            expect(pg2.locator(".crumb b")).to_have_text("升级前保存的内部引用")
             pg2.get_by_role("button", name="连接与设置", exact=True).click()
             pg2.get_by_role("button", name="检查更新", exact=True).click()
             expect(
@@ -165,6 +185,7 @@ def main():
             restarted=True,
             projectAndHistoryPreserved=True,
             preferencesPreserved=True,
+            savedMessageReferenceResolved=True,
             stagingCleaned=True,
             subsequentCheck="up-to-date",
         )

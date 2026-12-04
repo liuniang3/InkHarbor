@@ -7,7 +7,7 @@
 3. 运行 `python -m pytest -q tests`。以 `INKHARBOR_TEST_EXE` 指向新 EXE，再运行同套回归。测试依赖有 pytest、playwright、psutil、cryptography（仅测试动态生成无关的签名夹具）。不应为发更新而读取或调用用户模型账号。
 4. `./scripts/release-sign.ps1 -ReleaseDirectory <包含InkHarbor.exe的目录>` 生成 `update.json` 与原始 64 字节 `update.sig`。私钥只在原机器的 Windows CNG 当前用户密钥库中，设为不可导出；脚本比较已提交的公钥并在不匹配时拒绝签名。没有 `.pem` 或其他私钥文件可供上传。新终端不要重新初始化来替代已有密钥。
 5. 生成便携包：`python scripts/package-release.py <发布目录>`，它会重新验签、验证哈希并只打包白名单内容。在**干净目录**核对 `PUBLISH_FILES.txt`，运行密钥扫描；用 `git ls-files` 人工复核清单。扫描并检查实际发布包，不要打包工作区、构建日志、个人指引、聊天记录、`.env`、CC Switch/Claude 配置或 GitHub 登录文件。
-6. 确认 Git 只包含发布所用的干净源码，提交到 `main`，创建相同版本标签（如 `v1.3.1`）并推送。生成候选草稿：`./scripts/release-publish.ps1 -Directory <发布目录>`。然后到 GitHub 检查草稿，或执行 `gh release edit v1.3.1 -R liuniang3/InkHarbor --draft=false --latest` 完成晋升。以实际版本号替换示例。脚本拒绝将已存在的标签资产覆盖。不要修改或替换已发布版本，应以更高版本更正。
+6. 确认 Git 只包含发布所用的干净源码，提交到 `main`，创建相同版本标签（如 `v1.4.0`）并推送。生成候选草稿：`./scripts/release-publish.ps1 -Directory <发布目录>`。然后到 GitHub 检查草稿，或执行 `gh release edit v1.4.0 -R liuniang3/InkHarbor --draft=false --latest` 完成晋升。以实际版本号替换示例。脚本拒绝将已存在的标签资产覆盖。不要修改或替换已发布版本，应以更高版本更正。
 7. 使用带读权限的账户，在「软件更新」检查一次；条件允许时，在临时复制的旧版上点安装，并验证重启后的版本号与 `history.sqlite3` 中的已保存记录。升级不会修改 CLI/CC Switch。记录核对的版本、返回码和哈希；不要记录凭据。
 
 ## 签名根与恢复

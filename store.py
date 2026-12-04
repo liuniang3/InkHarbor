@@ -3,6 +3,7 @@
 import os
 import json, sqlite3, threading, time, uuid
 from engine import Problem
+from references import LINKS
 
 
 def uid():
@@ -29,6 +30,8 @@ class Store:
             self.db.execute(
                 "create table if not exists prefs (key text primary key, val text)"
             )
+            if "quotes" not in {r[1] for r in self.db.execute("pragma table_info(messages)")}:
+                self.db.execute("ALTER TABLE messages ADD COLUMN quotes TEXT NOT NULL DEFAULT '[]'")
             columns = {r[1] for r in self.db.execute("pragma table_info(chats)")}
             if "route_key" not in columns:
                 self.db.execute("ALTER TABLE chats ADD COLUMN route_key TEXT")
@@ -133,15 +136,29 @@ class Store:
             r.pop("route_key", None)
             r["messages"] = []
             for m in self.db.execute(
-                "select id,role,text,files,state,note,created from messages where chat=? order by seq",
+                "select id,role,text,files,state,note,created,quotes from messages where chat=? order by seq",
                 (cid,),
             ):
                 d = dict(m)
                 d["files"] = json.loads(d["files"])
+                d["quotes"] = json.loads(d["quotes"])
                 r["messages"].append(d)
             return r
 
-    def begin(self, cid, text, names, model, effort="auto", route=None):
+    def reference(self, cid, mid):
+        with self.lock:
+            r = self.db.execute(
+                "select m.id,m.role,m.text,m.state,c.title from messages m join chats c on c.id=m.chat where m.chat=? and m.id=?",
+                (cid, mid),
+            ).fetchone()
+            if not r:
+                raise Problem("找不到引用的消息。原会话可能已删除，或不在这份本机历史中。", 404)
+            if r["state"] == "running" or not r["text"].strip():
+                raise Problem("这条消息还没有可以引用的稳定正文。", 409)
+            return {"id": r["id"], "title": r["title"], "role": r["role"],
+                    "text": r["text"].replace("\r\n", "\n").replace("\r", "\n")}
+
+    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=()):
         mid = uid()
         stamp = now()
         with self.lock, self.db:
@@ -154,13 +171,13 @@ class Store:
                 ).fetchone()
                 and title == "新对话"
             ):
-                title = " ".join(text.split())[:28]
+                title = " ".join(LINKS.sub("引用消息", text).split())[:28]
             self.db.execute(
                 "update chats set updated=?,title=?,model=?,effort=?,route_key=COALESCE(route_key,?) where id=?",
                 (stamp, title, model, effort, route, cid),
             )
             self.db.executemany(
-                "insert into messages(id,chat,role,text,files,state,note,created) values(?,?,?,?,?,?,?,?)",
+                "insert into messages(id,chat,role,text,files,state,note,created,quotes) values(?,?,?,?,?,?,?,?,?)",
                 [
                     (
                         uid(),
@@ -171,8 +188,9 @@ class Store:
                         "done",
                         "",
                         stamp,
+                        json.dumps(quotes),
                     ),
-                    (mid, cid, "assistant", "", "[]", "running", "", stamp),
+                    (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]"),
                 ],
             )
         return mid, native or uid(), bool(native)

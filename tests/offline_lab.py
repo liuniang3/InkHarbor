@@ -110,6 +110,13 @@ class Mock(BaseHTTPRequestHandler):
                 if self.server.calls[-1]["prior_marker"]
                 else "没有见过这个标记。"
             )
+        elif "CHECK_LOCAL_REFERENCE" in last:
+            if "inkharbor://chat/" in last or "NEVER_INCLUDE_" in last:
+                txt = "引用验收：发送了不应发送的内容。"
+            elif "唯一允许的引文" in last:
+                txt = "引用验收：仅收到选定原文。"
+            else:
+                txt = "引用验收：只有定位标记。"
         elif "FILE_MARKER" in last:
             txt = "材料摘要：南山样本。" if "南山样本" in last else "未收到材料。"
         elif "SLOW_REQUEST" in last:
@@ -330,11 +337,21 @@ class Lab:
         )
         mark = self.data / "instance.json"
         end = time.monotonic() + 40
-        while not mark.exists() and time.monotonic() < end:
+        # A forced fixture shutdown can leave an old instance marker behind. Wait
+        # for this particular launch; never attach a new browser to the stale port.
+        previous = getattr(self, "key", None)
+        while time.monotonic() < end:
             if self.proc.poll() is not None:
                 raise RuntimeError("launcher exited")
+            try:
+                info = json.loads(mark.read_text())
+                if info.get("key") and info["key"] != previous:
+                    break
+            except (OSError, ValueError):
+                pass
             time.sleep(0.1)
-        info = json.loads(mark.read_text())
+        else:
+            raise RuntimeError("fresh fixture instance did not become ready")
         self.origin = "http://127.0.0.1:" + str(info["port"])
         self.key = info["key"]
 

@@ -85,6 +85,7 @@ def test_browser_workflows(tmp_path):
                     "buffer": "南山样本".encode(),
                 }
             )
+            expect(pg.get_by_role("button", name="移除 资料.md")).to_be_visible()
             pg.get_by_label("模型", exact=True).select_option("sonnet")
             box.fill("FILE_MARKER")
             box.press("Enter")

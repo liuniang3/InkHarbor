@@ -1407,3 +1407,21 @@ dialog::backdrop {
 .englishBrand{font-size:.66em;letter-spacing:-.45px;font-weight:630}
 
 .routeHint{display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:min(360px,48vw);font:inherit;background:none;border:0;padding:0;color:inherit;cursor:pointer}.routeHint:hover,.routeHint:focus-visible{color:#245744;text-decoration:underline}
+
+/* Internal references are local buttons, not navigable external protocol URLs. */
+.msgActions, .targetTag, .draftRef, .draftRef > span, .refNav, .refNav > span, .refNav button { display:flex; align-items:center; gap:7px }
+.msgActions { gap:16px; flex-wrap:wrap }
+.messageRef { display:inline; padding:0 4px; margin:0 1px; border-radius:4px; background:#e3ede3; color:#285a45; font:inherit; font-weight:550; text-decoration:underline; text-underline-offset:3px; text-align:left; overflow-wrap:anywhere }
+.messageRef svg { vertical-align:-2px; margin-right:4px }
+.refTarget { outline:2px solid #73977b; outline-offset:5px; border-radius:6px; scroll-margin-block:14px }
+.targetTag { font-size:11px; color:#365c43; background:#e5eee1; border-radius:4px; padding:1px 5px }
+.refNav { padding:5px max(16px, calc((100% - 850px) / 2)); background:#ecf2e9; border-bottom:1px solid var(--line); justify-content:space-between; color:#385940; font-size:12px }
+.refNav button, .draftRef button { color:var(--green); font-weight:600; white-space:nowrap; padding:3px 5px; border-radius:4px; text-decoration:underline; text-underline-offset:3px }
+.draftRefs { margin:7px 10px 1px; padding:5px 9px; border-left:2px solid #8ca991; background:#f2f6ee; max-height:min(19vh,132px); overflow:auto; border-radius:3px }
+.draftRefs small, .quoteCount, .quoteReceipt { color:#53675b; font-size:11px }
+.draftRef { gap:5px; font-size:12px; flex-wrap:wrap }
+.draftRef > span { display:block; min-width:0; flex:1 1 80px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.draftRef > span svg { vertical-align:-2px }
+.quoteText, .manualRef { width:100%; box-sizing:border-box; border:1px solid var(--line); border-radius:7px; padding:8px; background:#fafbf7; color:var(--ink) }
+.quoteText { height:min(32vh,240px); resize:vertical; font-size:14px; line-height:1.65 }
+.quoteReceipt { display:block; margin-top:5px }

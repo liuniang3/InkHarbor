@@ -141,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.body()
                     d.remove(cid)
                     return self.reply(200, {"ok": True})
+            m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID, p)
+            if m and method == "GET":
+                return self.reply(200, d.store.reference(m[1], m[2]))
             m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
             if m and method == "POST":
                 return self.reply(202, {"run": d.submit(m[1], self.body())})

@@ -25,6 +25,8 @@ import {
   FolderOpen,
   History,
   Layers,
+  Link2,
+  Undo2,
   LoaderCircle,
   Menu,
   MessageSquare,
@@ -42,6 +44,7 @@ import {
   Waypoints,
   X,
 } from "lucide-react";
+import { uriFor, parseRef, refParts, draftRefs, refUrlTransform, remarkMessageRefs, RefButton, QuotePreview } from "./references.jsx";
 import "./style.css";
 const hash = new URLSearchParams(location.hash.slice(1));
 if (hash.has("key")) {
@@ -95,7 +98,7 @@ const samples = [
     prompt: "请和我一起梳理这件事，把它拆成可以执行的步骤：",
   },
 ];
-const EMPTY = { text: "", files: [], model: "default", effort: "auto" };
+const EMPTY = { text: "", files: [], quotes: {}, model: "default", effort: "auto" };
 const effortNames = {
   auto: "自动",
   low: "低",
@@ -193,9 +196,19 @@ const convert = (m) => ({
   role: m.role,
   content: m.text || "",
   createdAt: new Date(m.created),
-  metadata: { custom: { state: m.state, note: m.note, files: m.files } },
+  metadata: { custom: { state: m.state, note: m.note, files: m.files, quotes: m.quotes } },
 });
-function Conversation({ detail, notify }) {
+function Conversation({ detail, notify, anchor, onCopyRef, onOpenRef, titles }) {
+  const focusTarget = useCallback(el => {
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    const frame = requestAnimationFrame(() => {
+      if (!el.isConnected) return;
+      const viewport = el.closest(".stream");
+      el.scrollIntoView({ block: el.offsetHeight >= viewport.clientHeight ? "start" : "center", behavior: "instant" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [anchor]);
   const arr = detail.messages;
   const runtime = useExternalStoreRuntime({
     messages: arr,
@@ -208,7 +221,7 @@ function Conversation({ detail, notify }) {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ThreadPrimitive.Root className="thread">
-        <ThreadPrimitive.Viewport className="stream">
+        <ThreadPrimitive.Viewport className="stream" autoScroll={!anchor} scrollToBottomOnInitialize={!anchor} scrollToBottomOnRunStart={!anchor} scrollToBottomOnThreadSwitch={!anchor}>
           <div className="messagegroup">
             <ThreadPrimitive.Messages>
               {({ message: m }) => {
@@ -217,10 +230,15 @@ function Conversation({ detail, notify }) {
                     .filter((x) => x.type === "text")
                     .map((x) => x.text)
                     .join("\n"),
-                  user = m.role === "user";
+                  user = m.role === "user",
+                  focused = anchor?.mid === m.id,
+                  refButton = (uri, label, key) => (
+                    <RefButton key={key} uri={uri} title={titles.get(parseRef(uri).cid)} open={u => onOpenRef(u, m.id)}>{label}</RefButton>
+                  );
                 return (
                   <MessagePrimitive.Root
-                    className={"msg " + (user ? "fromUser" : "fromClaude")}
+                    data-message-id={m.id} tabIndex={-1} ref={focused ? focusTarget : undefined}
+                    className={"msg " + (user ? "fromUser" : "fromClaude") + (focused ? " refTarget" : "")}
                   >
                     <div className="msgAuthor">
                       {user ? (
@@ -230,15 +248,18 @@ function Conversation({ detail, notify }) {
                       )}
                       <b>{user ? "你" : "Claude"}</b>
                       {!user && <span className="microlabel">CLAUDE CODE</span>}
+                      {focused && <span className="targetTag"><Link2 size={12}/> 已定位</span>}
                     </div>
                     {user ? (
-                      <div className="userbody">{text}</div>
+                      <div className="userbody">{refParts(text).map((part, i) => part.uri ? refButton(part.uri, null, i) : part.text)}</div>
                     ) : (
                       <div className="md">
                         <Markdown
-                          remarkPlugins={[remarkGfm]}
-                          skipHtml
-                          components={mdComponents}
+                          remarkPlugins={[remarkGfm, remarkMessageRefs]}
+                          skipHtml urlTransform={refUrlTransform}
+                          components={{ ...mdComponents, a: props => parseRef(props.href)
+                            ? refButton(props.href, props.children === props.href ? null : props.children)
+                            : mdComponents.a(props) }}
                         >
                           {text}
                         </Markdown>
@@ -269,6 +290,8 @@ function Conversation({ detail, notify }) {
                         {meta.note}
                       </div>
                     )}
+                    {!!meta.quotes?.length && <small className="quoteReceipt">发送时附上了 {meta.quotes.length} 段引用原文</small>}
+                    <div className="msgActions">
                     {!user && text && meta.state !== "running" && (
                       <button
                         className="copy"
@@ -284,6 +307,8 @@ function Conversation({ detail, notify }) {
                         <Copy size={13} /> 复制回答
                       </button>
                     )}
+                    {text.trim() && meta.state !== "running" && <button className="copy" type="button" onClick={() => onCopyRef(uriFor(detail.id, m.id))}><Link2 size={13}/> 复制消息链接</button>}
+                    </div>
                   </MessagePrimitive.Root>
                 );
               }}
@@ -359,6 +384,7 @@ function exportChat(c) {
       "",
       m.text,
       ...(m.files.length ? ["", "材料：" + m.files.join("、")] : []),
+      ...(m.quotes?.length ? ["", `发送时附上了 ${m.quotes.length} 段引用原文`] : []),
       ...(m.note ? ["", m.note] : []),
       "",
     ]),
@@ -390,10 +416,15 @@ function App() {
     [query, Q] = useState(""),
     [modal, M] = useState(""),
     [toast, T] = useState(""),
+    [anchor, setAnchor] = useState(null),
+    [trail, setTrail] = useState([]),
+    [manualLink, setManualLink] = useState(""),
+    [preview, setPreview] = useState(null),
     [fatal, F] = useState(""),
     [mobile, MB] = useState(false),
     [menu, MN] = useState(false),
     [posting, P] = useState(false),
+    [readingKeys, setReadingKeys] = useState(() => new Set()),
     [checking, CK] = useState(false),
     [release, setRelease] = useState(null),
     [updateBusy, setUpdateBusy] = useState(""),
@@ -404,6 +435,8 @@ function App() {
     [shutdown, SD] = useState(false),
     [stopping, ST] = useState(false);
   const selected = useRef(null),
+    navEpoch = useRef(0),
+    fileReads = useRef(new Set()),
     tref = useRef(null),
     input = useRef(null),
     attach = useRef(null),
@@ -418,6 +451,9 @@ function App() {
       effort: detail?.effort || baseEffort,
       ...(drafts[dk] || {}),
     };
+  const refs = React.useMemo(() => draftRefs(draft.text), [draft.text]);
+  const titles = React.useMemo(() => new Map(list.map(c => [c.id, c.title])), [list]);
+  const readingFiles = readingKeys.has(dk);
   const active = detail?.active;
   const otherBusy = health?.busy && health.busy !== cid;
   const notify = useCallback((s) => {
@@ -457,21 +493,24 @@ function App() {
     return d;
   }, []);
   const pick = useCallback(
-    (id, pid) => {
+    (id, pid, visit = {}) => {
+      ++navEpoch.current;
+      if (!visit.internal) setTrail([]);
+      setAnchor(visit.mid ? { mid: visit.mid } : null);
       if (pid !== undefined) {
         PR(pid);
         sessionStorage.setItem("inkharbor-project", pid || "");
       }
       selected.current = id;
       C(id);
-      D(null);
+      D(visit.detail || null);
       MB(false);
       MN(false);
       ST(false);
       try {
         sessionStorage.setItem("inkharbor-chat", id || "");
       } catch {}
-      if (id) load(id).catch((e) => notify(e.message));
+      if (id && !visit.detail) load(id).catch((e) => notify(e.message));
     },
     [load, notify],
   );
@@ -574,14 +613,75 @@ function App() {
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
   }, []);
+  function focusComposerSoon() {
+    const epoch = navEpoch.current;
+    requestAnimationFrame(() => {
+      if (mounted.current && navEpoch.current === epoch) input.current?.focus({ preventScroll: true });
+    });
+  }
+  function updateText(text) {
+    const keep = new Set(draftRefs(text).map(r => r.uri));
+    patch({ text, quotes: Object.fromEntries(Object.entries(draft.quotes).filter(([uri]) => keep.has(uri))) });
+  }
+  async function copyRef(uri) {
+    try { await navigator.clipboard.writeText(uri); notify("已复制消息链接，粘贴到另一段墨港对话即可定位原文。"); }
+    catch { setManualLink(uri); M("copyRef"); }
+  }
+  // Verify chat ownership and message existence before changing either the draft or the view.
+  async function visitRef(to, from, back = false) {
+    if (busy.current) return;
+    const epoch = ++navEpoch.current;
+    try {
+      const d = to.cid ? await api("chats/" + to.cid) : null;
+      if (epoch !== navEpoch.current || !mounted.current || busy.current) return;
+      if (to.mid && !d?.messages.some(m => m.id === to.mid)) {
+        throw Object.assign(new Error(), { status: 404 });
+      }
+      setTrail(old => back ? old.slice(0, -1) : [...old.slice(-15), from]);
+      Q(to.query || "");
+      pick(to.cid, d ? d.project || null : to.project, { internal: true, detail: d, mid: to.mid });
+      if (!to.mid) focusComposerSoon();
+    } catch (e) {
+      if (epoch !== navEpoch.current || !mounted.current) return;
+      if (back && e.status === 404) setTrail(old => old.slice(0, -1));
+      notify(e.status === 404 ? "找不到引用的消息。原会话可能已删除，或不在这份本机历史中。" : e.message);
+    }
+  }
+  function openRef(uri, sourceMid = null) {
+    const to = parseRef(uri);
+    if (to) visitRef(to, { cid, project, mid: sourceMid, query });
+  }
+  async function previewRef(ref) {
+    if (busy.current) return;
+    const epoch = ++navEpoch.current;
+    try {
+      const source = await api(`chats/${ref.cid}/messages/${ref.mid}`);
+      if (epoch !== navEpoch.current || busy.current || !mounted.current) return;
+      setPreview({ ...source, uri: ref.uri, key: dk, route: health?.routeId, routeName: health?.route }); M("quoteRef");
+    } catch (e) { if (epoch === navEpoch.current) notify(e.message); }
+  }
+  function acceptQuote(start, end) {
+    if (!health?.ready || !health.routeId || preview?.key !== dk || !refs.some(r => r.uri === preview?.uri)) { M(""); return; }
+    if (preview.route !== health.routeId) { M(""); notify("接收引用的 CLI 连接已变化，请重新预览。"); return; }
+    if (Object.keys(draft.quotes).length >= 4) { notify("每轮最多附上 4 段引用原文。"); return; }
+    patch({ quotes: { ...draft.quotes, [preview.uri]: { start, end, route: health.routeId } } });
+    setPreview(null); M("");
+  }
   async function send(confirmedRoute = null) {
     if (busy.current || active || otherBusy || (cid && !detail)) return;
+    if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim() && !draft.files.length) return;
     if (!health?.ready) {
       M("setup");
       return;
     }
     if (detail?.needsRouteConfirmation && confirmedRoute !== health.routeId) { M("legacyRoute"); return; }
+    const quotes = Object.entries(draft.quotes);
+    if (quotes.some(([, q]) => q.route !== health.routeId)) {
+      notify("接收引用的 CLI 连接已变化，请取消附文，再重新预览并确认。"); return;
+    }
+    ++navEpoch.current;
+    setAnchor(null); setTrail([]);
     busy.current = true;
     P(true);
     let id = cid;
@@ -592,6 +692,7 @@ function App() {
       effort: draft.effort,
       project,
       files: draft.files,
+      ...(quotes.length ? { quotedReferences: quotes.map(([uri, q]) => ({ uri, start: q.start, end: q.end })), referenceRoute: quotes[0][1].route } : {}),
       expectedRoute: health.routeId,
       ...(detail?.needsRouteConfirmation ? {confirmLegacyRoute: confirmedRoute} : {}),
     };
@@ -648,6 +749,8 @@ function App() {
   }
   async function addFiles(items) {
     const key = dk;
+    if (!items?.length || fileReads.current.has(key) || busy.current || active) return;
+    fileReads.current.add(key); setReadingKeys(new Set(fileReads.current));
     try {
       const next = [...draft.files];
       for (const f of Array.from(items || [])) {
@@ -685,6 +788,7 @@ function App() {
     } catch (e) {
       notify(e.message);
     }
+    fileReads.current.delete(key); setReadingKeys(new Set(fileReads.current));
     if (attach.current) attach.current.value = "";
   }
   async function checkRelease() {
@@ -725,6 +829,7 @@ function App() {
   }
   function selectProject(pid) {
     if (busy.current) return;
+    ++navEpoch.current;
     PR(pid);
     api("preferences", "PATCH", { lastProject: pid }).catch((e) =>
       notify(e.message),
@@ -809,7 +914,7 @@ function App() {
           disabled={posting}
           onClick={() => {
             pick(null);
-            setTimeout(() => input.current?.focus(), 60);
+            focusComposerSoon();
           }}
         >
           <span>
@@ -976,19 +1081,20 @@ function App() {
           </div>
         </header>
         <div className="content">
+          {!!trail.length && <div className="refNav" role="navigation" aria-label="引用导航"><span><Link2 size={15}/> 正在查看引用原文</span><button type="button" disabled={posting} onClick={() => visitRef(trail.at(-1), null, true)}><Undo2 size={14}/> 返回引用处</button></div>}
           {cid && !detail ? (
             <div className="loading">
               <LoaderCircle className="spin" />
               正在读取对话…
             </div>
           ) : detail?.messages.length ? (
-            <Conversation key={cid} detail={detail} notify={notify} />
+            <Conversation key={cid} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} />
           ) : (
             <Welcome
               health={health}
               setup={() => M("setup")}
               choose={(text) => {
-                patch({ text });
+                updateText(text);
                 input.current?.focus();
               }}
             />
@@ -1007,6 +1113,15 @@ function App() {
                 if (!active) addFiles(e.dataTransfer.files);
               }}
             >
+              {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
+                <small>墨港内部引用 · 默认只定位，不向 Claude 附上原文</small>
+                {refs.map((r, i) => <div className="draftRef" key={r.uri}>
+                  <span title={titles.get(r.cid)}><Link2 size={13}/> {i+1}. {titles.get(r.cid) || "本机消息"}</span>
+                  <button type="button" disabled={posting} onClick={() => openRef(r.uri)}>定位原文</button>
+                  {draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
+                    <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>}
+                </div>)}
+              </section>}
               {draft.files.length > 0 && (
                 <div className="chips">
                   {draft.files.map((f, i) => (
@@ -1014,7 +1129,7 @@ function App() {
                       <FileText size={13} />
                       {f.name}
                       <button
-                        aria-label={"移除 " + f.name}
+                        disabled={readingFiles} aria-label={"移除 " + f.name}
                         onClick={() =>
                           patch({
                             files: draft.files.filter((_, j) => i !== j),
@@ -1034,7 +1149,7 @@ function App() {
                 aria-label="消息"
                 placeholder="输入问题，或把文本材料拖到这里…"
                 value={draft.text}
-                onChange={(e) => patch({ text: e.target.value })}
+                onChange={(e) => updateText(e.target.value)}
                 onKeyDown={(e) => {
                   if (
                     e.key === "Enter" &&
@@ -1061,11 +1176,11 @@ function App() {
                   <button
                     className="attach"
                     onClick={() => attach.current?.click()}
-                    disabled={!!active}
+                    disabled={!!active || posting || readingFiles}
                     title="支持文本材料，每次最多 4 份，合计 96 KiB"
                   >
                     <Paperclip size={16} />
-                    <span>添加材料</span>
+                    <span>{readingFiles ? "读取材料中…" : "添加材料"}</span>
                   </button>
                   <i />
                   <label className="modelpick">
@@ -1117,7 +1232,7 @@ function App() {
                 ) : (
                   <button
                     disabled={
-                      posting ||
+                      posting || readingFiles ||
                       (cid && !detail) ||
                       !!otherBusy ||
                       (!draft.text.trim() && !draft.files.length)
@@ -1152,6 +1267,8 @@ function App() {
           </div>
         </div>
       </main>
+      {modal === "copyRef" && <Modal title="复制消息链接" close={() => M("")}><p className="desc">浏览器未允许写入剪贴板。请复制下方链接，在墨港对话中粘贴。</p><input className="manualRef" aria-label="内部消息链接" autoFocus readOnly value={manualLink} onFocus={e => e.target.select()}/></Modal>}
+      {modal === "quoteRef" && preview && <Modal title="预览引用原文" close={() => { setPreview(null); M(""); }}><QuotePreview key={preview.uri} source={preview} canAdd={!!health?.ready} routeName={preview.routeName} close={() => { setPreview(null); M(""); }} accept={acceptQuote}/></Modal>}
       {modal === "projects" && (
         <Modal
           title="项目文件夹"

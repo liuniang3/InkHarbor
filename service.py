@@ -18,6 +18,7 @@ from engine import (
 )
 from folders import local_folder, choose_folder
 from store import Store, uid
+from references import prepare_references
 
 
 class Job:
@@ -188,8 +189,9 @@ class Desk:
                     "旧版对话没有记录供应商。请先在界面确认此对话允许使用当前连接。",
                     409,
                 )
+            prompt, quotes = prepare_references(self.store, text, prompt, data, route)
             mid, native, resume = self.store.begin(
-                cid, text, names, model, effort, route
+                cid, text, names, model, effort, route, quotes
             )
             j = Job(cid, mid)
             self.jobs[j.id] = j
