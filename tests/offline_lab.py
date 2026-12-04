@@ -1,0 +1,396 @@
+"""A loopback-only provider fixture for testing the actual Claude Code binary. No real credentials."""
+
+import contextlib, json, os, pathlib, sqlite3, threading, time, uuid, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import request, error
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def sendjson(self, code, v):
+        b = json.dumps(v).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_POST(self):
+        data = json.loads(
+            self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}"
+        )
+        if "count_tokens" in self.path:
+            return self.sendjson(200, {"input_tokens": 10})
+        if not self.path.split("?")[0].endswith("/messages"):
+            return self.sendjson(404, {"error": {"message": "not found"}})
+        messages = data.get("messages", [])
+        user = [
+            json.dumps(m["content"], ensure_ascii=False)
+            for m in messages
+            if m.get("role") == "user"
+        ]
+        last = user[-1] if user else ""
+        self.server.calls.append(
+            {
+                "prior_marker": any("PINE-27" in m for m in user[:-1]),
+                "model": data.get("model"),
+                "tools": [x.get("name") for x in data.get("tools", [])],
+                "stream": data.get("stream"),
+                "effort": (data.get("output_config") or {}).get("effort"),
+            }
+        )
+        if "MOCK_BAD_EFFORT" in last:
+            return self.sendjson(
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "output_config.effort not supported by this model",
+                    },
+                },
+            )
+        if "MOCK_401" in last:
+            return self.sendjson(
+                401,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "offline authentication error",
+                    },
+                },
+            )
+        if "MOCK_429" in last:
+            return self.sendjson(
+                429,
+                {
+                    "type": "error",
+                    "error": {"type": "rate_limit_error", "message": "offline quota"},
+                },
+            )
+        project_tool = None
+        marker = next((m for m in reversed(user) if "NATIVE_READ_TARGET=" in m), None)
+        if marker:
+            import re
+
+            target = re.search(r"NATIVE_READ_TARGET=([A-Za-z0-9_.-]+)", marker)[1]
+            turn = messages[-1].get("content", []) if messages else []
+            result = (
+                next(
+                    (
+                        b
+                        for b in turn
+                        if isinstance(b, dict) and b.get("type") == "tool_result"
+                    ),
+                    None,
+                )
+                if isinstance(turn, list)
+                else None
+            )
+            if result:
+                body = json.dumps(result.get("content"), ensure_ascii=False)
+                key = re.search("CONTENT-(PINE|BIRCH)-[a-z0-9]{12}", body)
+                txt = "原生读取：" + key[0] if key else "原生读取未找到标记"
+                self.server.calls[-1]["file_result"] = bool(key)
+            else:
+                project_tool = {
+                    "id": "toolu_" + uuid.uuid4().hex,
+                    "name": "Read",
+                    "input": {"file_path": target},
+                }
+                txt = ""
+        elif "RECALL_MARKER" in last:
+            txt = (
+                "记得：PINE-27。"
+                if self.server.calls[-1]["prior_marker"]
+                else "没有见过这个标记。"
+            )
+        elif "FILE_MARKER" in last:
+            txt = "材料摘要：南山样本。" if "南山样本" in last else "未收到材料。"
+        elif "SLOW_REQUEST" in last:
+            txt = "正在逐步生成这一段较长的示例内容。" * 10
+        else:
+            txt = "收到。这里是本机验收回复，不消耗线上额度。"
+        mid = "msg_" + uuid.uuid4().hex
+        model = data.get("model", "claude-sonnet-4-6")
+        usage = {
+            "input_tokens": 34,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        }
+        msg = {
+            "id": mid,
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": usage,
+        }
+        if not data.get("stream"):
+            return self.sendjson(
+                200,
+                {
+                    **msg,
+                    "content": [{"type": "text", "text": txt}],
+                    "stop_reason": "end_turn",
+                    "usage": {**usage, "output_tokens": 18},
+                },
+            )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def emit(tag, **parts):
+            obj = {"type": tag, **parts}
+            self.wfile.write(
+                (
+                    "event: "
+                    + tag
+                    + "\ndata: "
+                    + json.dumps(obj, ensure_ascii=False)
+                    + "\n\n"
+                ).encode()
+            )
+            self.wfile.flush()
+
+        try:
+            emit("message_start", message=msg)
+            if project_tool:
+                emit(
+                    "content_block_start",
+                    index=0,
+                    content_block={
+                        "type": "tool_use",
+                        "id": project_tool["id"],
+                        "name": "Read",
+                        "input": {},
+                    },
+                )
+                emit(
+                    "content_block_delta",
+                    index=0,
+                    delta={
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(project_tool["input"]),
+                    },
+                )
+            else:
+                emit(
+                    "content_block_start",
+                    index=0,
+                    content_block={"type": "text", "text": ""},
+                )
+                for i in range(0, len(txt), 3):
+                    emit(
+                        "content_block_delta",
+                        index=0,
+                        delta={"type": "text_delta", "text": txt[i : i + 3]},
+                    )
+                    time.sleep(0.33 if "SLOW_REQUEST" in last else 0.10)
+            emit("content_block_stop", index=0)
+            emit(
+                "message_delta",
+                delta={
+                    "stop_reason": "tool_use" if project_tool else "end_turn",
+                    "stop_sequence": None,
+                },
+                usage={"output_tokens": 18},
+            )
+            emit("message_stop")
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+
+    def do_GET(self):
+        self.sendjson(404, {"type": "not_found"})
+
+
+class Lab:
+    def __init__(self, root, exe=None, verify_nowcoding=False):
+        self.verification = verify_nowcoding
+        self.root = pathlib.Path(root)
+        self.exe = exe
+        self.proc = None
+        self.mock = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        self.mock.calls = []
+        self.mock.daemon_threads = True
+        threading.Thread(target=self.mock.serve_forever, daemon=True).start()
+        self.home = self.root / "isolated-home"
+        self.cfg = self.home / ".claude"
+        self.cc = self.home / ".cc-switch"
+        self.cc.mkdir(parents=True)
+        self.cfg.mkdir()
+        self.base_data = self.root / "desk"
+        self.port = self.mock.server_port
+        (self.cc / "settings.json").write_text(
+            json.dumps({"currentProviderClaude": "fixture"})
+        )
+        c = sqlite3.connect(self.cc / "cc-switch.db")
+        c.executescript(
+            "create table providers(id,app_type,name,settings_config,is_current,website_url,meta);"
+            "create table proxy_config(app_type,listen_address,listen_port,auto_failover_enabled,enabled,proxy_enabled);"
+            "create table provider_endpoints(provider_id,app_type,url);"
+        )
+        c.execute(
+            "insert into providers(id,app_type,name,settings_config,is_current) values(?,?,?,?,1)",
+            (
+                "fixture",
+                "claude",
+                "offline fixture",
+                json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://api.pingcodes.cc"}}),
+            ),
+        )
+        c.execute(
+            "insert into proxy_config values('claude','127.0.0.1',?,0,1,1)",
+            (self.port,),
+        )
+        if self.verification:
+            c.execute(
+                "update providers set name=?,website_url=?,settings_config=?",
+                (
+                    "Now Coding 全球加速",
+                    "https://nowcoding.ai",
+                    json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://nowcoding.ai"}}),
+                ),
+            )
+        c.commit()
+        c.close()
+        self.setroute(True)
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if not any(
+                w in k.upper()
+                for w in (
+                    "ANTHROPIC",
+                    "CLAUDE",
+                    "TOKEN",
+                    "SECRET",
+                    "API_KEY",
+                    "AWS_",
+                    "AZURE",
+                    "PROXY",
+                )
+            )
+        }
+        url = f"http://127.0.0.1:{self.port}"
+        self.env.update(
+            {
+                "USERPROFILE": str(self.home),
+                "HOME": str(self.home),
+                "CLAUDE_CONFIG_DIR": str(self.cfg),
+                "GH_CONFIG_DIR": str(self.home / "offline-gh"),
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "DISABLE_AUTOUPDATER": "1",
+                "DISABLE_ERROR_REPORTING": "1",
+                "DISABLE_TELEMETRY": "1",
+                "DO_NOT_TRACK": "1",
+                "ANTHROPIC_AUTH_TOKEN": "offline-invalid-fixture",
+                "CLAUDE_CODE_MAX_RETRIES": "0",
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "HTTPS_PROXY": "http://127.0.0.1:1",
+                "ALL_PROXY": "http://127.0.0.1:1",
+                "NO_PROXY": "localhost,127.0.0.1,::1",
+                "PYTHONUTF8": "1",
+            }
+        )
+        self.start()
+
+    def setroute(self, good):
+        (self.cfg / "settings.json").write_text(
+            json.dumps(
+                {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": (
+                            f"http://127.0.0.1:{self.port}"
+                            if good
+                            else "https://other.invalid"
+                        ),
+                        "ANTHROPIC_AUTH_TOKEN": "offline-invalid-fixture",
+                    }
+                }
+            ),
+            "utf-8",
+        )
+
+    @property
+    def data(self):
+        return (
+            self.base_data / "verify-nowcoding" if self.verification else self.base_data
+        )
+
+    def start(self):
+        args = (
+            [str(self.exe)] if self.exe else [sys.executable, str(ROOT / "pingdesk.py")]
+        ) + ["--no-browser", "--data-dir", str(self.base_data)]
+        if self.verification:
+            args.append("--verify-nowcoding")
+        self.proc = subprocess.Popen(
+            args,
+            env=self.env,
+            cwd=self.root,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
+        mark = self.data / "instance.json"
+        end = time.monotonic() + 40
+        while not mark.exists() and time.monotonic() < end:
+            if self.proc.poll() is not None:
+                raise RuntimeError("launcher exited")
+            time.sleep(0.1)
+        info = json.loads(mark.read_text())
+        self.origin = "http://127.0.0.1:" + str(info["port"])
+        self.key = info["key"]
+
+    def api(self, path, method="GET", d=None):
+        req = request.Request(
+            self.origin + "/api/" + path,
+            data=None if d is None else json.dumps(d).encode(),
+            headers={
+                "Authorization": "Bearer " + self.key,
+                "Origin": self.origin,
+                "Content-Type": "application/json",
+            },
+            method=method,
+        )
+        with request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+
+    def turn(self, cid, text, files=None, model="default"):
+        return self.api(
+            "chats/" + cid + "/turn",
+            "POST",
+            {"text": text, "files": files or [], "model": model},
+        )["run"]
+
+    def finish(self, rid):
+        rev = -1
+        frames = []
+        end = time.monotonic() + 65
+        while time.monotonic() < end:
+            s = self.api(f"runs/{rid}?after={rev}")
+            rev = s["rev"]
+            frames.append(s)
+            if s["state"] != "running":
+                return s, frames
+        raise RuntimeError("timeout waiting for CLI")
+
+    def halt(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.api("quit", "POST", {})
+                self.proc.wait(timeout=10)
+            except Exception:
+                self.proc.kill()
+                self.proc.wait()
+
+    def close(self):
+        self.halt()
+        self.mock.shutdown()
+        self.mock.server_close()

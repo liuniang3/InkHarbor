@@ -1,0 +1,194 @@
+"""Local UI history. CLI alone owns the native conversation transcript."""
+
+import os
+import json, sqlite3, threading, time, uuid
+from engine import Problem
+
+
+def uid():
+    return str(uuid.uuid4())
+
+
+def now():
+    return int(time.time() * 1000)
+
+
+class Store:
+    def __init__(self, path):
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.db:
+            self.db.executescript("""PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,updated INTEGER NOT NULL,native TEXT,model TEXT NOT NULL DEFAULT 'default');
+            CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,role TEXT NOT NULL,text TEXT NOT NULL,files TEXT NOT NULL,state TEXT NOT NULL,note TEXT NOT NULL,created INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS by_chat ON messages(chat,seq);""")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,path TEXT NOT NULL,pathkey TEXT NOT NULL UNIQUE,updated INTEGER NOT NULL)"
+            )
+            self.db.execute(
+                "create table if not exists prefs (key text primary key, val text)"
+            )
+            columns = {r[1] for r in self.db.execute("pragma table_info(chats)")}
+            if "project" not in columns:
+                self.db.execute(
+                    "ALTER TABLE chats ADD COLUMN project TEXT REFERENCES projects(id)"
+                )
+            if "effort" not in columns:
+                self.db.execute(
+                    "ALTER TABLE chats ADD COLUMN effort TEXT NOT NULL DEFAULT 'auto'"
+                )
+            self.db.execute(
+                "UPDATE messages SET state='stopped',note='工作台上次退出，未自动重发本轮。' WHERE state='running'"
+            )
+
+    def rows(self):
+        with self.lock:
+            return [
+                dict(r)
+                for r in self.db.execute(
+                    "select id,title,updated,model,project,effort from chats order by updated desc,rowid desc"
+                )
+            ]
+
+    def prefs(self):
+        with self.lock:
+            return {
+                "defaultEffort": "auto",
+                "lastProject": None,
+                **dict(self.db.execute("select key,val from prefs").fetchall()),
+            }
+
+    def set_prefs(self, data):
+        with self.lock, self.db:
+            if "lastProject" in data:
+                self.project(data["lastProject"])
+            self.db.executemany(
+                "insert into prefs(key,val) values(?,?) on conflict(key) do update set val=excluded.val",
+                data.items(),
+            )
+            return self.prefs()
+
+    def projects(self):
+        with self.lock:
+            return [
+                dict(r)
+                for r in self.db.execute(
+                    "select id,name,path from projects order by updated desc,rowid desc"
+                )
+            ]
+
+    def add_project(self, path):
+        key = os.path.normcase(str(path))
+        ident = uid()
+        with self.lock, self.db:
+            self.db.execute(
+                "insert into projects(id,name,path,pathkey,updated) values(?,?,?,?,?) on conflict(pathkey) do update set updated=excluded.updated",
+                (ident, path.name, str(path), key, now()),
+            )
+            return dict(
+                self.db.execute(
+                    "select id,name,path from projects where pathkey=?", (key,)
+                ).fetchone()
+            )
+
+    def project(self, pid):
+        if pid is None:
+            return None
+        if not isinstance(pid, str):
+            raise Problem("项目编号无效。")
+        with self.lock:
+            row = self.db.execute(
+                "select id,name,path from projects where id=?", (pid,)
+            ).fetchone()
+            if not row:
+                raise Problem("没有这个项目，请重新选择文件夹。", 404)
+            return dict(row)
+
+    def create(self, project=None):
+        cid = uid()
+        with self.lock, self.db:
+            self.project(project)
+            self.db.execute(
+                "insert into chats(id,title,updated,project,effort) values(?,?,?,?,?)",
+                (cid, "新对话", now(), project, self.prefs()["defaultEffort"]),
+            )
+        return cid
+
+    def chat(self, cid):
+        with self.lock:
+            r = self.db.execute("select * from chats where id=?", (cid,)).fetchone()
+        if not r:
+            raise Problem("这段对话不存在。", 404)
+        return dict(r)
+
+    def detail(self, cid):
+        with self.lock:
+            r = self.chat(cid)
+            r.pop("native")
+            r["messages"] = []
+            for m in self.db.execute(
+                "select id,role,text,files,state,note,created from messages where chat=? order by seq",
+                (cid,),
+            ):
+                d = dict(m)
+                d["files"] = json.loads(d["files"])
+                r["messages"].append(d)
+            return r
+
+    def begin(self, cid, text, names, model, effort="auto"):
+        mid = uid()
+        stamp = now()
+        with self.lock, self.db:
+            chat = self.chat(cid)
+            native = chat["native"]
+            title = chat["title"]
+            if (
+                not self.db.execute(
+                    "select 1 from messages where chat=? limit 1", (cid,)
+                ).fetchone()
+                and title == "新对话"
+            ):
+                title = " ".join(text.split())[:28]
+            self.db.execute(
+                "update chats set updated=?,title=?,model=?,effort=? where id=?",
+                (stamp, title, model, effort, cid),
+            )
+            self.db.executemany(
+                "insert into messages(id,chat,role,text,files,state,note,created) values(?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        uid(),
+                        cid,
+                        "user",
+                        text,
+                        json.dumps(names, ensure_ascii=False),
+                        "done",
+                        "",
+                        stamp,
+                    ),
+                    (mid, cid, "assistant", "", "[]", "running", "", stamp),
+                ],
+            )
+        return mid, native or uid(), bool(native)
+
+    def save(self, cid, mid, text, state, note, native=None):
+        with self.lock, self.db:
+            self.db.execute(
+                "update messages set text=?,state=?,note=? where id=?",
+                (text, state, note, mid),
+            )
+            if native:
+                self.db.execute("update chats set native=? where id=?", (native, cid))
+
+    def rename(self, cid, title):
+        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 60:
+            raise Problem("标题须为 1–60 个字符。")
+        with self.lock, self.db:
+            self.chat(cid)
+            self.db.execute("update chats set title=? where id=?", (title.strip(), cid))
+
+    def remove(self, cid):
+        with self.lock, self.db:
+            self.chat(cid)
+            self.db.execute("delete from chats where id=?", (cid,))

@@ -1,0 +1,336 @@
+"""PingDesk windowless local launcher + authenticated loopback web server."""
+
+import argparse, hmac, json, mimetypes, os, re, secrets, sys, threading, time, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+from engine import Problem, WIN, open_switch
+from service import Desk
+from update_install import Updater, acknowledge, finish_update, status_file
+
+ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "web"
+UUID = r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def handle_error(self, request, client_address):
+        pass  # Never dump a prompt, key, or token to a log.
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PingDesk"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body=b"", mime="application/json; charset=utf-8"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+            raise Problem("仅接受 JSON。", 415)
+        try:
+            n = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 800_000:
+            raise Problem("请求太大或长度不正确。", 413)
+        try:
+            d = json.loads(self.rfile.read(n))
+        except (ValueError, UnicodeError):
+            raise Problem("请求内容无效。")
+        if not isinstance(d, dict):
+            raise Problem("请求格式无效。")
+        return d
+
+    def dispatch(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        origin = "http://" + host
+        if self.headers.get("Host") != host or self.headers.get("Origin") not in (
+            None,
+            origin,
+        ):
+            raise Problem("只接受本机工作台请求。", 403)
+        u = urlsplit(self.path)
+        p = u.path
+        method = self.command
+        if p.startswith("/api/"):
+            provided = self.headers.get("Authorization", "").encode("utf-8")
+            expected = ("Bearer " + self.server.token).encode()
+            if not hmac.compare_digest(provided, expected):
+                raise Problem("当前页面未解锁。请重新双击 PingDesk 打开。", 401)
+            if method != "GET" and self.headers.get("Origin") != origin:
+                raise Problem("此操作须从工作台发起。", 403)
+            self.server.touched = time.monotonic()
+            d = self.server.desk
+            if p == "/api/health" and method == "GET":
+                return self.reply(
+                    200, {**d.health(), "lastUpdate": status_file(d.root)}
+                )
+            if p == "/api/updates/check" and method == "POST":
+                if self.body():
+                    raise Problem("不接受自定义更新地址。")
+                return self.reply(200, self.server.updater.check())
+            if p == "/api/updates/install" and method == "POST":
+                body = self.body()
+                if set(body) != {"version"}:
+                    raise Problem("请先检查并确认要安装的版本。")
+                result = self.server.updater.install(body["version"], d)
+                try:
+                    self.reply(202, result)
+                finally:
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if p == "/api/open-switch" and method == "POST":
+                self.body()
+                open_switch()
+                return self.reply(200, {"ok": True})
+            if p == "/api/check" and method == "POST":
+                self.body()
+                return self.reply(200, d.health(refresh=True))
+            if p == "/api/preferences" and method == "GET":
+                return self.reply(200, d.store.prefs())
+            if p == "/api/preferences" and method == "PATCH":
+                return self.reply(200, d.prefs(self.body()))
+            if p == "/api/projects" and method == "GET":
+                return self.reply(200, {"projects": d.store.projects()})
+            if p == "/api/projects" and method == "POST":
+                return self.reply(
+                    201, {"project": d.add_project(self.body().get("path"))}
+                )
+            if p == "/api/projects/pick" and method == "POST":
+                body = self.body()
+                return self.reply(200, {"project": d.pick_project(body.get("project"))})
+            if p == "/api/chats" and method == "GET":
+                return self.reply(200, {"chats": d.store.rows()})
+            if p == "/api/chats" and method == "POST":
+                body = self.body()
+                project = body.get("project")
+                return self.reply(201, {"id": d.store.create(project)})
+            m = re.fullmatch("/api/chats/" + UUID, p)
+            if m:
+                cid = m[1]
+                if method == "GET":
+                    return self.reply(200, d.detail(cid))
+                if method == "PATCH":
+                    body = self.body()
+                    if "project" in body:
+                        raise Problem("已有对话不能迁移到其他项目。", 409)
+                    d.store.rename(cid, body.get("title"))
+                    return self.reply(200, {"ok": True})
+                if method == "DELETE":
+                    self.body()
+                    d.remove(cid)
+                    return self.reply(200, {"ok": True})
+            m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
+            if m and method == "POST":
+                return self.reply(202, {"run": d.submit(m[1], self.body())})
+            m = re.fullmatch("/api/runs/" + UUID + "(/stop)?", p)
+            if m:
+                j = d.job(m[1])
+                if m[2] and method == "POST":
+                    self.body()
+                    j.stop("user")
+                    return self.reply(200, {"ok": True})
+                if not m[2] and method == "GET":
+                    try:
+                        after = int(parse_qs(u.query).get("after", ["-1"])[0])
+                    except ValueError:
+                        raise Problem("版本无效。")
+                    return self.reply(200, j.snapshot(after))
+            if p == "/api/quit" and method == "POST":
+                self.body()
+                with d.lock:
+                    if d.active and d.active.state == "running":
+                        raise Problem("请先停止正在生成的回答。", 409)
+                    d.closing = True
+                self.reply(200, {"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            raise Problem("没有这个操作。", 404)
+        files = {
+            "/": "index.html",
+            "/app.js": "app.js",
+            "/app.css": "app.css",
+            "/mark.svg": "mark.svg",
+            "/notices.txt": "notices.txt",
+        }
+        if method == "GET" and p in files:
+            f = ASSETS / files[p]
+            mime = {
+                ".js": "text/javascript",
+                ".css": "text/css",
+                ".html": "text/html",
+                ".svg": "image/svg+xml",
+                ".txt": "text/plain",
+            }[f.suffix]
+            return self.reply(200, f.read_bytes(), mime + "; charset=utf-8")
+        raise Problem("未找到页面。", 404)
+
+    def handle_method(self):
+        try:
+            self.dispatch()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Problem as e:
+            self.reply(e.status, {"error": str(e)})
+        except Exception:
+            self.reply(
+                500, {"error": "工作台发生本地错误。请重新打开，历史不会被自动删除。"}
+            )
+
+    do_GET = do_POST = do_PATCH = do_DELETE = do_OPTIONS = handle_method
+
+
+def instance_lock(root):
+    f = (root / "instance.lock").open("a+b")
+    if f.tell() == 0:
+        f.write(b"0")
+        f.flush()
+    f.seek(0)
+    try:
+        if WIN:
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def url(info):
+    return f"http://127.0.0.1:{int(info['port'])}/#key={info['key']}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="PingDesk 本机 Claude 工作台")
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument(
+        "--verify-nowcoding",
+        action="store_true",
+        help="隔离的 Now Coding 全球加速验证；不改变常规模式",
+    )
+    parser.add_argument("--finish-update", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--update-receipt", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    root = (
+        args.data_dir
+        or Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share")
+        / "PingDesk"
+    ).resolve()
+    launch_args = (
+        (["--no-browser"] if args.no_browser else [])
+        + (["--data-dir", str(root)] if args.data_dir else [])
+        + (["--verify-nowcoding"] if args.verify_nowcoding else [])
+    )
+    if args.verify_nowcoding:
+        root = (
+            root / "verify-nowcoding"
+        )  # Separate DB, CLI chat IDs, singleton and browser token.
+    if args.finish_update is not None:
+        return finish_update(args.finish_update, root, launch_args)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = instance_lock(root)
+    marker = root / "instance.json"
+    if lock is None:
+        for _ in range(60):
+            try:
+                info = json.loads(marker.read_text())
+                assert 0 < int(info["port"]) < 65536 and re.fullmatch(
+                    r"[A-Za-z0-9_-]{40,90}", info["key"]
+                )
+                break
+            except (OSError, KeyError, ValueError, AssertionError):
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("另一个工作台正在启动，请稍后再试。")
+        if not args.no_browser:
+            webbrowser.open(url(info))
+        return
+    try:
+        marker.unlink(missing_ok=True)
+        d = Desk(root, verify_nowcoding=args.verify_nowcoding)
+        server = Server(("127.0.0.1", 0), Handler)
+        server.desk = d
+        server.updater = Updater(root, launch_args)
+        server.token = secrets.token_urlsafe(36)
+        server.touched = time.monotonic()
+        info = {"port": server.server_port, "key": server.token}
+        temp = root / "instance.tmp"
+        temp.write_text(json.dumps(info), "ascii")
+        if not WIN:
+            os.chmod(temp, 0o600)
+        temp.replace(marker)
+        acknowledge(args.update_receipt)
+        if not args.no_browser:
+            webbrowser.open(url(info))
+
+        def idle():
+            while not d.closing:
+                time.sleep(30)
+                with d.lock:
+                    if time.monotonic() - server.touched > 15 * 60 and not (
+                        d.active and d.active.state == "running"
+                    ):
+                        d.closing = True
+                    else:
+                        continue
+                server.shutdown()
+                return
+
+        threading.Thread(target=idle, daemon=True).start()
+        try:
+            server.serve_forever(0.2)
+        finally:
+            d.shutdown()
+            server.server_close()
+            d.store.db.close()
+    finally:
+        marker.unlink(missing_ok=True)
+        lock.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        if "--finish-update" in sys.argv or "--update-receipt" in sys.argv:
+            sys.exit(1)
+        if WIN and getattr(sys, "frozen", False):
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "启动失败。请检查本机用户目录是否可写，以及安全软件是否阻止启动。",
+                "PingDesk",
+                0x10,
+            )
+        else:
+            raise

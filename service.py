@@ -1,0 +1,330 @@
+"""Run one native CLI turn at a time; expose resumable, coalesced text snapshots."""
+
+import json, os, subprocess, threading, time
+from collections import deque
+from app_version import VERSION
+from engine import (
+    HIDDEN,
+    WIN,
+    Problem,
+    Transcript,
+    cc_switch_exe,
+    cli_args,
+    cli_info,
+    explain_error,
+    kill_owned,
+    RouteGuard,
+    user_turn,
+)
+from folders import local_folder, choose_folder
+from store import Store, uid
+
+
+class Job:
+    def __init__(self, chat, mid):
+        self.id = uid()
+        self.chat = chat
+        self.mid = mid
+        self.rev = 0
+        self.state = "running"
+        self.text = ""
+        self.note = ""
+        self.model = ""
+        self.proc = None
+        self.stop_reason = None
+        self.cond = threading.Condition()
+        self.done = threading.Event()
+
+    def snapshot(self, after=-1):
+        with self.cond:
+            if after == self.rev and self.state == "running":
+                self.cond.wait_for(
+                    lambda: self.rev != after or self.state != "running", 12
+                )
+            return dict(
+                id=self.id,
+                chat=self.chat,
+                message=self.mid,
+                rev=self.rev,
+                state=self.state,
+                text=self.text,
+                note=self.note,
+                model=self.model,
+            )
+
+    def publish(self, **changes):
+        with self.cond:
+            for k, v in changes.items():
+                setattr(self, k, v)
+            self.rev += 1
+            self.cond.notify_all()
+
+    def stop(self, reason):
+        with self.cond:
+            if self.state != "running":
+                return
+            self.stop_reason = self.stop_reason or reason
+            p = self.proc
+        kill_owned(p)
+
+
+class Desk:
+    def __init__(self, root, verify_nowcoding=False):
+        self.guard = RouteGuard(verify_nowcoding)
+        self.root = root
+        self.workspace = root / "workspace"
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.store = Store(root / "history.sqlite3")
+        self.lock = threading.RLock()
+        self.jobs = {}
+        self.active = None
+        self.closing = False
+        self.efforts = []
+        self.folder_lock = threading.Lock()
+        self.cmd, self.version = cli_info(self.workspace, self.efforts)
+
+    def health(self, refresh=False):
+        if refresh:
+            efforts = []
+            cmd, version = cli_info(self.workspace, efforts)
+            with self.lock:
+                self.cmd, self.version, self.efforts = cmd, version, efforts
+        route = self.guard.check()
+        return {
+            **route,
+            "ready": bool(self.cmd) and route["ready"],
+            "cli": bool(self.cmd),
+            "ccSwitch": bool(cc_switch_exe()),
+            "version": self.version,
+            "appVersion": VERSION,
+            "provider": self.guard.provider,
+            "verification": self.guard.verification,
+            "efforts": list(self.efforts),
+            "busy": (
+                self.active.chat
+                if self.active and self.active.state == "running"
+                else None
+            ),
+        }
+
+    def prefs(self, data):
+        if not data or set(data) - {"defaultEffort", "lastProject"}:
+            raise Problem("设置字段无效。")
+        if "defaultEffort" in data and (
+            not isinstance(data["defaultEffort"], str)
+            or data["defaultEffort"] not in ("auto", *self.efforts)
+        ):
+            raise Problem("当前 CLI 不支持此默认思考深度。")
+        return self.store.set_prefs(data)
+
+    def add_project(self, path):
+        return self.store.add_project(local_folder(path))
+
+    def pick_project(self, pid=None):
+        if not self.folder_lock.acquire(False):
+            raise Problem("已有一个文件夹选择窗口。", 409)
+        try:
+            project = self.store.project(pid)
+            path = choose_folder(project["path"] if project else None)
+            return self.add_project(path) if path else None
+        finally:
+            self.folder_lock.release()
+
+    def context(self, cid):
+        chat = self.store.chat(cid)
+        project = self.store.project(chat["project"])
+        return chat, (
+            local_folder(project["path"], bound=True) if project else self.workspace
+        )
+
+    def detail(self, cid):
+        with self.lock:
+            r = self.store.detail(cid)
+            j = (
+                self.active
+                if self.active
+                and self.active.chat == cid
+                and self.active.state == "running"
+                else None
+            )
+            r["active"] = j.id if j else None
+            if j:
+                snap = j.snapshot()
+                for m in r["messages"]:
+                    if m["id"] == j.mid:
+                        m["text"] = snap["text"]
+            return r
+
+    def submit(self, cid, data):
+        text, names, prompt, model = user_turn(data)
+        with self.lock:
+            if self.closing:
+                raise Problem("工作台正在退出。", 409)
+            if self.active and self.active.state == "running":
+                raise Problem("已有对话在生成，请先停止或等待它完成。", 409)
+            chat, folder = self.context(cid)
+            if "project" in data and data["project"] != chat["project"]:
+                raise Problem("已有对话不能更换项目，请在目标项目中新建对话。", 409)
+            effort = data.get("effort", chat["effort"])
+            if not isinstance(effort, str) or effort not in ("auto", *self.efforts):
+                raise Problem("当前 CLI 不支持这种思考深度，请选「自动」或更新 CLI。")
+            h = self.health()
+            if not h["ready"]:
+                raise Problem(h["note"] if h["cli"] else h["version"], 412)
+            mid, native, resume = self.store.begin(cid, text, names, model, effort)
+            j = Job(cid, mid)
+            self.jobs[j.id] = j
+            self.active = j
+            if len(self.jobs) > 16:
+                self.jobs.pop(next(iter(self.jobs)))
+            args = cli_args(
+                self.cmd,
+                native,
+                resume,
+                model,
+                effort,
+                project=chat["project"] is not None,
+            )
+            threading.Thread(
+                target=self._run, args=(j, args, prompt, native, folder), daemon=True
+            ).start()
+            return j.id
+
+    def job(self, rid):
+        with self.lock:
+            if rid not in self.jobs:
+                raise Problem("任务已结束，请刷新对话历史。", 404)
+            return self.jobs[rid]
+
+    def remove(self, cid):
+        with self.lock:
+            if (
+                self.active
+                and self.active.chat == cid
+                and self.active.state == "running"
+            ):
+                raise Problem("请先停止正在生成的对话。", 409)
+            self.store.remove(cid)
+
+    def shutdown(self):
+        with self.lock:
+            self.closing = True
+            j = self.active
+        if j and j.state == "running":
+            j.stop("exit")
+            j.done.wait(7)
+
+    def _run(self, j, args, prompt, native, folder):
+        proc = None
+        out = Transcript()
+        err = deque(maxlen=20)
+        state = "error"
+        note = "Claude Code 未能完成本轮。"
+        goodnative = None
+        stderr_thread = None
+        last_save = 0
+        last_emit = 0
+
+        def poll_deadline():
+            if not j.done.wait(12 * 60):
+                j.stop("timeout")
+
+        def stderr_read():
+            try:
+                for b in proc.stderr:
+                    err.append(b[:1600].decode("utf-8", "replace"))
+            except (ValueError, OSError):
+                pass
+
+        try:
+            # Explicit args, prompt over UTF-8 stdin; no shells, model SDKs or HTTP relays.
+            child_env = {
+                **os.environ,
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_MAX_RETRIES": "0",
+                "CLAUDE_CODE_RETRY_WATCHDOG": "0",
+                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN": "0",
+            }
+            proc = subprocess.Popen(
+                args,
+                cwd=folder,
+                env=child_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=HIDDEN,
+                start_new_session=not WIN,
+            )
+            with j.cond:
+                j.proc = proc
+                stopped = j.stop_reason
+            if stopped:
+                kill_owned(proc)
+            threading.Thread(target=poll_deadline, daemon=True).start()
+            stderr_thread = threading.Thread(target=stderr_read, daemon=True)
+            stderr_thread.start()
+            try:
+                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            for line in proc.stdout:
+                try:
+                    ev = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                out.feed(ev)
+                t = time.monotonic()
+                if (
+                    not out.error
+                    and t - last_emit >= 0.07
+                    and (out.text != j.text or out.model != j.model)
+                ):
+                    j.publish(text=out.text, model=out.model)
+                    last_emit = t
+                    if t - last_save >= 1:
+                        self.store.save(j.chat, j.mid, j.text, "running", "")
+                        last_save = t
+            code = proc.wait(timeout=8)
+            stderr_thread.join(1)
+            if out.error or code or out.result is None:
+                note = explain_error(out.error + " " + "".join(err), code)
+            elif out.sid != native:
+                note = "CLI 返回的会话编号不匹配，未绑定续聊。请新建对话。"
+            elif not out.text.strip():
+                note = "CLI 未返回可显示的文字，没有自动重试。"
+            else:
+                state = "done"
+                note = ""
+                goodnative = native
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            note = "CLI 启动或输出异常。请重新检测连接后再试。"
+        finally:
+            kill_owned(proc)
+            if proc:
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.SubprocessError:
+                    pass
+                for s in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        s.close()
+                    except (OSError, AttributeError):
+                        pass
+            with self.lock:
+                if j.stop_reason:
+                    state = "stopped"
+                    goodnative = None
+                    note = {
+                        "user": "已停止。本轮可能只保存了部分回答。",
+                        "timeout": "已达到 12 分钟等待上限，未自动重试。",
+                        "exit": "工作台已退出，未自动重发。",
+                    }.get(j.stop_reason, "已停止。")
+                    if "--session-id" in args:
+                        note += " 尚未完成首轮，下一条消息会开启新的 CLI 上下文。"
+                txt = out.text if not out.error else ""
+                try:
+                    self.store.save(j.chat, j.mid, txt, state, note, goodnative)
+                finally:
+                    j.publish(text=txt, state=state, note=note, model=out.model)
+                    j.done.set()
