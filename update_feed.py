@@ -1,6 +1,7 @@
 """Private GitHub Releases transport. gh owns its own authentication; no model keys are passed."""
 
 import json, os, subprocess, threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from engine import HIDDEN, Problem
 from app_version import REPOSITORY
@@ -60,7 +61,11 @@ def gh_environment():
     return env
 
 
-def query(path, limit, output=None, timeout=45):
+class RangeUnsupported(Exception):
+    pass
+
+
+def query(path, limit, output=None, timeout=45, byte_range=None):
     gh = gh_binary()
     args = [
         str(gh),
@@ -73,11 +78,15 @@ def query(path, limit, output=None, timeout=45):
         "Accept: "
         + (
             "application/octet-stream"
-            if "/assets/" in path
+            if path.startswith("assets/")
             else "application/vnd.github+json"
         ),
         f"repos/{REPOSITORY}/releases/" + path,
     ]
+    if byte_range is not None:
+        start, end = byte_range
+        args[-1] += "?part=" + str(start)
+        args[-1:-1] = ["-H", f"Range: bytes={start}-{end}"]
     try:
         proc = subprocess.Popen(
             args,
@@ -109,6 +118,8 @@ def query(path, limit, output=None, timeout=45):
             while block := proc.stdout.read(64 * 1024):
                 n += len(block)
                 if n > limit:
+                    if byte_range is not None:
+                        raise RangeUnsupported()
                     raise Problem("更新文件超过允许大小，已停止。", 422)
                 if output is not None:
                     output.write(block)
@@ -149,7 +160,7 @@ class Feed:
             assets = {}
             for a in meta["assets"]:
                 nm = a.get("name")
-                if nm not in ("update.json", "update.sig", "PingDesk.exe"):
+                if nm not in ("update.json", "update.sig", "InkHarbor.exe"):
                     continue
                 if (
                     nm in assets
@@ -160,7 +171,7 @@ class Feed:
                 assets[nm] = (asset_id(a["id"]), a["size"])
             mid, ms = assets["update.json"]
             sid, ss = assets["update.sig"]
-            eid, es = assets["PingDesk.exe"]
+            eid, es = assets["InkHarbor.exe"]
             if not (0 < ms <= MANIFEST_LIMIT and ss == SIG_BYTES and 0 < es <= MAX_EXE):
                 raise ValueError()
             raw = query(f"assets/{mid}", ms)
@@ -173,4 +184,35 @@ class Feed:
             raise Problem("GitHub 稳定版缺少完整的签名更新文件，未安装。", 422)
 
     def download(self, eid, size, fp):
-        return query(f"assets/{asset_id(eid)}", size, output=fp, timeout=180)
+        path = f"assets/{asset_id(eid)}"
+        chunk = 512 * 1024
+        if not 0 < size <= MAX_EXE:
+            raise Problem("不支持的更新大小。", 422)
+        if size <= chunk:
+            return query(path, size, output=fp, timeout=90)
+
+        def part(start):
+            n = min(size - start, chunk)
+            data = query(path, n, timeout=90, byte_range=(start, start + n - 1))
+            if len(data) != n:
+                raise Problem("更新下载不完整，未安装。", 422)
+            return data
+
+        # Bound memory and concurrent requests. Hash the reassembled image before execution.
+        try:
+            first = part(0)
+        except RangeUnsupported:
+            return query(path, size, output=fp, timeout=600)
+        count = fp.write(first)
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for batch in range(chunk, size, 4 * chunk):
+                    for block in pool.map(
+                        part, range(batch, min(size, batch + 4 * chunk), chunk)
+                    ):
+                        count += fp.write(block)
+        except RangeUnsupported:
+            raise Problem(
+                "发布服务器未返回请求的文件段，请重新检查网络或使用完整便携包。", 422
+            )
+        return count

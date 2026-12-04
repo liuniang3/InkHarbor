@@ -6,6 +6,6 @@ $dist=[IO.Path]::GetFullPath($OutputDirectory);$work=[IO.Path]::GetFullPath($Bui
 Push-Location $root
 try {
   foreach($file in @('web/app.js','web/app.css','web/notices.txt')){if(!(Test-Path $file)){throw 'Run npm ci and npm run build first.'}}
-  & $Python -m PyInstaller --noconfirm --onefile --windowed --name PingDesk --icon (Join-Path $root 'packaging/pingdesk.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work pingdesk.py
+  & $Python -m PyInstaller --noconfirm --onefile --windowed --name InkHarbor --icon (Join-Path $root 'packaging/inkharbor.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work inkharbor.py
   if($LASTEXITCODE -ne 0){throw 'Windows package failed'}
 } finally {Pop-Location}

@@ -7,7 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def test_browser_workflows(tmp_path):
-    lab = Lab(tmp_path, os.getenv("PINGDESK_TEST_EXE"))
+    lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
@@ -32,9 +32,9 @@ def test_browser_workflows(tmp_path):
             expect(
                 pg.get_by_role("heading", name="今天，想从哪里开始？")
             ).to_be_visible()
-            expect(pg.get_by_role("button", name="PingCodes 已配置")).to_be_visible()
+            expect(pg.get_by_role("button", name="CLI 已就绪")).to_be_visible()
             assert "#key=" not in pg.url
-            screenshots = os.getenv("PINGDESK_QA_DIR")
+            screenshots = os.getenv("INKHARBOR_QA_DIR")
             if screenshots:
                 pg.screenshot(path=str(pathlib.Path(screenshots) / "home.png"))
             pg.get_by_role("button", name="帮我写一段文字", exact=False).click()

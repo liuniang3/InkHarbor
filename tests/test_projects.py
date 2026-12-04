@@ -11,7 +11,7 @@ from store import Store
 
 @pytest.fixture(scope="module")
 def lab(tmp_path_factory):
-    x = Lab(tmp_path_factory.mktemp("project-lab"), os.getenv("PINGDESK_TEST_EXE"))
+    x = Lab(tmp_path_factory.mktemp("project-lab"), os.getenv("INKHARBOR_TEST_EXE"))
     yield x
     x.close()
 

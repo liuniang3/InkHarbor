@@ -7,13 +7,13 @@ VERIFICATION.md
 app_version.py
 engine.py
 folders.py
+inkharbor.py
 package-lock.json
 package.json
-packaging/NowCoding-验证.cmd
+packaging/inkharbor.ico
 packaging/notices/CPython-and-bundled-libraries.txt
 packaging/notices/PyInstaller-license-and-bootloader-exception.txt
-packaging/pingdesk.ico
-pingdesk.py
+routes.py
 scripts/audit-release.py
 scripts/build-windows.ps1
 scripts/build.mjs
@@ -21,7 +21,7 @@ scripts/host_preflight.py
 scripts/package-release.py
 scripts/release-publish.ps1
 scripts/release-sign.ps1
-scripts/verify_nowcoding.py
+scripts/verify-private-upgrade.py
 scripts/verify_upgrade.py
 service.py
 store.py
@@ -31,8 +31,8 @@ tests/test_engine.py
 tests/test_native_picker.py
 tests/test_project_browser.py
 tests/test_projects.py
+tests/test_routes.py
 tests/test_updater.py
-tests/test_verification_mode.py
 ui/app.jsx
 ui/style.css
 update_crypto.py

@@ -30,6 +30,8 @@ class Store:
                 "create table if not exists prefs (key text primary key, val text)"
             )
             columns = {r[1] for r in self.db.execute("pragma table_info(chats)")}
+            if "route_key" not in columns:
+                self.db.execute("ALTER TABLE chats ADD COLUMN route_key TEXT")
             if "project" not in columns:
                 self.db.execute(
                     "ALTER TABLE chats ADD COLUMN project TEXT REFERENCES projects(id)"
@@ -125,7 +127,10 @@ class Store:
     def detail(self, cid):
         with self.lock:
             r = self.chat(cid)
-            r.pop("native")
+            r["needsRouteConfirmation"] = bool(
+                r.pop("native") and not r.get("route_key")
+            )
+            r.pop("route_key", None)
             r["messages"] = []
             for m in self.db.execute(
                 "select id,role,text,files,state,note,created from messages where chat=? order by seq",
@@ -136,7 +141,7 @@ class Store:
                 r["messages"].append(d)
             return r
 
-    def begin(self, cid, text, names, model, effort="auto"):
+    def begin(self, cid, text, names, model, effort="auto", route=None):
         mid = uid()
         stamp = now()
         with self.lock, self.db:
@@ -151,8 +156,8 @@ class Store:
             ):
                 title = " ".join(text.split())[:28]
             self.db.execute(
-                "update chats set updated=?,title=?,model=?,effort=? where id=?",
-                (stamp, title, model, effort, cid),
+                "update chats set updated=?,title=?,model=?,effort=?,route_key=COALESCE(route_key,?) where id=?",
+                (stamp, title, model, effort, route, cid),
             )
             self.db.executemany(
                 "insert into messages(id,chat,role,text,files,state,note,created) values(?,?,?,?,?,?,?,?)",

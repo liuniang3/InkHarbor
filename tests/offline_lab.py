@@ -213,8 +213,7 @@ class Mock(BaseHTTPRequestHandler):
 
 
 class Lab:
-    def __init__(self, root, exe=None, verify_nowcoding=False):
-        self.verification = verify_nowcoding
+    def __init__(self, root, exe=None):
         self.root = pathlib.Path(root)
         self.exe = exe
         self.proc = None
@@ -243,23 +242,16 @@ class Lab:
             (
                 "fixture",
                 "claude",
-                "offline fixture",
-                json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://api.pingcodes.cc"}}),
+                "示例供应商",
+                json.dumps(
+                    {"env": {"ANTHROPIC_BASE_URL": "https://example.invalid/anthropic"}}
+                ),
             ),
         )
         c.execute(
             "insert into proxy_config values('claude','127.0.0.1',?,0,1,1)",
             (self.port,),
         )
-        if self.verification:
-            c.execute(
-                "update providers set name=?,website_url=?,settings_config=?",
-                (
-                    "Now Coding 全球加速",
-                    "https://nowcoding.ai",
-                    json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://nowcoding.ai"}}),
-                ),
-            )
         c.commit()
         c.close()
         self.setroute(True)
@@ -311,7 +303,7 @@ class Lab:
                         "ANTHROPIC_BASE_URL": (
                             f"http://127.0.0.1:{self.port}"
                             if good
-                            else "https://other.invalid"
+                            else "http://other.invalid"
                         ),
                         "ANTHROPIC_AUTH_TOKEN": "offline-invalid-fixture",
                     }
@@ -322,16 +314,14 @@ class Lab:
 
     @property
     def data(self):
-        return (
-            self.base_data / "verify-nowcoding" if self.verification else self.base_data
-        )
+        return self.base_data
 
     def start(self):
         args = (
-            [str(self.exe)] if self.exe else [sys.executable, str(ROOT / "pingdesk.py")]
+            [str(self.exe)]
+            if self.exe
+            else [sys.executable, str(ROOT / "inkharbor.py")]
         ) + ["--no-browser", "--data-dir", str(self.base_data)]
-        if self.verification:
-            args.append("--verify-nowcoding")
         self.proc = subprocess.Popen(
             args,
             env=self.env,

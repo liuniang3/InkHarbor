@@ -1,4 +1,4 @@
-PingDesk — third-party notices
+InkHarbor — third-party notices
 The upstream projects below remain under their respective licenses. The Claude Code CLI is installed separately and is not distributed in this product.
 
 ==== @assistant-ui/core 0.3.38 (MIT) ====

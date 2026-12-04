@@ -78,7 +78,7 @@ def source_audit(src):
 def asset_audit(d):
     from PyInstaller.archive.readers import CArchiveReader
 
-    exe = d / "PingDesk.exe"
+    exe = d / "InkHarbor.exe"
     raw, sig = (d / "update.json").read_bytes(), (d / "update.sig").read_bytes()
     m = manifest(raw, sig, "v" + VERSION)
     if sha_file(exe) != m["sha256"] or exe.stat().st_size != m["bytes"]:
@@ -105,10 +105,9 @@ def asset_audit(d):
                 b"\r\n", b"\n"
             ):
                 fail("Bundled web asset differs from source.")
-    with zipfile.ZipFile(d / f"PingDesk-{VERSION}-Windows.zip") as kit:
+    with zipfile.ZipFile(d / f"InkHarbor-{VERSION}-Windows.zip") as kit:
         expected = {
-            "PingDesk.exe",
-            "NowCoding-验证.cmd",
+            "InkHarbor.exe",
             "使用说明.md",
             "第三方许可.txt",
         }
@@ -118,9 +117,9 @@ def asset_audit(d):
             or kit.testzip() is not None
         ):
             fail("Unexpected portable ZIP contents.")
-        if hashlib.sha256(kit.read("PingDesk.exe")).hexdigest() != m["sha256"]:
+        if hashlib.sha256(kit.read("InkHarbor.exe")).hexdigest() != m["sha256"]:
             fail("Wrong EXE in portable ZIP.")
-        for n in expected - {"PingDesk.exe"}:
+        for n in expected - {"InkHarbor.exe"}:
             scan(n, kit.read(n))
     print(
         "Release signature, sha256, desktop ZIP,",

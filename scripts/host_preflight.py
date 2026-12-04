@@ -32,7 +32,14 @@ try:
 
     h = api("health")
     assert h["cli"] and "version" in h
-    print("HOST PREFLIGHT:", json.dumps(h, ensure_ascii=False))
+    print(
+        "HOST PREFLIGHT:",
+        h["appVersion"],
+        "CLI present:",
+        h["cli"],
+        "route ready:",
+        h["ready"],
+    )
     assert api("chats")["chats"] == []
     second = subprocess.run(
         [str(exe), "--no-browser", "--data-dir", str(root)],
@@ -54,7 +61,7 @@ try:
         expect(page.get_by_role("heading", name="今天，想从哪里开始？")).to_be_visible()
         expect(
             page.get_by_role(
-                "button", name="PingCodes 已配置" if h["ready"] else "连接待设置"
+                "button", name="CLI 已就绪" if h["ready"] else "连接待设置"
             )
         ).to_be_visible()
         page.screenshot(path=str(qa / "actual-home.png"))

@@ -1,4 +1,4 @@
-"""PingDesk windowless local launcher + authenticated loopback web server."""
+"""InkHarbor windowless local launcher + authenticated loopback web server."""
 
 import argparse, hmac, json, mimetypes, os, re, secrets, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +21,7 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "PingDesk"
+    server_version = "InkHarbor"
     sys_version = ""
     protocol_version = "HTTP/1.0"
 
@@ -77,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
             provided = self.headers.get("Authorization", "").encode("utf-8")
             expected = ("Bearer " + self.server.token).encode()
             if not hmac.compare_digest(provided, expected):
-                raise Problem("当前页面未解锁。请重新双击 PingDesk 打开。", 401)
+                raise Problem("当前页面未解锁。请重新双击 InkHarbor 打开。", 401)
             if method != "GET" and self.headers.get("Origin") != origin:
                 raise Problem("此操作须从工作台发起。", 403)
             self.server.touched = time.monotonic()
@@ -226,32 +226,26 @@ def url(info):
     return f"http://127.0.0.1:{int(info['port'])}/#key={info['key']}"
 
 
+def default_data_root():
+    base = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    new, old = base / "InkHarbor", base / "PingDesk"
+    if not (new / "history.sqlite3").is_file() and (old / "history.sqlite3").is_file():
+        return old  # Legacy plain-chat CLI cwd must stay the same for native resume.
+    return new
+
+
 def main():
-    parser = argparse.ArgumentParser(description="PingDesk 本机 Claude 工作台")
+    parser = argparse.ArgumentParser(description="InkHarbor 本机 Claude 工作台")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--data-dir", type=Path, default=None)
-    parser.add_argument(
-        "--verify-nowcoding",
-        action="store_true",
-        help="隔离的 Now Coding 全球加速验证；不改变常规模式",
-    )
     parser.add_argument("--finish-update", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--update-receipt", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    root = (
-        args.data_dir
-        or Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share")
-        / "PingDesk"
-    ).resolve()
-    launch_args = (
-        (["--no-browser"] if args.no_browser else [])
-        + (["--data-dir", str(root)] if args.data_dir else [])
-        + (["--verify-nowcoding"] if args.verify_nowcoding else [])
-    )
-    if args.verify_nowcoding:
-        root = (
-            root / "verify-nowcoding"
-        )  # Separate DB, CLI chat IDs, singleton and browser token.
+    root = Path(args.data_dir or default_data_root()).resolve()
+    launch_args = (["--no-browser"] if args.no_browser else []) + [
+        "--data-dir",
+        str(root),
+    ]
     if args.finish_update is not None:
         return finish_update(args.finish_update, root, launch_args)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -274,7 +268,7 @@ def main():
         return
     try:
         marker.unlink(missing_ok=True)
-        d = Desk(root, verify_nowcoding=args.verify_nowcoding)
+        d = Desk(root)
         server = Server(("127.0.0.1", 0), Handler)
         server.desk = d
         server.updater = Updater(root, launch_args)
@@ -329,7 +323,7 @@ if __name__ == "__main__":
             ctypes.windll.user32.MessageBoxW(
                 None,
                 "启动失败。请检查本机用户目录是否可写，以及安全软件是否阻止启动。",
-                "PingDesk",
+                "InkHarbor",
                 0x10,
             )
         else:

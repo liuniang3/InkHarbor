@@ -45,10 +45,10 @@ import {
 import "./style.css";
 const hash = new URLSearchParams(location.hash.slice(1));
 if (hash.has("key")) {
-  sessionStorage.setItem("pingdesk-access", hash.get("key"));
+  sessionStorage.setItem("inkharbor-access", hash.get("key"));
   history.replaceState(null, "", location.pathname);
 }
-const token = sessionStorage.getItem("pingdesk-access") || "";
+const token = sessionStorage.getItem("inkharbor-access") || "";
 async function api(path, method = "GET", data, signal) {
   const r = await fetch("/api/" + path, {
     method,
@@ -63,7 +63,7 @@ async function api(path, method = "GET", data, signal) {
   try {
     j = await r.json();
   } catch {
-    throw Error("本机工作台没有响应，请重新双击 PingDesk。");
+    throw Error("本机工作台没有响应，请重新双击 InkHarbor。");
   }
   if (!r.ok) {
     const e = Error(j.error || "操作没有完成。");
@@ -460,7 +460,7 @@ function App() {
     (id, pid) => {
       if (pid !== undefined) {
         PR(pid);
-        sessionStorage.setItem("pingdesk-project", pid || "");
+        sessionStorage.setItem("inkharbor-project", pid || "");
       }
       selected.current = id;
       C(id);
@@ -469,7 +469,7 @@ function App() {
       MN(false);
       ST(false);
       try {
-        sessionStorage.setItem("pingdesk-chat", id || "");
+        sessionStorage.setItem("inkharbor-chat", id || "");
       } catch {}
       if (id) load(id).catch((e) => notify(e.message));
     },
@@ -490,10 +490,10 @@ function App() {
         PS(res.projects);
         BE(prefs.defaultEffort);
         const pref = prefs.lastProject || "",
-          remembered = sessionStorage.getItem("pingdesk-project") ?? pref;
+          remembered = sessionStorage.getItem("inkharbor-project") ?? pref;
         const chosen =
           res.projects.find((p) => p.id === remembered)?.id || null;
-        const last = sessionStorage.getItem("pingdesk-chat");
+        const last = sessionStorage.getItem("inkharbor-chat");
         const id =
           h.busy ||
           l.find((x) => x.id === last)?.id ||
@@ -574,13 +574,14 @@ function App() {
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
   }, []);
-  async function send() {
+  async function send(confirmedRoute = null) {
     if (busy.current || active || otherBusy || (cid && !detail)) return;
     if (!draft.text.trim() && !draft.files.length) return;
     if (!health?.ready) {
       M("setup");
       return;
     }
+    if (detail?.needsRouteConfirmation && confirmedRoute !== health.routeId) { M("legacyRoute"); return; }
     busy.current = true;
     P(true);
     let id = cid;
@@ -591,13 +592,15 @@ function App() {
       effort: draft.effort,
       project,
       files: draft.files,
+      expectedRoute: health.routeId,
+      ...(detail?.needsRouteConfirmation ? {confirmLegacyRoute: confirmedRoute} : {}),
     };
     try {
       if (!id) {
         id = (await api("chats", "POST", { project })).id;
         selected.current = id;
         C(id);
-        sessionStorage.setItem("pingdesk-chat", id);
+        sessionStorage.setItem("inkharbor-chat", id);
         W((old) => ({ ...old, [id]: old[src] || EMPTY }));
       }
       await api("chats/" + id + "/turn", "POST", body);
@@ -734,7 +737,7 @@ function App() {
         ) || list.find((c) => (c.project || null) === pid);
       pick(next?.id || null, pid);
     } else {
-      sessionStorage.setItem("pingdesk-project", pid || "");
+      sessionStorage.setItem("inkharbor-project", pid || "");
       MB(false);
     }
     M("");
@@ -780,7 +783,7 @@ function App() {
         <Mark />
         <h1>{shutdown ? "工作台已退出" : "需要重新打开工作台"}</h1>
         <p>
-          {shutdown ? "对话已保存在本机。下次双击 PingDesk 即可继续。" : fatal}
+          {shutdown ? "对话已保存在本机。下次双击墨港即可继续。" : fatal}
         </p>
       </main>
     );
@@ -797,8 +800,8 @@ function App() {
         <div className="brand">
           <Mark />
           <div>
-            <strong>PingDesk</strong>
-            <small>本机 AI 工作台</small>
+            <strong>墨港 <span className="englishBrand">InkHarbor</span></strong>
+            <small>本地 CLI 工作台</small>
           </div>
         </div>
         <button
@@ -912,10 +915,8 @@ function App() {
               <i />
               {!health
                 ? "正在检测"
-                : health.verification
-                  ? (health.ready ? "Now Coding 验证模式" : "验证路由待设置")
-                  : health.ready
-                  ? "PingCodes 已配置"
+                : health.ready
+                  ? "CLI 已就绪"
                   : "连接待设置"}
             </button>
             {cid && (
@@ -1280,22 +1281,12 @@ function App() {
           <section className="updateBox" aria-label="软件更新">
             <div className="updateRow"><div><b>软件更新</b><small>当前 v{health?.appVersion || "…"} · Windows 稳定版</small></div><button className="quiet" disabled={!!updateBusy} onClick={checkRelease}><RefreshCw size={14} className={updateBusy === "check" ? "spin" : ""}/>{updateBusy === "check" ? "正在检查" : "检查更新"}</button></div>
             <p>仅使用本机 GitHub CLI 登录访问私有发布，不需要模型 Key。无权限或未安装 gh 时，可让管理员提供便携包。</p>
-            <p><a className="localnotice" href="https://github.com/liuniang3/PingDesk/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
+            <p><a className="localnotice" href="https://github.com/liuniang3/InkHarbor/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
             {(updateNote || health?.lastUpdate) && <p className="updateNote" aria-live="polite">{updateNote || health.lastUpdate}</p>}
             {release?.available && (release.installable ? <button className="launchSwitch" disabled={!!updateBusy || !!health?.busy} onClick={() => M("confirmUpdate")}><Download size={15}/>下载并安装 v{release.latest}</button> : <p>源码运行不支持原位安装，请下载便携版。</p>)}
           </section>
-          <h3>{health?.verification ? "Now Coding 独立验证" : "如何开始"}</h3>
-          <ol className="steps">
-            <li>
-              在 CC Switch 中打开 <b>Claude</b> 页，选择你的 <b>{health?.provider || "PingCodes"}</b>{" "}
-              配置。若使用本机代理，关闭 Claude 的自动故障转移。
-            </li>
-            <li>
-              {health?.verification
-                ? "验证会消耗当前服务商的额度。历史与常规工作台分开，不会自动切换供应商。双击 PingDesk.exe 可回到 PingCodes 常规模式。"
-                : "回到这里点「重新检测」。显示已配置后，即可发送消息。若你的原版 CLI 已经直连 PingCodes，不需要安装 CC Switch。"}
-            </li>
-          </ol>
+          <h3>如何连接</h3>
+          <ol className="steps"><li>先让原版 Claude Code 能正常对话：可使用官方登录、已有的兼容服务或云平台。无需在墨港中填写任何 Key。</li><li>若使用 CC Switch，在它的 Claude 页选择你想用的配置、关闭自动故障转移，再回到这里点「重新检测」。使用官方或直连接入时不需要 CC Switch。</li></ol>
           {health?.ccSwitch && (
             <button
               className="launchSwitch"
@@ -1303,7 +1294,7 @@ function App() {
                 try {
                   await api("open-switch", "POST", {});
                   notify(
-                    `已请求打开 CC Switch；请在 Claude 页自行确认 ${health.provider}。`,
+                    `已请求打开 CC Switch；请在 Claude 页自行确认所用配置。`,
                   );
                 } catch (e) {
                   notify(e.message);
@@ -1364,9 +1355,10 @@ function App() {
           </div>
         </Modal>
       )}
+      {modal === "legacyRoute" && <Modal title="用当前连接继续旧对话？" close={() => M("")}><p className="desc">旧版没有记录此对话的供应商。继续会让「{health?.route}」接收原对话上下文。不想分享原历史，可以取消后新建对话。</p><div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="primary" onClick={() => { M(""); send(health.routeId); }}>确认连接并发送</button></div></Modal>}
       {modal === "confirmUpdate" && release && (
         <Modal title="安装并重启工作台？" close={() => { if (!updateBusy) M("setup"); }}>
-          <p className="desc">从 v{health?.appVersion} 升级到 v{release.latest}。工作台会校验签名和文件，再替换本目录的程序。项目、已保存的对话和设置会保留；未发送草稿不会恢复。请先退出另一种模式的工作台。</p>
+          <p className="desc">从 v{health?.appVersion} 升级到 v{release.latest}。工作台会校验签名和文件，再替换本目录的程序。项目、已保存的对话和设置会保留；未发送草稿不会恢复。请先退出其他运行中的墨港实例。</p>
           {updateNote && <p className="desc" aria-live="polite">{updateNote}</p>}
           <div className="modalactions"><button className="quiet" disabled={!!updateBusy} onClick={() => M("setup")}>取消</button><button className="primary" disabled={!!updateBusy} onClick={installRelease}>{updateBusy === "install" ? "正在校验安装…" : "确认安装并重启"}</button></div>
         </Modal>
@@ -1433,7 +1425,7 @@ function App() {
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
-            这会关闭本机服务，保留对话。下次双击 PingDesk 即可重新打开。
+            这会关闭本机服务，保留对话。下次双击 InkHarbor 即可重新打开。
           </p>
           <div className="modalactions">
             <button className="quiet" onClick={() => M("")}>

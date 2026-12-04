@@ -36,7 +36,7 @@ for (const key of new Set(
   }
 }
 const out = [
-  "PingDesk — third-party notices",
+  "InkHarbor — third-party notices",
   "The upstream projects below remain under their respective licenses. The Claude Code CLI is installed separately and is not distributed in this product.",
 ];
 for (const dir of [...packages].sort()) {

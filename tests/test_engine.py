@@ -2,14 +2,14 @@ import contextlib, json, os, pathlib, subprocess, sys, time, urllib.request, url
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from engine import user_turn, Problem, Transcript, cli_args, ping_url, explain_error
+from engine import user_turn, Problem, Transcript, cli_args, explain_error
 from offline_lab import Lab
 
 
 @pytest.fixture(scope="module")
 def lab(tmp_path_factory):
     root = tmp_path_factory.mktemp("lab")
-    x = Lab(root, os.getenv("PINGDESK_TEST_EXE"))
+    x = Lab(root, os.getenv("INKHARBOR_TEST_EXE"))
     yield x
     x.close()
 
@@ -17,7 +17,7 @@ def lab(tmp_path_factory):
 def test_native_version_and_free_check(lab):
     before = len(lab.mock.calls)
     h = lab.api("check", "POST", {})
-    assert h["cli"] and h["ready"] and h["route"] == "CC Switch → PingCodes"
+    assert h["cli"] and h["ready"] and h["route"] == "CC Switch → 示例供应商"
     assert len(lab.mock.calls) == before
 
 
@@ -161,11 +161,6 @@ def test_native_arguments_and_separation():
     assert "--model" not in args
     assert "--session-id" in args
     assert "--resume" in cli_args(["claude"], "uuid", True, "opus")
-    assert (
-        ping_url("https://api.pingcodes.cc/")
-        and not ping_url("https://api.pingcodes.cc@other.invalid")
-        and not ping_url("https://api.pingcodes.cc:9999")
-    )
 
 
 def test_stream_normalization_no_duplicate_or_thinking():

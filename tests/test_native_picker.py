@@ -11,7 +11,7 @@ def test_packaged_folder_dialog_select_and_cancel(tmp_path):
     import ctypes as c, ctypes.wintypes as w
     import psutil
 
-    lab = Lab(tmp_path, os.getenv("PINGDESK_TEST_EXE"))
+    lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     pool = ThreadPoolExecutor(max_workers=1)
     u = c.windll.user32
     try:

@@ -69,11 +69,11 @@ def manifest(raw, sig, tag=None):
         d = json.loads(raw)
         expected = {
             "schema": 1,
-            "product": "PingDesk",
+            "product": "InkHarbor",
             "repository": REPOSITORY,
             "channel": "stable",
             "platform": "windows-x64",
-            "asset": "PingDesk.exe",
+            "asset": "InkHarbor.exe",
         }
         if (
             not isinstance(d, dict)

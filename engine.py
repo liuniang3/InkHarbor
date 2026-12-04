@@ -3,7 +3,7 @@
 import json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, uuid
 from collections import OrderedDict
 from pathlib import Path
-from urllib.parse import urlsplit
+from routes import RouteGuard, route_status
 
 WIN = os.name == "nt"
 HIDDEN = subprocess.CREATE_NO_WINDOW if WIN else 0
@@ -147,189 +147,6 @@ def cli_info(workspace, efforts=None):
         return cmd, version.group(0)
     except (OSError, subprocess.SubprocessError):
         return None, "Claude Code 没有正常启动，请检查安装后重新检测。"
-
-
-NOW_PROVIDER = "Now Coding 全球加速"
-
-
-def provider_url(value, host):
-    # Match the whole root; never accept userinfo, lookalike domains, paths or queries.
-    return isinstance(value, str) and bool(
-        re.fullmatch(
-            r"https://" + re.escape(host) + r"(?::443)?/?", value, re.ASCII | re.I
-        )
-    )
-
-
-def ping_url(value):
-    return provider_url(value, "api.pingcodes.cc")
-
-
-class RouteGuard:
-    """Process-scoped policy. There is deliberately no HTTP or preferences setter."""
-
-    def __init__(self, verify_nowcoding=False):
-        self.verification = verify_nowcoding
-        self.provider = NOW_PROVIDER if self.verification else "PingCodes"
-        self._profile = None
-        self._lock = threading.Lock()
-
-    def _pin(self, selected):
-        with self._lock:
-            if self._profile is None:
-                self._profile = selected
-            return self._profile == selected
-
-    def check(self):
-        def no(note):
-            return {"ready": False, "route": "未确认", "note": note}
-
-        try:
-            settings_path = (
-                Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-                / "settings.json"
-            )
-            cfg = jread(settings_path) if settings_path.exists() else {}
-            env = cfg.get("env", {})
-            if not isinstance(env, dict):
-                return no("Claude Code 用户配置格式不正确。")
-            for k in (
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-                "CLAUDE_CODE_USE_MANTLE",
-            ):
-                if any(
-                    str(v).lower() not in ("", "0", "false", "none")
-                    for v in (os.getenv(k), env.get(k))
-                ):
-                    return no("检测到另一种云服务配置，为避免扣错额度已暂停发送。")
-            urls = [
-                x
-                for x in (
-                    os.getenv("ANTHROPIC_BASE_URL"),
-                    env.get("ANTHROPIC_BASE_URL"),
-                )
-                if x
-            ]
-            if (
-                not urls
-                or any(not isinstance(x, str) or x.endswith("//") for x in urls)
-                or len({x.removesuffix("/") for x in urls}) != 1
-            ):
-                return no(
-                    f"未配置 {self.provider}，或环境变量与 Claude Code 用户设置的地址不一致。"
-                )
-            raw = urls[0]
-            if not self.verification and ping_url(raw):
-                return {
-                    "ready": True,
-                    "route": "PingCodes 直连",
-                    "note": "已识别官方接入地址。账号、余额和模型权限以首次实际回复为准。",
-                }
-            if not re.fullmatch(
-                r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+/?",
-                raw,
-                re.I | re.ASCII,
-            ):
-                return no(
-                    f"验证模式只接受 CC Switch 本机代理 → {self.provider}。"
-                    if self.verification
-                    else "Claude Code 当前没有指向 PingCodes。请先切换 Claude 服务商。"
-                )
-            p = urlsplit(raw)
-            cc = Path.home() / ".cc-switch"
-            devfile = cc / "settings.json"
-            device = jread(devfile) if devfile.exists() else {}
-            sid = device.get("currentProviderClaude")
-            db = sqlite3.connect(
-                (cc / "cc-switch.db").as_uri() + "?mode=ro", uri=True, timeout=1
-            )
-            try:
-                db.execute(
-                    "BEGIN"
-                )  # Match proxy and provider in the same read-only snapshot.
-                extra = ",enabled,proxy_enabled" if self.verification else ""
-                proxy = db.execute(
-                    "select listen_address,listen_port,auto_failover_enabled"
-                    + extra
-                    + " from proxy_config where app_type='claude'"
-                ).fetchone()
-                if (
-                    not proxy
-                    or proxy[0] not in ("127.0.0.1", "::1", "localhost")
-                    or int(proxy[1]) != p.port
-                ):
-                    return no("本机代理与 CC Switch 的 Claude 监听设置不匹配。")
-                if proxy[2] != 0:
-                    return no(
-                        "CC Switch 已开启自动故障转移或状态未知。请关闭 Claude 自动切换，以免使用其他服务商。"
-                    )
-                extra = (
-                    ",name,website_url,json_extract(meta,'$.apiFormat')"
-                    if self.verification
-                    else ""
-                )
-                rows = db.execute(
-                    "select id,json_extract(settings_config,'$.env.ANTHROPIC_BASE_URL')"
-                    + extra
-                    + " from providers where app_type='claude' and is_current=1"
-                ).fetchall()
-                if len(rows) != 1 or (sid and sid != rows[0][0]):
-                    return no(
-                        f"CC Switch 的 Claude 页没有唯一匹配的 {self.provider} 当前配置。"
-                    )
-                row = rows[0]
-                if self.verification:
-                    if proxy[0] != p.hostname or tuple(proxy[3:]) != (1, 1):
-                        return no(
-                            "验证要求 Claude 本机代理已启用，且监听地址和端口完全匹配。"
-                        )
-                    if (
-                        not sid
-                        or sid != row[0]
-                        or row[2] != NOW_PROVIDER
-                        or not all(
-                            provider_url(x, "nowcoding.ai") for x in (row[1], row[3])
-                        )
-                        or row[4] not in (None, "anthropic")
-                    ):
-                        return no(
-                            "未识别指定的 Now Coding 全球加速原生配置；已暂停验证。"
-                        )
-                    if any(
-                        not provider_url(x[0], "nowcoding.ai")
-                        for x in db.execute(
-                            "select url from provider_endpoints where app_type='claude' and provider_id=?",
-                            (sid,),
-                        )
-                    ):
-                        return no(
-                            "该配置还包含其他接入地址；为避免使用非指定路由，已暂停验证。"
-                        )
-                    if not self._pin(sid):
-                        return no(
-                            "本次验证选中的 Claude 配置已更换。请恢复原配置，或退出后重新开始验证。"
-                        )
-                elif not ping_url(row[1]):
-                    return no(
-                        "CC Switch 的 Claude 页尚未选中 PingCodes，或当前路由不一致。"
-                    )
-                return {
-                    "ready": True,
-                    "route": "CC Switch → " + self.provider,
-                    "note": "已核对本机代理、Claude 当前服务商及故障转移开关。检测本身不发送模型请求。",
-                }
-            finally:
-                db.close()
-        except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
-            return no(
-                f"无法确认当前服务商。请在 CC Switch 的 Claude 页检查 {self.provider} 后重新检测。"
-            )
-
-
-def route_status():
-    return RouteGuard().check()
 
 
 def user_turn(data):
@@ -480,7 +297,7 @@ def explain_error(s, code=None):
             "not logged in",
         )
     ):
-        return "认证没有通过。请检查 CC Switch 的 Claude 配置和订阅，再重新发送。"
+        return "认证没有通过。请在 Claude Code 中检查当前账号或供应商配置，再重新发送。"
     if any(
         x in s
         for x in (

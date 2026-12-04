@@ -7,9 +7,9 @@ from app_version import VERSION
 from update_crypto import manifest, sha_file, version_key
 from update_feed import Feed
 
-STAGE = re.compile(r"\.pingdesk-update-[0-9a-f]{32}\Z")
+STAGE = re.compile(r"\.inkharbor-update-[0-9a-f]{32}\Z")
 FILES = {
-    "PingDesk.exe",
+    "InkHarbor.exe",
     "update.json",
     "update.sig",
     "from.sha256",
@@ -23,7 +23,7 @@ FILES = {
 RESULTS = {
     "ok": "更新已安装。",
     "restored": "新版未能正常启动，已经恢复旧版。",
-    "unchanged": "程序未被替换。请关闭其他 PingDesk 窗口，或检查安装目录写权限，然后再试。",
+    "unchanged": "程序未被替换。请关闭其他 InkHarbor 窗口，或检查安装目录写权限，然后再试。",
     "recovery": "自动恢复未完成。请关闭工作台，使用同一目录下更新暂存文件夹中的 previous.bak 恢复，或重新解压便携包。",
 }
 
@@ -62,7 +62,7 @@ def cleanup(p):
 def new_stage(folder):
     import uuid
 
-    p = folder / (".pingdesk-update-" + uuid.uuid4().hex)
+    p = folder / (".inkharbor-update-" + uuid.uuid4().hex)
     p.mkdir(mode=0o700)
     return p
 
@@ -138,7 +138,7 @@ class Updater:
                 "installable": bool(
                     getattr(sys, "frozen", False)
                     and os.name == "nt"
-                    and Path(sys.executable).name.lower() == "pingdesk.exe"
+                    and Path(sys.executable).name.lower() == "inkharbor.exe"
                 ),
             }
 
@@ -147,8 +147,8 @@ class Updater:
         if not getattr(sys, "frozen", False) or os.name != "nt":
             raise Problem("自动安装只用于 Windows 便携版，请从发行包启动。", 409)
         target = Path(sys.executable)
-        if target.name.lower() != "pingdesk.exe" or not regular(target):
-            raise Problem("请保留可执行文件名 PingDesk.exe 或手动解压新版。", 409)
+        if target.name.lower() != "inkharbor.exe" or not regular(target):
+            raise Problem("请保留可执行文件名 InkHarbor.exe 或手动解压新版。", 409)
         with self.once():
             with d.lock:
                 idle(d)
@@ -162,7 +162,7 @@ class Updater:
             proc = None
             try:
                 stage = new_stage(target.parent)
-                candidate = stage / "PingDesk.exe"
+                candidate = stage / "InkHarbor.exe"
                 (stage / "update.json").write_bytes(raw)
                 (stage / "update.sig").write_bytes(sig)
                 with candidate.open("xb") as f:
@@ -235,7 +235,7 @@ def swap_and_restart(stage, target, info, args, root):
         if any(p.exists() for p in (backup, new, stage / "ack")):
             raise ValueError()
         shutil.copyfile(target, backup)
-        shutil.copyfile(stage / "PingDesk.exe", new)
+        shutil.copyfile(stage / "InkHarbor.exe", new)
         if (
             sha_file(backup) != old
             or sha_file(new) != info["sha256"]
@@ -286,8 +286,8 @@ def finish_update(parent, root, args):
         return 1
     exe = Path(sys.executable)
     stage = exe.parent
-    target = stage.parent / "PingDesk.exe"
-    if exe.name != "PingDesk.exe" or not good_stage(stage) or not regular(target):
+    target = stage.parent / "InkHarbor.exe"
+    if exe.name != "InkHarbor.exe" or not good_stage(stage) or not regular(target):
         return 1
     m = manifest(
         (stage / "update.json").read_bytes(), (stage / "update.sig").read_bytes()
@@ -310,7 +310,7 @@ def finish_update(parent, root, args):
     if not ph:
         return 1
     try:
-        with (target.parent / ".pingdesk-update.lock").open("a+b") as lock:
+        with (target.parent / ".inkharbor-update.lock").open("a+b") as lock:
             if lock.tell() == 0:
                 lock.write(b"0")
                 lock.flush()
@@ -343,7 +343,7 @@ def acknowledge(name):
             if not (stage / "installed").is_file():
                 continue
             try:
-                (stage / "PingDesk.exe").unlink()
+                (stage / "InkHarbor.exe").unlink()
             except PermissionError:
                 continue
             except FileNotFoundError:

@@ -2,15 +2,15 @@ param([Parameter(Mandatory)][string]$Directory,[string]$Python="python")
 $ErrorActionPreference='Stop';$project=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path;$dir=(Resolve-Path -LiteralPath $Directory).Path
 $ver=([IO.File]::ReadAllText((Join-Path $dir 'update.json')) | ConvertFrom-Json).version
 if($ver -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'){throw 'Invalid tag'}
-$tag="v$ver";$repo='liuniang3/PingDesk';$zip="PingDesk-$ver-Windows.zip"
+$tag="v$ver";$repo='liuniang3/InkHarbor';$zip="InkHarbor-$ver-Windows.zip"
 Push-Location -LiteralPath $project
 try {
   $head=git rev-parse HEAD;$tagHead=git rev-list -n 1 $tag
   if($LASTEXITCODE -ne 0 -or $head -ne $tagHead -or (git status --porcelain)){throw 'Tag a clean, committed revision first.'}
-  $visibility=gh repo view $repo --json visibility --jq .visibility;if($LASTEXITCODE -ne 0 -or $visibility -ne 'PRIVATE'){throw 'Expected the private PingDesk repository.'}
+  $visibility=gh repo view $repo --json visibility --jq .visibility;if($LASTEXITCODE -ne 0 -or $visibility -ne 'PRIVATE'){throw 'Expected the private InkHarbor repository.'}
   & $Python (Join-Path $PSScriptRoot 'audit-release.py') --source $project --assets $dir
   if($LASTEXITCODE -ne 0){throw 'Publish audit failed.'}
-  $assets=@('PingDesk.exe','update.json','update.sig',$zip) | ForEach-Object { $p=Join-Path $dir $_;if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw "Missing $_"};$p }
-  gh release create $tag --repo $repo --verify-tag --draft --title "PingDesk $ver" --notes "Windows x64 中文工作台。完整解压便携包；1.2.0 及以上可在连接与设置中检查签名更新。" @assets
+  $assets=@('InkHarbor.exe','update.json','update.sig',$zip) | ForEach-Object { $p=Join-Path $dir $_;if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw "Missing $_"};$p }
+  gh release create $tag --repo $repo --verify-tag --draft --title "InkHarbor $ver" --notes "Windows x64 中文工作台。完整解压便携包；墨港 1.3 及以上可在连接与设置中检查签名更新。" @assets
   if($LASTEXITCODE -ne 0){throw 'Release was not published.'}
 } finally {Pop-Location}

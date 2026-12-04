@@ -32,12 +32,12 @@ def signed(monkeypatch):
     def make(**kw):
         d = {
             "schema": 1,
-            "product": "PingDesk",
+            "product": "InkHarbor",
             "repository": REPOSITORY,
             "channel": "stable",
             "platform": "windows-x64",
             "version": "2.0.0",
-            "asset": "PingDesk.exe",
+            "asset": "InkHarbor.exe",
             "bytes": 4,
             "sha256": hashlib.sha256(b"good").hexdigest(),
             **kw,
@@ -92,7 +92,7 @@ def test_latest_asset_ids_and_length(signed, monkeypatch):
         "assets": [
             {"id": 1, "name": "update.json", "state": "uploaded", "size": len(raw)},
             {"id": 2, "name": "update.sig", "state": "uploaded", "size": 64},
-            {"id": 3, "name": "PingDesk.exe", "state": "uploaded", "size": 4},
+            {"id": 3, "name": "InkHarbor.exe", "state": "uploaded", "size": 4},
         ],
     }
     paths = []
@@ -139,7 +139,7 @@ def test_github_child_does_not_receive_model_or_ci_credentials(monkeypatch):
 def test_preinstall_validation_preserves_old_exe_and_data(
     tmp_path, monkeypatch, signed, case
 ):
-    target = tmp_path / "PingDesk.exe"
+    target = tmp_path / "InkHarbor.exe"
     target.write_bytes(b"original")
     root = tmp_path / "data"
     root.mkdir()
@@ -166,7 +166,7 @@ def test_preinstall_validation_preserves_old_exe_and_data(
     assert (
         target.read_bytes() == b"original"
         and history.read_bytes() == b"not touched"
-        and not list(tmp_path.glob(".pingdesk-update-*"))
+        and not list(tmp_path.glob(".inkharbor-update-*"))
         and not desk.closing
     )
     if case == "busy":
@@ -174,10 +174,10 @@ def test_preinstall_validation_preserves_old_exe_and_data(
 
 
 def test_failed_start_restores_previous_executable(tmp_path, monkeypatch):
-    target = tmp_path / "PingDesk.exe"
+    target = tmp_path / "InkHarbor.exe"
     target.write_bytes(b"OLD")
     stage = install.new_stage(tmp_path)
-    (stage / "PingDesk.exe").write_bytes(b"NEW")
+    (stage / "InkHarbor.exe").write_bytes(b"NEW")
     (stage / "from.sha256").write_text(crypto.sha_file(target))
     root = tmp_path / "history"
     root.mkdir()
@@ -189,11 +189,11 @@ def test_failed_start_restores_previous_executable(tmp_path, monkeypatch):
         return SimpleNamespace(poll=lambda: 1)
 
     monkeypatch.setattr(install, "start_app", launch)
-    mode = ["--no-browser", "--verify-nowcoding"]
+    mode = ["--no-browser", "--data-dir", str(root)]
     result = install.swap_and_restart(
         stage,
         target,
-        {"sha256": crypto.sha_file(stage / "PingDesk.exe"), "version": "2.0.0"},
+        {"sha256": crypto.sha_file(stage / "InkHarbor.exe"), "version": "2.0.0"},
         mode,
         root,
     )
@@ -218,7 +218,7 @@ def test_browser_update_error_and_authenticated_control(tmp_path):
     from playwright.sync_api import sync_playwright, expect
     from urllib.error import HTTPError
 
-    lab = Lab(tmp_path, os.getenv("PINGDESK_TEST_EXE"))
+    lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     try:
         for action, obj in [
             ("check", {"url": "https://example.invalid"}),
@@ -243,3 +243,77 @@ def test_browser_update_error_and_authenticated_control(tmp_path):
         assert not lab.mock.calls
     finally:
         lab.close()
+
+
+@pytest.mark.parametrize(
+    "path,accept",
+    [
+        ("latest", "application/vnd.github+json"),
+        ("assets/1", "application/octet-stream"),
+    ],
+)
+def test_gh_asset_transport_uses_binary_media_type(tmp_path, monkeypatch, path, accept):
+    import io
+
+    monkeypatch.setattr(network, "gh_binary", lambda: tmp_path / "gh.exe")
+    calls = []
+
+    class Process:
+        def __init__(self, args, **kw):
+            calls.append(args)
+            self.stdout = io.BytesIO(b"abc")
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(network.subprocess, "Popen", Process)
+    assert network.query(path, 3) == b"abc"
+    assert (
+        calls[0][calls[0].index("-H") + 1] == "Accept: " + accept
+        and calls[0][-1] == "repos/" + REPOSITORY + "/releases/" + path
+    )
+
+
+def test_segmented_downloader_preserves_order_and_bounds(monkeypatch):
+    import io, threading
+
+    size = 3 * 1024 * 1024 + 17
+    data = os.urandom(size)
+    seen = set()
+    lock = threading.Lock()
+
+    def chunk(path, cap, **kw):
+        a, b = kw["byte_range"]
+        assert path == "assets/42" and b - a + 1 == cap <= 512 * 1024
+        with lock:
+            seen.add(a)
+        return data[a : b + 1]
+
+    monkeypatch.setattr(network, "query", chunk)
+    out = io.BytesIO()
+    assert (
+        network.Feed().download(42, size, out) == size
+        and out.getvalue() == data
+        and len(seen) == 7
+    )
+
+
+def test_segmented_downloader_protocol_fallback_and_short(monkeypatch):
+    import io
+
+    size = 512 * 1024 + 10
+    out = io.BytesIO()
+
+    def fallback(path, cap, **kw):
+        if kw.get("byte_range"):
+            raise network.RangeUnsupported()
+        return kw["output"].write(b"a" * cap)
+
+    monkeypatch.setattr(network, "query", fallback)
+    assert network.Feed().download(5, size, out) == size
+    monkeypatch.setattr(network, "query", lambda *a, **kw: b"")
+    with pytest.raises(Problem):
+        network.Feed().download(5, size, io.BytesIO())

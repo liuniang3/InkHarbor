@@ -6,8 +6,8 @@ from offline_lab import Lab
 
 
 def test_projects_and_effort_in_browser(tmp_path):
-    lab = Lab(tmp_path, os.getenv("PINGDESK_TEST_EXE"))
-    snap = os.getenv("PINGDESK_QA_DIR")
+    lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
+    snap = os.getenv("INKHARBOR_QA_DIR")
     try:
         pa = tmp_path / "写作项目 A"
         pb = tmp_path / "资料项目 B"

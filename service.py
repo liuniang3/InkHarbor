@@ -69,8 +69,8 @@ class Job:
 
 
 class Desk:
-    def __init__(self, root, verify_nowcoding=False):
-        self.guard = RouteGuard(verify_nowcoding)
+    def __init__(self, root):
+        self.guard = RouteGuard()
         self.root = root
         self.workspace = root / "workspace"
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -97,8 +97,6 @@ class Desk:
             "ccSwitch": bool(cc_switch_exe()),
             "version": self.version,
             "appVersion": VERSION,
-            "provider": self.guard.provider,
-            "verification": self.guard.verification,
             "efforts": list(self.efforts),
             "busy": (
                 self.active.chat
@@ -171,7 +169,28 @@ class Desk:
             h = self.health()
             if not h["ready"]:
                 raise Problem(h["note"] if h["cli"] else h["version"], 412)
-            mid, native, resume = self.store.begin(cid, text, names, model, effort)
+            route = h["routeId"]
+            if "expectedRoute" in data and data["expectedRoute"] != route:
+                raise Problem(
+                    "发送前 CLI 连接发生变化。请重新检测，确认当前供应商后再发送。", 409
+                )
+            if chat.get("route_key") and chat["route_key"] != route:
+                raise Problem(
+                    "这段对话绑定的是另一条 CLI 连接，不会把原历史发给新供应商。请切回原连接，或新建对话。",
+                    409,
+                )
+            if (
+                chat["native"]
+                and not chat.get("route_key")
+                and data.get("confirmLegacyRoute") != route
+            ):
+                raise Problem(
+                    "旧版对话没有记录供应商。请先在界面确认此对话允许使用当前连接。",
+                    409,
+                )
+            mid, native, resume = self.store.begin(
+                cid, text, names, model, effort, route
+            )
             j = Job(cid, mid)
             self.jobs[j.id] = j
             self.active = j
