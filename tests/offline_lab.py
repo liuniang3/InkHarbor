@@ -76,7 +76,28 @@ class Mock(BaseHTTPRequestHandler):
             )
         project_tool = None
         marker = next((m for m in reversed(user) if "NATIVE_READ_TARGET=" in m), None)
-        if marker:
+        tail = messages[-1]["content"] if messages else []
+        permission_result = next((b for b in tail if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(tail, list) else None
+        prior_input = user[-2] if permission_result and len(user) >= 2 else ""
+        approval_marker = last if "PERMISSION_QA_" in last else prior_input if "PERMISSION_QA_" in prior_input else None
+        if approval_marker:
+            import re
+
+            target = re.search(r"PERMISSION_QA_(WRITE|READ|BASH)=([A-Za-z0-9_.-]+)", approval_marker)
+            result = permission_result
+            if result:
+                txt = "权限验收：CLI 未执行。" if result.get("is_error") else "权限验收：CLI 已执行。"
+            elif target and "PERMISSION_QA_" in last:
+                tool = {"WRITE": "Write", "READ": "Read", "BASH": "Bash"}[target[1]]
+                args = {"command": "echo inkharbor_permission_fixture"} if tool == "Bash" else {
+                    "file_path": str(self.server.fixture_root / "workspace" / target[2]),
+                    **({"content": "permission test marker\n"} if tool == "Write" else {}),
+                }
+                project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": tool, "input": args}
+                txt = ""
+            else:
+                txt = "收到。这里是本机验收回复，不消耗线上额度。"
+        elif marker:
             import re
 
             target = re.search(r"NATIVE_READ_TARGET=([A-Za-z0-9_.-]+)", marker)[1]
@@ -105,6 +126,12 @@ class Mock(BaseHTTPRequestHandler):
                     "input": {"file_path": target},
                 }
                 txt = ""
+        elif "INK_NATIVE_SKILL_QA" in last:
+            self.server.calls[-1]["native_skill_expanded"] = "SKILL_BODY_QA" in last and "<command-name>" in last
+            self.server.calls[-1]["skill_argument"] = "ARG_VALUE_17" in last
+            self.server.calls[-1]["skill_shell_disabled"] = "shell command execution disabled" in last.lower()
+            self.server.calls[-1]["unrelated_project_prompt"] = "UNRELATED_PROJECT_QA" in json.dumps(data, ensure_ascii=False)
+            txt = "原生技能验收：" + ("已加载技能。" if self.server.calls[-1]["native_skill_expanded"] else "未加载技能。")
         elif "COMPACT_FOCUS_QA" in last and "Detailed description of error" in last:
             self.server.calls[-1]["native_summary"] = True
             txt = "<summary>COMPACT-SUMMARY-PINE-27</summary>"
@@ -187,7 +214,7 @@ class Mock(BaseHTTPRequestHandler):
                     content_block={
                         "type": "tool_use",
                         "id": project_tool["id"],
-                        "name": "Read",
+                        "name": project_tool["name"],
                         "input": {},
                     },
                 )
@@ -234,8 +261,10 @@ class Lab:
         self.root = pathlib.Path(root)
         self.exe = exe
         self.proc = None
-        self.mock = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        from inkharbor import open_local_server
+        self.mock = open_local_server(ThreadingHTTPServer, Mock)
         self.mock.calls = []
+        self.mock.fixture_root = self.root
         self.mock.token_counts = 0
         self.mock.daemon_threads = True
         threading.Thread(target=self.mock.serve_forever, daemon=True).start()
@@ -298,6 +327,7 @@ class Lab:
                 "CLAUDE_CONFIG_DIR": str(self.cfg),
                 "GH_CONFIG_DIR": str(self.home / "offline-gh"),
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_DISABLE_POLICY_SKILLS": "1",  # Never read host-provisioned Skills in fixtures.
                 "DISABLE_AUTOUPDATER": "1",
                 "DISABLE_ERROR_REPORTING": "1",
                 "DISABLE_TELEMETRY": "1",

@@ -4,6 +4,8 @@ import json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, uuid
 from collections import OrderedDict
 from pathlib import Path
 from routes import RouteGuard, route_status
+from cli_control import ACCESS_MODES, EXTRA_PROMPTS, MANUAL_DETACHED, TOOL_NAME
+from skills_catalog import SKILL_NAME, RESERVED
 
 WIN = os.name == "nt"
 HIDDEN = subprocess.CREATE_NO_WINDOW if WIN else 0
@@ -161,6 +163,10 @@ def cli_info(workspace, efforts=None, features=None):
                 features.add("fork")
             if all(flag in helptext for flag in ("--input-format", "stream-json", "--no-session-persistence")):
                 features.add("slash")
+            if all(flag in helptext for flag in ("--settings", "--permission-mode", "dontAsk", "bypassPermissions", "stream-json")):
+                features.add("permission")
+            if all(flag in helptext for flag in ("--input-format", "stream-json", "--settings", "--no-session-persistence")):
+                features.add("skills")
         return cmd, version.group(0)
     except (OSError, subprocess.SubprocessError):
         return None, "Claude Code 没有正常启动，请检查安装后重新检测。"
@@ -207,20 +213,26 @@ def user_turn(data):
     return text, names, text + "".join(parts), model
 
 
-def parse_native_slash(text):
+def parse_native_slash(text, skill=None):
     """Return (built-in command, canonical CLI input), or None for ordinary text."""
+    if skill is not None and (not isinstance(skill, str) or not SKILL_NAME.fullmatch(skill) or skill in RESERVED):
+        raise Problem("Skill 名称无效。")
     if text == "/" or re.match(r"^/\s", text):
         raise Problem("请在斜杠菜单中选择命令。如需发送字面文本，请在 / 前加空格。")
     match = _SLASH_TOKEN.match(text)
     if not match:
+        if skill is not None:
+            raise Problem("Skill 与本轮输入不匹配。")
         return None
     name = match[1].lower()
-    if name not in NATIVE_SLASH:
+    if skill is not None and name != skill:
+        raise Problem("Skill 与本轮输入不匹配。")
+    if skill is None and name not in NATIVE_SLASH:
         raise Problem("这不是墨港可提交给 Claude Code 的斜杠命令。发送字面文本时，请在 / 前加空格。")
     if re.search(r"[\r\n\u2028\u2029]", text):
         raise Problem("斜杠命令必须单独写在一行。发送字面文本时，请在 / 前加空格。")
     argument = text[match.end():].strip()
-    if argument and name != "compact":
+    if argument and skill is None and name != "compact":
         raise Problem(f"/{name} 不接受参数，请单独发送。")
     return name, "/" + name + (" " + argument if argument else "")
 
@@ -237,7 +249,28 @@ def cli_stdin(prompt, slash=None):
     }, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None):
+def cli_env(profile=None):
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+           "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_RETRY_WATCHDOG": "0",
+           "CLAUDE_CODE_RESUME_INTERRUPTED_TURN": "0"}
+    if profile:
+        env.update(profile.settings.get("env", {}))
+    return env
+
+
+def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="read", profile=None):
+    if access not in ACCESS_MODES or (slash and (access != "read" or profile)):
+        raise Problem("工具权限选项无效。")
+    interactive = access != "read"
+    settings = dict(profile.settings) if profile else {}
+    if access == "manual":
+        settings["permissions"] = {"ask": ["*"]}
+        settings["sandbox"] = {"autoAllowBashIfSandboxed": False}
+    blocked = (*EXTRA_PROMPTS, *MANUAL_DETACHED) if access == "manual" else EXTRA_PROMPTS if interactive else ()
+    if profile:
+        # User selected one native slash skill; don't let the model dispatch
+        # additional installed skills through a tool in the same turn.
+        blocked += ("Skill",)
     if slash is not None and (slash not in NATIVE_SLASH or not resumed or fork):
         raise Problem("原生斜杠命令必须使用已有的 CLI 会话。")
     # CLI --fork-session is paired with a fixed assistant UUID from its own
@@ -249,24 +282,27 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--print",
             "--verbose",
             "--input-format",
-            "stream-json" if slash else "text",
+            "stream-json" if slash or interactive or profile else "text",
             "--output-format",
             "stream-json",
             "--include-partial-messages",
-            "--safe-mode",
+            *([] if profile and profile.local else ["--safe-mode"]),
             "--setting-sources",
-            "user",
+            profile.sources if profile else "user",
             "--strict-mcp-config",
             "--mcp-config",
             '{"mcpServers":{}}',
             "--permission-mode",
-            "dontAsk",
+            {"read": "dontAsk", "manual": "default", "full": "bypassPermissions"}[access],
             "--tools",
-            "Read,Glob,Grep" if project else "",
+            "default" if interactive else "Read,Glob,Grep" if project else "",
             "--resume" if resumed or fork else "--session-id",
             source,
         ]
-        + (["--disable-slash-commands"] if slash is None else
+        + (["--permission-prompt-tool", "stdio"] if interactive else [])
+        + (["--disallowedTools", ",".join(blocked)] if blocked else [])
+        + (["--settings", json.dumps(settings, ensure_ascii=False, separators=(",", ":"))] if settings else [])
+        + (["--disable-slash-commands"] if slash is None and not profile else
            ["--no-session-persistence"] if slash == "context" else [])
         + (["--fork-session", "--session-id", native_id, "--resume-session-at", anchor] if fork else [])
         + ([] if model == "default" else ["--model", model])
@@ -275,7 +311,8 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
 
 
 class Transcript:
-    def __init__(self):
+    def __init__(self, access="read"):
+        self.access = access
         self.parts = OrderedDict()
         self.current = "_"
         self.result = None
@@ -285,6 +322,8 @@ class Transcript:
         self.anchor = None
         self.tools = {}
         self.native_commands = set()
+        self.invokable_names = set()
+        self.permission_mode = None
         self.manual_compact = False
 
     def feed(self, item):
@@ -295,9 +334,11 @@ class Transcript:
         msg = item.get("message") or {}
         if typ == "system" and item.get("subtype") == "init":
             self.model = str(item.get("model", ""))[:100]
+            self.permission_mode = item.get("permissionMode")
             available = item.get("slash_commands")
             if isinstance(available, list):
                 self.native_commands.update(n for n in available if isinstance(n, str) and n in NATIVE_SLASH)
+                self.invokable_names.update(n for n in available if isinstance(n, str) and SKILL_NAME.fullmatch(n))
         elif typ == "system" and item.get("subtype") == "compact_boundary":
             meta = item.get("compact_metadata")
             if isinstance(meta, dict) and meta.get("trigger") == "manual":
@@ -330,7 +371,8 @@ class Transcript:
                 if isinstance(actual_model, str) and re.fullmatch(r"[A-Za-z0-9_./:@-]{1,100}", actual_model):
                     self.model = actual_model
                 names = [b.get("name") for b in (msg.get("content") or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
-                self.tools[key] = [n for n in names if isinstance(n, str) and n in ("Read", "Glob", "Grep")]
+                self.tools[key] = [n for n in names if isinstance(n, str) and
+                                   (n in ("Read", "Glob", "Grep") or self.access != "read" and TOOL_NAME.fullmatch(n))]
             blocks = {
                 i: b["text"]
                 for i, b in enumerate(msg.get("content") or [])
@@ -355,6 +397,22 @@ class Transcript:
                 )[:4000]
             elif not self.text and isinstance(item.get("result"), str):
                 self.parts["_"] = {0: item["result"]}
+
+    def skill_succeeded(self, name):
+        result = self.result or {}
+        if name not in self.invokable_names or not self.text.strip():
+            return False
+        # Inline/prompt skills send a normal native turn. Forked prompt skills
+        # can report zero main-thread turns but non-zero native model usage.
+        turns = result.get("num_turns")
+        model_usage = result.get("modelUsage")
+        return (type(turns) is int and turns > 0 or turns == 0 and isinstance(model_usage, dict) and any(
+            isinstance(row, dict) and type(row.get("outputTokens")) is int and row["outputTokens"] > 0
+            for row in model_usage.values()))
+
+    @property
+    def forked_skill(self):
+        return bool(self.result and self.result.get("num_turns") == 0)
 
     def slash_result(self, name):
         """Interpret only confirmed CLI output, never a regular model reply."""

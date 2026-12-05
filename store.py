@@ -374,9 +374,11 @@ class Store:
             return {"id": r["id"], "title": r["title"], "role": r["role"],
                     "text": r["text"].replace("\r\n", "\n").replace("\r", "\n")}
 
-    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None):
+    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="read"):
         mid = uid()
         stamp = now()
+        meta = {**({"slash": slash} if slash else {}), **({"skill": skill} if skill else {}),
+                **({"access": access} if access != "read" else {})}
         with self.lock, self.db:
             chat = self.chat(cid)
             native = chat["native"]
@@ -409,7 +411,7 @@ class Store:
                         json.dumps(quotes),
                         "{}",
                     ),
-                    (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps({"slash": slash}) if slash else "{}"),
+                    (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps(meta)),
                 ],
             )
         return mid, native or uid(), bool(native)

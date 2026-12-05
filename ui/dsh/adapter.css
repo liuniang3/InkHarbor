@@ -198,3 +198,17 @@ body {
   .composerfoot .composerKeys { display: none; }
   .composerfoot .slashTrigger { min-height: 24px; }
 }
+
+.dshShell .toolsleft .accesspick { padding-inline-start: 4px; }
+.dshShell .toolsleft .accesspick > svg:first-child { position: static; flex: none; }
+.dshShell .accesspick select { max-width: 122px; }
+.dshShell .fullAccessPick, .dshShell .fullAccessPick select { color: #a94723; }
+.approvalInput { margin: 10px 0; padding: 10px; max-height: min(50vh, 420px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font: 12px/1.55 ui-monospace, Consolas, monospace; user-select: text; }
+@media (max-width: 720px) {
+  .dshShell .composetools { align-items: flex-end; }
+  .dshShell .toolsleft { flex-wrap: wrap; gap: 5px; }
+  .dshShell .toolsleft .accessDivider { display: none; }
+  .dshShell .toolsleft .accesspick { padding-inline-start: 0; }
+  .dshShell .toolsleft .accesspick select { max-width: 90px; }
+  .dshShell .composetools > .send { flex: 0 0 auto; }
+}

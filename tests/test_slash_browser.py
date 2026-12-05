@@ -76,7 +76,8 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             sent = len(lab.mock.calls)
 
             box.fill("/co")
-            expect(menu.get_by_role("option")).to_have_count(2)
+            expect(menu.get_by_role("option", name="/compact", exact=False)).to_be_visible()
+            expect(menu.get_by_role("option", name="/code-review", exact=False)).to_be_visible()
             expect(menu.get_by_role("option", name="/context", exact=False)).to_have_attribute("aria-selected", "true")
             box.press("ArrowDown")
             expect(menu.get_by_role("option", name="/compact", exact=False)).to_have_attribute("aria-selected", "true")
@@ -119,6 +120,7 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             box.fill("/new")
             box.press("Enter")
             expect(box).to_have_value("/new")
+            expect(page.locator(".toast")).to_contain_text("当前仍有任务在运行，草稿已保留")
             stop.click()
             expect(page.get_by_text("已停止。本轮可能只保存了部分回答。", exact=True)).to_be_visible(timeout=16000)
             expect(trigger).to_be_enabled()

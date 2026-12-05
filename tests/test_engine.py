@@ -14,7 +14,25 @@ def lab(tmp_path_factory):
     x.close()
 
 
+def test_loopback_allocator_uses_browser_safe_ports_and_retries(monkeypatch):
+    import errno
+    import inkharbor
+    offsets = iter((0, 1))
+    calls = []
+    monkeypatch.setattr(inkharbor.secrets, "randbelow", lambda count: next(offsets))
+
+    def bind(address, handler):
+        calls.append(address)
+        if len(calls) == 1:
+            raise OSError(errno.EADDRINUSE, "already in use")
+        return address, handler
+
+    assert inkharbor.open_local_server(bind, inkharbor.Handler) == (("127.0.0.1", 49153), inkharbor.Handler)
+    assert calls == [("127.0.0.1", 49152), ("127.0.0.1", 49153)]
+
+
 def test_native_version_and_free_check(lab):
+    assert 49152 <= int(lab.origin.rsplit(":", 1)[1]) <= 65535
     before = len(lab.mock.calls)
     h = lab.api("check", "POST", {})
     assert h["cli"] and h["ready"] and h["route"] == "CC Switch → 示例供应商"

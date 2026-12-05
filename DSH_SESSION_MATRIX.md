@@ -8,11 +8,13 @@
 | `ui-workspace/session-actions`；`context-menus`、`session-reading`、`session-unarchive`、`session-archive-active` | 会话菜单和右键；重命名、标记已读/未读、会话 ID、进入项目目录、归档筛选、归档只读查看、停止并归档、恢复；项目重命名、打开所在文件夹、移除登记但保留原目录与历史 | `test_dsh_browser.py`、`test_dsh_sessions.py`、`test_native_picker.py` |
 | `ui-workspace` 的 fork 动作与 `ui-chat` 回合尾部 | 会话菜单从最近已完成回合分叉，也可从对话或轨迹选择此前已完成回合；首次主动发送才调用 `--resume` / `--fork-session` / `--session-id` / `--resume-session-at`，独立继续分支。原生编号与路由不复用到别的供应商 | `test_dsh_sessions.py` 实走正式 CLI 与隔离 loopback 服务，验证旧回合不含来源后续消息、分支能独立续聊、分叉与重启持久性 |
 | `ui-conversation/skeleton`、`ui-chat/TurnNavigator`、`ui-trajectory` | 对话/轨迹标签、回合预览和跳转、回到最新、状态/时间、复制/导出、展开/折叠轨迹、轨迹正文搜索和状态筛选、从轨迹回到原消息；Markdown 保留，外部图片不自动加载 | `test_dsh_browser.py`、`test_browser.py`、`test_reference_browser.py` |
-| `ui-session-panel` 与会话局部统计 | 右侧/全屏详情；消息轮数、原生 CLI 提供的输入输出/耗时、归档状态、项目、附件名、回到发送附件的消息。轨迹显示原生可见只读工具名、模型和缓存统计。不推测历史缺失数据 | `test_dsh_browser.py`、`test_dsh_sessions.py`、`test_projects.py` |
+| `ui-session-panel` 与会话局部统计 | 右侧/全屏详情；消息轮数、原生 CLI 提供的输入输出/耗时、归档状态、项目、附件名、回到发送附件的消息。轨迹显示原生可见工具名、模型和缓存统计。不推测历史缺失数据 | `test_dsh_browser.py`、`test_dsh_sessions.py`、`test_projects.py` |
 | 墨港独有兼容项 | `inkharbor://session/…` 定位整段会话并可返回；旧的 `…/chat/…/message/…` 与选区授权继续有效；附件不代写提示词；原生文件夹选择置于前面；设置反馈在活跃对话框内 | `test_reference_browser.py`、`test_dsh_browser.py`、`test_dsh_sessions.py`、`test_native_picker.py`、真实签名更新验证 |
 
 ## 刻意保留的运行时边界
 
-- 当前范围是这份本机历史中的普通 Claude Code 会话，不是 dsh 插件平台或其全部工具。DeepSeek 账户、队列/运行中注入（steer）、后台任务、会话间自动投递、云同步、终端、远程节点、dsh 专属原始工具轨迹和插件视图不构造假实现。工作区是 Claude Code 的原生 cwd；拖动是排序，不跨工作区迁移原生会话。
-- 不显示未公开的推理正文、工具参数和原始输出。已保存附件仅保留名称；没有文件内容可伪造预览。原生 ID 尚不存在时，复制 ID 给出本机 ID，并明确提示；复制链接始终使用稳定的本机 ID，不包含端口、访问令牌、文件路径、CLI ID 或正文。
+- 当前范围是这份本机历史中的普通 Claude Code 会话，不是 dsh 插件平台或其全部工具。DeepSeek 账户、队列/运行中注入（steer）、后台任务、会话间自动投递、云同步、独立交互式终端、远程节点、dsh 专属原始工具轨迹和插件视图不构造假实现。工作区是 Claude Code 的原生 cwd；拖动是排序，不跨工作区迁移原生会话。
+- 历史与轨迹不显示未公开的推理正文、工具参数和原始输出；待审批的实际工具参数只临时显示在原生授权弹窗。已保存附件仅保留名称；没有文件内容可伪造预览。原生 ID 尚不存在时，复制 ID 给出本机 ID，并明确提示；复制链接始终使用稳定的本机 ID，不包含端口、访问令牌、文件路径、CLI ID 或正文。
 - 原版 Claude Code CLI 2.1.185 实测支持已完成回合检查点。尚未生成新原生检查点的升级历史仍可继续、查看和归档，但不能伪造检查点；也不会通过复制显示记录、自动发一条消息或重新拼提示来建立原生分叉。原版 CLI 不支持目标位置时，发送失败并保持分支待续聊，不回退或自动重试。
+
+- v1.7.0 的输入区增加原生 Skills 发现与调用、只读/手动审批/完全访问选择、原生工具授权弹窗。工具控制消息仍由 Claude Code CLI 解析和执行；不引入 dsh 后端、插件桥或额外系统提示词。手动审批只对 CLI 实际转发的主会话工具请求生效；子任务需要授权的操作由 CLI 拒绝。

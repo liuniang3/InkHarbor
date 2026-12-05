@@ -8,6 +8,7 @@
 !/RELEASING.md
 !/VERIFICATION.md
 !/app_version.py
+!/cli_control.py
 !/engine.py
 !/folders.py
 !/inkharbor.py
@@ -29,6 +30,7 @@
 !/scripts/verify-private-upgrade.py
 !/scripts/verify_upgrade.py
 !/service.py
+!/skills_catalog.py
 !/store.py
 !/tests/offline_lab.py
 !/tests/test_browser.py
@@ -36,12 +38,15 @@
 !/tests/test_dsh_sessions.py
 !/tests/test_engine.py
 !/tests/test_native_picker.py
+!/tests/test_permissions.py
 !/tests/test_project_browser.py
 !/tests/test_projects.py
 !/tests/test_reference_browser.py
 !/tests/test_references.py
 !/tests/test_routes.py
 !/tests/test_sidebar.py
+!/tests/test_skills.py
+!/tests/test_skills_permissions_browser.py
 !/tests/test_slash.py
 !/tests/test_slash_browser.py
 !/tests/test_updater.py

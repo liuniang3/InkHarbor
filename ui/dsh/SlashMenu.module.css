@@ -38,3 +38,14 @@
 .rowHead small { color: var(--muted); }
 .kind { margin-inline-start: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .description { color: var(--muted); font-size: 11px; }
+
+.title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.refresh { font: inherit; color: var(--green); border: 0; padding: 2px 5px; border-radius: 4px; }
+.refresh:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, #f1f2f4); }
+.catalogNote { margin: 2px 8px; padding: 1px 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.rowHead { min-width: 0; flex-wrap: wrap; }
+.rowHead code, .rowHead small { overflow-wrap: anywhere; }
+
+.filters { display: flex; gap: 4px; align-items: center; }
+.filters button { font: inherit; padding: 3px 7px; border-radius: 5px; color: var(--muted); }
+.filters button[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-hover, #f1f2f4); color: var(--ink); }

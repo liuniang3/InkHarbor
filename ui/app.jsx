@@ -123,6 +123,7 @@ const effortNames = {
   xhigh: "超高",
   max: "最高",
 };
+const accessNames = { read: "只读", manual: "手动审批", full: "完全访问" };
 const modelNames = {
   default: "跟随 CLI",
   sonnet: "Sonnet",
@@ -311,6 +312,11 @@ function App() {
     [cid, C] = useState(null),
     [detail, D] = useState(null),
     [drafts, W] = useState(() => readSession("inkharbor-drafts", {})),
+    [skillCatalogs, setSkillCatalogs] = useState({}),
+    [accessSelections, setAccessSelections] = useState({}),
+    [fullRequest, setFullRequest] = useState(null),
+    [approvalBatch, setApprovalBatch] = useState(null),
+    [approvalBusy, setApprovalBusy] = useState(""),
     [query, Q] = useState(""),
     [modal, M] = useState(""),
     [toast, T] = useState(""),
@@ -341,6 +347,8 @@ function App() {
     input = useRef(null),
     attach = useRef(null),
     busy = useRef(false),
+    skillRequests = useRef(new Map()),
+    approvalPosting = useRef(null),
     mounted = useRef(true);
   const thisProject = projects.find((p) => p.id === project) || (detail?.workspace?.id === project ? detail.workspace : null),
     projectName = thisProject?.name || "普通对话";
@@ -351,6 +359,13 @@ function App() {
       effort: detail?.effort || baseEffort,
       ...(drafts[dk] || {}),
     };
+  const chosenAccess = accessSelections[dk];
+  // Never persist a permission escalation in drafts or across a browser reload.
+  const access = health?.permissionModes?.includes(chosenAccess?.mode) &&
+    (chosenAccess.mode !== "full" || chosenAccess.route === health?.routeId) ? chosenAccess.mode : "read";
+  const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
+  const skillCatalogue = skillCatalogs[skillKey];
+  const requestedApproval = approvalBatch?.items?.[0];
   const sessionView = panelState[cid]?.view || "chat";
   const detailsMode = panelState[cid]?.details || "";
   const term = query.trim();
@@ -368,18 +383,44 @@ function App() {
   const titles = React.useMemo(() => new Map(list.map(c => [c.id, c.title])), [list]);
   const readingFiles = readingKeys.has(dk);
   const active = detail?.active;
+  // Until the initial session/project and its detail are restored there is no
+  // stable draft target. Do not let an early Enter silently drop a turn.
+  const composerRestoring = !sidebar || (!!cid && detail?.id !== cid);
   const otherBusy = health?.busy && health.busy !== cid;
   const notify = useCallback((s) => {
     T(s);
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
-  const canEditSlash = !posting && !readingFiles && !active && !otherBusy && !detail?.archived && (!cid || !!detail) && !modal;
+  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !otherBusy && !detail?.archived && !modal && !requestedApproval;
+  function fetchSkills(force = false) {
+    if (!health?.ready || !health.skillsAvailable || active || otherBusy) return Promise.resolve(null);
+    if (skillRequests.current.has(skillKey)) return skillRequests.current.get(skillKey);
+    if (!force && skillCatalogue?.status === "ready") return Promise.resolve(skillCatalogue);
+    const key = skillKey;
+    setSkillCatalogs(old => ({ ...old, [key]: { ...old[key], status: "loading" } }));
+    const result = api("skills/catalog", "POST", { project, expectedRoute: health.routeId }).then(data => {
+      const state = { ...data, status: "ready" };
+      if (mounted.current) setSkillCatalogs(old => ({ ...old, [key]: state }));
+      return state;
+    }).catch(e => {
+      if (mounted.current) setSkillCatalogs(old => ({ ...old, [key]: { status: "error", skills: [], note: e.message } }));
+      return null;
+    }).finally(() => skillRequests.current.delete(key));
+    skillRequests.current.set(key, result);
+    return result;
+  }
   const slash = useSlashMenu({
     text: draft.text, draftKey: dk, enabled: canEditSlash, input, onChange: updateText, notify,
     nativeCommands: health?.slashCommands || [], nativeReady: detail?.nativeReady,
     models: modelNames, efforts: Object.fromEntries(["auto", ...(health?.efforts || [])].map(key => [key, effortNames[key]])),
+    skillRows: skillCatalogue?.skills || [], skillStatus: !health?.ready || !health.skillsAvailable ? "unavailable" : skillCatalogue?.status,
+    skillNote: skillCatalogue?.note || (!health?.ready ? "CLI 连接未确认，暂无法读取 Skills。" : !health.skillsAvailable ? "当前 CLI 版本暂不支持读取 Skills。" : ""),
+    refreshSkills: () => fetchSkills(true),
   });
+  useEffect(() => {
+    if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.ready && health.skillsAvailable) fetchSkills();
+  }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.ready, health?.skillsAvailable]);
   const commandHint = slash.intent?.entry?.hint;
   const patch = (obj, key = dk) =>
     W((old) => ({
@@ -493,23 +534,24 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (!active || !cid) return;
+    const run = active || health?.activeRun;
+    if (!run) { setApprovalBatch(null); return; }
     const ctl = new AbortController();
     let rev = -1;
-    const id = cid;
     (async () => {
       while (!ctl.signal.aborted) {
         try {
           const r = await api(
-            "runs/" + active + "?after=" + rev,
+            "runs/" + run + "?after=" + rev,
             "GET",
             undefined,
             ctl.signal,
           );
-          if (ctl.signal.aborted || selected.current !== id) break;
+          if (ctl.signal.aborted) break;
           rev = r.rev;
+          setApprovalBatch(r.state === "running" && r.approvals?.length ? { run, chat: r.chat, items: r.approvals } : null);
           D((old) =>
-            !old || old.id !== id || old.active !== active
+            !old || old.id !== r.chat || old.active !== run
               ? old
               : {
                   ...old,
@@ -522,14 +564,15 @@ function App() {
           );
           if (r.state !== "running") {
             ST(false);
-            await Promise.all([load(id), listRefresh(), healthRefresh()]);
-            if (selected.current === id && document.visibilityState === "visible") await markRead(id, false);
+            await Promise.all([selected.current === r.chat ? load(r.chat) : null, listRefresh(), healthRefresh()]);
+            if (selected.current === r.chat && document.visibilityState === "visible") await markRead(r.chat, false);
             break;
           }
         } catch (e) {
           if (ctl.signal.aborted) break;
           if (e.status === 404) {
-            load(id).catch(() => {});
+            setApprovalBatch(null);
+            Promise.allSettled([selected.current ? load(selected.current) : null, healthRefresh()]);
             break;
           }
           notify("连接暂时中断，正在恢复显示；不会重新发送问题。");
@@ -538,7 +581,7 @@ function App() {
       }
     })();
     return () => ctl.abort();
-  }, [active, cid]);
+  }, [active, health?.activeRun, cid]);
   useEffect(() => { saveSession("inkharbor-dsh-views", panelState); }, [panelState]);
   useEffect(() => { saveSession("inkharbor-dsh-rail", sideCollapsed); }, [sideCollapsed]);
   useEffect(() => { saveSession("inkharbor-dsh-width", sideWidth); }, [sideWidth]);
@@ -649,21 +692,67 @@ function App() {
     patch({ quotes: { ...draft.quotes, [preview.uri]: { start, end, route: health.routeId } } });
     setPreview(null); M("");
   }
+  function chooseAccess(mode) {
+    if (composerRestoring || busy.current || active || otherBusy || !health?.permissionModes?.includes(mode)) return;
+    if (mode === "full") {
+      if (!health?.ready) { M("setup"); return; }
+      setFullRequest({ key: dk, route: health.routeId }); M("fullAccess");
+    } else {
+      setAccessSelections(old => ({ ...old, [dk]: { mode } }));
+    }
+  }
+  function confirmAccess() {
+    if (fullRequest?.key === dk && fullRequest.route === health?.routeId && health?.ready && !active && !otherBusy) {
+      setAccessSelections(old => ({ ...old, [dk]: { mode: "full", route: fullRequest.route } }));
+    } else notify("会话或 CLI 连接已变化，请重新确认权限。");
+    setFullRequest(null); M("");
+  }
+  async function respondApproval(decision) {
+    if (!requestedApproval || approvalPosting.current) return;
+    const item = requestedApproval, run = approvalBatch.run;
+    approvalPosting.current = item.id; setApprovalBusy(item.id);
+    try {
+      await api(`runs/${run}/approval/${item.id}`, "POST", { decision });
+      setApprovalBatch(old => old?.run === run ? { ...old, items: old.items.filter(q => q.id !== item.id) } : old);
+    } catch (e) {
+      notify(e.message);
+      if (e.status === 409 || e.status === 404) setApprovalBatch(old => old?.run === run ? { ...old, items: old.items.filter(q => q.id !== item.id) } : old);
+    } finally {
+      approvalPosting.current = null; setApprovalBusy("");
+    }
+  }
   async function send(confirmedRoute = null) {
-    if (busy.current || active || otherBusy || detail?.archived || (cid && !detail)) return;
+    if (composerRestoring || busy.current || detail?.archived) return;
+    if (active || otherBusy) { notify("当前仍有任务在运行，草稿已保留；完成或停止后再发送。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim()) {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
       return;
     }
+    let skill = null, nativeCommand = false;
     if (slash.intent) {
-      const { name, entry, args, multiline } = slash.intent;
+      const { name, args, multiline } = slash.intent;
+      let entry = slash.intent.entry;
       if (!name) { slash.show(); return; }
-      if (!entry) { notify("此命令未适配。若要按普通文本发送，请在 / 前加空格。"); return; }
+      if (!entry && !multiline && health?.ready && health.skillsAvailable) {
+        const text = draft.text, epoch = navEpoch.current;
+        busy.current = true; P(true);
+        try {
+          const found = await fetchSkills(skillCatalogue?.status === "ready");
+          if (epoch !== navEpoch.current || input.current?.value !== text) return;
+          const row = found?.skills?.find(c => c.name === name);
+          if (row) entry = { ...row, acceptsArgs: true, kind: "skill" };
+        } finally { busy.current = false; P(false); }
+      }
+      if (!entry) { notify("此命令未适配或 Skill 未加载。若要按普通文本发送，请在 / 前加空格。"); return; }
       if (multiline) { notify("斜杠命令必须单独写在一行。若要发送字面文本，请在 / 前加空格。"); return; }
       if (args && !entry.acceptsArgs && !entry.values) { notify(`/${name} 不接受参数，请单独运行。`); return; }
       if (entry.kind === "local") {
-        if (name === "help") { slash.fill("/", true); return; }
+        if (name === "help" || name === "skills" || name === "reload-skills") {
+          if (name === "help") slash.showAll();
+          else { fetchSkills(name === "reload-skills"); slash.showSkills(); }
+          return;
+        }
         const value = args.toLowerCase();
         if (entry.values) {
           if (!value) { slash.fill(`/${name} `, true); return; }
@@ -678,6 +767,8 @@ function App() {
         return;
       }
       if (entry.blocked) { notify(entry.blocked + "。"); return; }
+      skill = entry.kind === "skill" ? entry.name : null;
+      nativeCommand = entry.kind === "native";
       if (draft.files.length || /inkharbor:\/\//i.test(draft.text) || Object.keys(draft.quotes).length) {
         notify("原生命令请单独运行，不能附带材料、内部链接或引用原文。草稿已保留。"); return;
       }
@@ -701,6 +792,9 @@ function App() {
       text: draft.text,
       model: draft.model,
       effort: draft.effort,
+      access: nativeCommand ? "read" : access,
+      ...(!nativeCommand && access === "full" ? { confirmFullAccess: true } : {}),
+      ...(skill ? { skill } : {}),
       project,
       files: draft.files,
       ...(quotes.length ? { quotedReferences: quotes.map(([uri, q]) => ({ uri, start: q.start, end: q.end })), referenceRoute: quotes[0][1].route } : {}),
@@ -714,6 +808,11 @@ function App() {
         C(id);
         sessionStorage.setItem("inkharbor-chat", id);
         W((old) => ({ ...old, [id]: old[src] || EMPTY }));
+        const newId = id;
+        setAccessSelections(old => {
+          if (!old[src]) return old;
+          const next = { ...old, [newId]: old[src] }; delete next[src]; return next;
+        });
       }
       await api("chats/" + id + "/turn", "POST", body);
       W((old) => {
@@ -760,7 +859,7 @@ function App() {
   }
   async function addFiles(items) {
     const key = dk;
-    if (!items?.length || fileReads.current.has(key) || busy.current || active) return;
+    if (composerRestoring || !items?.length || fileReads.current.has(key) || busy.current || active) return;
     fileReads.current.add(key); setReadingKeys(new Set(fileReads.current));
     try {
       const next = [...draft.files];
@@ -887,6 +986,7 @@ function App() {
   }
   function newChatIn(pid) {
     if (busy.current) return;
+    setAccessSelections(old => { const next = { ...old }; delete next[`_new:${pid || "personal"}`]; return next; });
     Q("");
     pick(null, pid);
     focusComposerSoon();
@@ -1194,7 +1294,8 @@ function App() {
                 aria-label="消息"
                 {...slash.textarea}
                 aria-describedby={[draft.files.length ? "attachment-hint" : "", commandHint ? "slash-command-hint" : ""].filter(Boolean).join(" ") || undefined}
-                placeholder="输入消息，或键入 / 查看命令…"
+                disabled={composerRestoring}
+                placeholder={composerRestoring ? "正在恢复会话…" : "输入消息，或键入 / 查看命令…"}
                 value={draft.text}
                 onChange={(e) => slash.change(e.target.value)}
                 onKeyDown={(e) => {
@@ -1220,7 +1321,7 @@ function App() {
                   <button
                     className="attach"
                     onClick={() => attach.current?.click()}
-                    disabled={!!active || posting || readingFiles}
+                    disabled={composerRestoring || !!active || posting || readingFiles}
                     title="支持文本材料，每次最多 4 份，合计 96 KiB"
                   >
                     <Paperclip size={16} />
@@ -1233,7 +1334,7 @@ function App() {
                       aria-label="模型"
                       value={draft.model}
                       onChange={(e) => patch({ model: e.target.value })}
-                      disabled={!!active}
+                      disabled={composerRestoring || !!active}
                     >
                       {Object.entries(modelNames).map(([k, v]) => (
                         <option key={k} value={k}>
@@ -1253,7 +1354,7 @@ function App() {
                       aria-label="思考深度"
                       value={draft.effort}
                       onChange={(e) => patch({ effort: e.target.value })}
-                      disabled={!!active || posting}
+                      disabled={composerRestoring || !!active || posting}
                     >
                       {["auto", ...(health?.efforts || [])].map((k) => (
                         <option key={k} value={k}>
@@ -1262,6 +1363,17 @@ function App() {
                       ))}
                     </select>
                     <ChevronDown size={13} />
+                  </label>
+                  <i className="accessDivider" />
+                  <label className={cx("modelpick", "accesspick", (active ? detail?.activeAccess : access) === "full" && "fullAccessPick")}
+                    title="工具权限：只读、逐次手动审批、完全访问（跳过一般工具授权）">
+                    <ShieldCheck size={15}/>
+                    <select aria-label="工具权限" value={active ? detail?.activeAccess || "read" : access} onChange={e => chooseAccess(e.target.value)}
+                      disabled={composerRestoring || !!active || posting || !!otherBusy || !!requestedApproval}>
+                      {Object.entries(accessNames).filter(([key]) => key === "read" || health?.permissionModes?.includes(key)).map(([key, name]) =>
+                        <option key={key} value={key}>{name}</option>)}
+                    </select>
+                    <ChevronDown size={13}/>
                   </label>
                 </div>
                 {active ? (
@@ -1277,7 +1389,7 @@ function App() {
                   <button
                     disabled={
                       posting || readingFiles ||
-                      (cid && !detail) ||
+                      composerRestoring ||
                       !!otherBusy ||
                       !draft.text.trim()
                     }
@@ -1613,7 +1725,19 @@ function App() {
           </div>
         </Modal>
       )}
-      {!modal && toast && (
+      {modal === "fullAccess" && fullRequest && <Modal title="启用完全访问权限？" eyebrow="CLAUDE CODE 权限" close={() => { setFullRequest(null); M(""); }}>
+        <p className="desc">完全访问使用 Claude Code 原生 bypassPermissions。模型可使用工作台开放的内置工具读取、修改或删除本机文件，以及运行命令，不再逐次询问一般工具权限。并不只限于「{projectName}」文件夹。</p>
+        <p className="desc">仅对当前页面的此会话生效；刷新页面或新建会话回到只读。不会提升 Windows 系统权限，Claude Code 自身策略仍适用。请只在你信任任务和目录时选择。</p>
+        <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
+      </Modal>}
+      {requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
+        <p className="desc">会话：{titles.get(approvalBatch.chat) || "当前会话"} · 工具：<strong>{requestedApproval.tool}</strong></p>
+        <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗或等待 120 秒超时将拒绝此次调用。</p>
+        <pre className="approvalInput" aria-label="工具调用参数">{requestedApproval.input}</pre>
+        {approvalBatch.items.length > 1 && <small>另有 {approvalBatch.items.length - 1} 项等待审批。</small>}
+        <div className="modalactions"><button className="quiet" disabled={!!approvalBusy} onClick={() => respondApproval("deny")} autoFocus>拒绝</button><button className="primary" disabled={!!approvalBusy} onClick={() => respondApproval("allow")}>仅允许此次</button></div>
+      </Modal>}
+      {!modal && !requestedApproval && toast && (
         <div className="toast" role="status">
           {toast}
         </div>

@@ -1,6 +1,6 @@
 """InkHarbor windowless local launcher + authenticated loopback web server."""
 
-import argparse, hmac, json, mimetypes, os, re, secrets, sys, threading, time, webbrowser
+import argparse, errno, hmac, json, mimetypes, os, re, secrets, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -18,6 +18,22 @@ class Server(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         pass  # Never dump a prompt, key, or token to a log.
+
+
+def open_local_server(server_class, handler_class):
+    # Windows may be configured to use low ephemeral ports. Port 0 can then
+    # select a port browsers refuse (e.g. 1719). Pick only dynamic/private
+    # high ports and let bind atomically resolve collisions; still loopback only.
+    last_error = None
+    for _ in range(64):
+        port = 49152 + secrets.randbelow(16384)
+        try:
+            return server_class(("127.0.0.1", port), handler_class)
+        except OSError as e:
+            if e.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(e, "winerror", None) not in (10013, 10048):
+                raise
+            last_error = e
+    raise OSError("没有可用的本机工作台端口。") from last_error
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -107,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/check" and method == "POST":
                 self.body()
                 return self.reply(200, d.health(refresh=True))
+            if p == "/api/skills/catalog" and method == "POST":
+                return self.reply(200, d.skills_catalog(self.body()))
             if p == "/api/preferences" and method == "GET":
                 return self.reply(200, d.store.prefs())
             if p == "/api/preferences" and method == "PATCH":
@@ -185,6 +203,13 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
             if m and method == "POST":
                 return self.reply(202, {"run": d.submit(m[1], self.body())})
+            m = re.fullmatch("/api/runs/" + UUID + "/approval/" + UUID, p)
+            if m and method == "POST":
+                body = self.body()
+                if set(body) != {"decision"}:
+                    raise Problem("无效的工具权限答复。")
+                d.approval(m[1], m[2], body["decision"])
+                return self.reply(200, {"ok": True})
             m = re.fullmatch("/api/runs/" + UUID + "(/stop)?", p)
             if m:
                 j = d.job(m[1])
@@ -326,7 +351,7 @@ def main():
     try:
         marker.unlink(missing_ok=True)
         d = Desk(root)
-        server = Server(("127.0.0.1", 0), Handler)
+        server = open_local_server(Server, Handler)
         server.desk = d
         server.updater = Updater(root, launch_args)
         server.token = secrets.token_urlsafe(36)

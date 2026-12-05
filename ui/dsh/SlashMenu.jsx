@@ -19,11 +19,13 @@ function readCommand(text, commands) {
     entry: commands.find(c => c.name === name) };
 }
 
-export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, nativeReady, models, efforts, onChange, notify }) {
+export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, nativeReady, models, efforts, onChange, notify,
+                               skillRows, skillStatus, skillNote, refreshSkills }) {
   const [focused, focus] = useState(false);
   const [dismissed, dismiss] = useState(null);
   const [active, select] = useState(null);
   const [composing, setComposing] = useState(false);
+  const [skillsOnly, setSkillsOnly] = useState(false);
   const ime = useRef(false);
   const commands = [
     ...nativeCommands.map(c => ({ ...c, kind: "native", acceptsArgs: c.name === "compact",
@@ -32,16 +34,21 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
     shortcut("model", "设置本草稿的模型", models),
     shortcut("effort", "设置本草稿的思考深度", efforts),
     shortcut("help", "打开斜杠命令列表"),
+    shortcut("skills", "查看 Claude Code 的本机 Skills"),
+    shortcut("reload-skills", "重新发现已安装和当前项目的 Skills"),
+    ...(skillRows || []).map(row => ({ ...row, kind: "skill", acceptsArgs: true,
+      hint: row.argument ? `参数：${row.argument} · 由 Claude Code 原生加载 Skill。` : "由 Claude Code 原生加载 Skill，可在名称后输入任务参数。" })),
   ];
   const intent = readCommand(text, commands);
   const prefix = commandPrefix.exec(text);
   let rows = null;
   if (prefix || (intent?.name === "" && text.trimEnd() === "/")) {
     const term = (prefix?.[1] || "").toLowerCase();
-    rows = commands.filter(c => c.name.startsWith(term)).map(c => ({
+    rows = commands.filter(c => c.name.startsWith(term) && (!skillsOnly || c.kind === "skill")).map(c => ({
       label: `/${c.name}`, detail: c.description, kind: c.kind, blocked: c.blocked,
       value: `/${c.name}${c.values || c.acceptsArgs ? " " : ""}`, reveal: !!c.values,
-      argument: c.acceptsArgs ? "[保留重点]" : c.values ? "[选项]" : "",
+      source: c.source,
+      argument: c.kind === "skill" ? c.argument || "[参数]" : c.acceptsArgs ? "[保留重点]" : c.values ? "[选项]" : "",
     }));
   } else if (intent?.entry?.values && !intent.multiline && /^[a-z0-9-]*$/i.test(intent.args)) {
     rows = Object.entries(intent.entry.values).filter(([key]) => key.startsWith(intent.args.toLowerCase())).map(([key, name]) => ({
@@ -51,13 +58,14 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
   const open = enabled && focused && !composing && dismissed !== text && rows !== null;
   const index = Math.min(active ?? 0, (rows?.length || 0) - 1);
   useEffect(() => {
-    dismiss(null); select(null); ime.current = false; setComposing(false);
+    dismiss(null); select(null); ime.current = false; setComposing(false); setSkillsOnly(false);
   }, [draftKey]);
   useEffect(() => {
     if (open && index >= 0) document.getElementById(optionId(index))?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [open, index]);
 
   function change(value) {
+    if (!value.startsWith("/")) setSkillsOnly(false);
     select(null); dismiss(null); onChange(value);
   }
   function fill(value, reveal = false) {
@@ -75,8 +83,11 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
       input.current?.focus({ preventScroll: true });
       return;
     }
-    fill(text.trim() ? text : "/", true);
+    setSkillsOnly(false); fill(text.trim() ? text : "/", true);
   }
+  function showSkills() { setSkillsOnly(true); fill("/", true); }
+  function showAll() { setSkillsOnly(false); fill("/", true); }
+  function filterSkills(only) { setSkillsOnly(only); select(null); }
   function keyDown(e) {
     // IME uses Enter, arrows and Escape to choose candidates, not to send.
     if (ime.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return true;
@@ -101,7 +112,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
   }
 
   return {
-    intent, open, listId, fill, show, change, keyDown,
+    intent, open, listId, fill, show, showSkills, showAll, change, keyDown,
     textarea: {
       onFocus: () => focus(true),
       onBlur: () => { focus(false); select(null); },
@@ -111,17 +122,23 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
       "aria-activedescendant": open && index >= 0 ? optionId(index) : undefined,
     },
     menu: open ? <div className={css.menu}>
-      <div className={css.title}>斜杠命令</div>
+      <div className={css.title}><div className={css.filters} aria-label="命令分类">
+        <button type="button" aria-label="全部斜杠命令" aria-pressed={!skillsOnly} onMouseDown={e => e.preventDefault()} onClick={() => filterSkills(false)}>全部</button>
+        <button type="button" aria-label="仅显示 Skills" aria-pressed={skillsOnly} onMouseDown={e => e.preventDefault()} onClick={() => filterSkills(true)}>Skills {skillRows?.length || 0}</button>
+      </div><button type="button" disabled={skillStatus === "loading" || skillStatus === "unavailable"}
+          onMouseDown={e => e.preventDefault()} onClick={refreshSkills} className={css.refresh}>刷新 Skills</button></div>
+      {skillStatus === "loading" && <div className={css.catalogNote} role="status">正在读取 Claude Code Skills…</div>}
+      {skillNote && <p className={css.catalogNote}>{skillNote}</p>}
       <ul className={css.list} id={listId} role="listbox" aria-label="斜杠命令">
         {rows.map((row, i) => <li key={row.value} id={optionId(i)} role="option"
           aria-selected={i === index} aria-disabled={!!row.blocked || undefined} className={css.option}
           onMouseDown={e => e.preventDefault()} onMouseMove={() => select(i)} onClick={() => choose(row)}>
           <div className={css.rowHead}><code>{row.label}</code>{row.argument && <small>{row.argument}</small>}
-            <span className={css.kind}>{row.kind === "native" ? "Claude Code" : "工作台"}</span></div>
+            <span className={css.kind}>{row.kind === "native" ? "Claude Code" : row.kind === "skill" ? ({personal:"个人 Skill", project:"项目 Skill", managed:"托管 Skill", bundled:"内置 Skill"}[row.source] || "Skill") : "工作台"}</span></div>
           <span className={css.description}>{row.detail}{row.blocked && ` · ${row.blocked}`}</span>
         </li>)}
       </ul>
-      {!rows.length && <div className={css.empty}>无匹配项；按字面发送时，在 / 前加空格。</div>}
+      {!rows.length && <div className={css.empty}>{skillsOnly && !text.slice(1).trim() ? "当前没有已加载的 Skills；可点击刷新。" : "无匹配项；按字面发送时，在 / 前加空格。"}</div>}
       <div className={css.keys}>↑ ↓ 选择 · Tab 补全 · Esc 关闭</div>
     </div> : null,
   };
