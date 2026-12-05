@@ -37,6 +37,8 @@ def main():
     data = root / "data"
     proj = root / "临时 项目"
     proj.mkdir()
+    other = root / "另一个项目"
+    other.mkdir()
     inst = root / "便携 程序"
     inst.mkdir()
     exe = inst / "InkHarbor.exe"
@@ -92,6 +94,7 @@ def main():
         report["from"] = h["appVersion"]
         report["to"] = VERSION
         pid = api("projects", "POST", {"path": str(proj)})["project"]["id"]
+        other_pid = api("projects", "POST", {"path": str(other)})["project"]["id"]
         cid = api("chats", "POST", {"project": pid})["id"]
         api("chats/" + cid, "PATCH", {"title": "升级前的本地记录"})
         api("preferences", "PATCH", {"lastProject": pid, "defaultEffort": "high"})
@@ -149,17 +152,22 @@ def main():
                 and d["title"] == "升级前的本地记录"
                 and [m["text"] for m in d["messages"]] == texts
             )
-            assert api("preferences")["defaultEffort"] == "high" and api("projects")[
-                "projects"
-            ][0]["path"] == str(proj)
-            stage = "check-latest"
+            assert api("preferences")["defaultEffort"] == "high"
+            assert {r["id"]: r["path"] for r in api("projects")["projects"]} == {
+                pid: str(proj),
+                other_pid: str(other),
+            }
+            stage = "sidebar"
             pg2 = browser.new_page(
                 locale="zh-CN", viewport={"width": 1280, "height": 855}
             )
             pg2.goto(origin + "/#key=" + new["key"])
-            pg2.get_by_role("navigation", name="对话记录").get_by_role(
-                "button", name="升级前保存的内部引用", exact=True
-            ).click()
+            nav = pg2.get_by_role("navigation", name="对话记录")
+            group = nav.get_by_role("button", name=proj.name, exact=True)
+            other_group = nav.get_by_role("button", name=other.name, exact=True)
+            expect(group).to_be_visible()
+            expect(other_group).to_be_visible()
+            nav.get_by_role("button", name="升级前保存的内部引用", exact=True).click()
             pg2.locator(".messageRef").click()
             expect(pg2.locator(".refTarget")).to_have_attribute(
                 "data-message-id", ids[1]
@@ -167,6 +175,36 @@ def main():
             expect(pg2.locator(".refTarget")).to_contain_text(texts[1])
             pg2.get_by_role("button", name="返回引用处", exact=True).click()
             expect(pg2.locator(".crumb b")).to_have_text("升级前保存的内部引用")
+            nav.get_by_role(
+                "button", name="置顶对话：升级前保存的内部引用", exact=True
+            ).focus()
+            pg2.keyboard.press("Enter")
+            pinned = nav.get_by_role("region", name="置顶", exact=True)
+            expect(
+                pinned.get_by_role("button", name="升级前保存的内部引用", exact=True)
+            ).to_be_visible()
+            group.click()
+            expect(group).to_have_attribute("aria-expanded", "false")
+            nav.get_by_role("button", name=f"置顶项目：{proj.name}", exact=True).click()
+            expect(
+                pinned.get_by_role("button", name=proj.name, exact=True)
+            ).to_have_attribute("aria-expanded", "false")
+            assert (
+                api("sidebar")["projects"][pid]["collapsed"]
+                and citing in api("sidebar")["chats"]
+            )
+            pg2.reload()
+            expect(other_group).to_be_visible()
+            expect(
+                pinned.get_by_role("button", name=proj.name, exact=True)
+            ).to_have_attribute("aria-expanded", "false")
+            expect(
+                pinned.get_by_role("button", name="升级前保存的内部引用", exact=True)
+            ).to_be_visible()
+            expect(
+                nav.get_by_role("button", name="升级前的本地记录", exact=True)
+            ).to_have_count(0)
+            stage = "check-latest"
             pg2.get_by_role("button", name="连接与设置", exact=True).click()
             pg2.get_by_role("button", name="检查更新", exact=True).click()
             expect(
@@ -186,6 +224,7 @@ def main():
             projectAndHistoryPreserved=True,
             preferencesPreserved=True,
             savedMessageReferenceResolved=True,
+            sidebarWorksWithMigratedHistory=True,
             stagingCleaned=True,
             subsequentCheck="up-to-date",
         )

@@ -65,9 +65,10 @@ def test_projects_and_effort_in_browser(tmp_path):
             field.fill(str(pb))
             button("使用此目录").click()
             expect(pg.locator(".projectCrumb")).to_have_text("资料项目 B")
-            expect(
-                pg.get_by_role("navigation", name="对话记录").get_by_role("button")
-            ).to_have_count(0)
+            nav = pg.get_by_role("navigation", name="对话记录")
+            expect(nav.locator(".chatSelect")).to_have_count(1)
+            expect(nav.get_by_role("button", name=a_title, exact=True)).to_be_visible()
+            expect(nav.get_by_text("还没有对话", exact=True).first).to_be_visible()
             expect(msg).to_have_value("")
             expect(eff).to_have_value("auto")
             msg.fill("B 未发送草稿")

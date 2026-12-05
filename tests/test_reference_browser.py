@@ -221,7 +221,7 @@ def test_message_links_across_chats_and_selected_context(tmp_path):
             pg.goto(lab.origin + "/#key=" + lab.key)
             switch("验收笔记")
             pg.get_by_role("navigation", name="对话记录").get_by_role(
-                "button", name="发布清单"
+                "button", name="发布清单", exact=True
             ).click()
             expect(title).to_have_text("发布清单")
             row(origin_user).locator(".messageRef").click()

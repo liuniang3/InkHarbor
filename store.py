@@ -6,6 +6,9 @@ from engine import Problem
 from references import LINKS
 
 
+PERSONAL_COLLAPSED = "sidebar.personalCollapsed"
+
+
 def uid():
     return str(uuid.uuid4())
 
@@ -30,6 +33,17 @@ class Store:
             self.db.execute(
                 "create table if not exists prefs (key text primary key, val text)"
             )
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS sidebar_projects(
+                    project TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    pinned_at INTEGER,
+                    collapsed INTEGER NOT NULL CHECK (collapsed IN (0,1))
+                );
+                CREATE TABLE IF NOT EXISTS sidebar_chats(
+                    chat TEXT PRIMARY KEY NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                    pinned_at INTEGER NOT NULL
+                );
+            """)
             if "quotes" not in {r[1] for r in self.db.execute("pragma table_info(messages)")}:
                 self.db.execute("ALTER TABLE messages ADD COLUMN quotes TEXT NOT NULL DEFAULT '[]'")
             columns = {r[1] for r in self.db.execute("pragma table_info(chats)")}
@@ -61,7 +75,9 @@ class Store:
             return {
                 "defaultEffort": "auto",
                 "lastProject": None,
-                **dict(self.db.execute("select key,val from prefs").fetchall()),
+                **dict(self.db.execute(
+                    "select key,val from prefs where key in ('defaultEffort', 'lastProject')"
+                ).fetchall()),
             }
 
     def set_prefs(self, data):
@@ -73,6 +89,66 @@ class Store:
                 data.items(),
             )
             return self.prefs()
+
+    def sidebar(self):
+        # Kept separate from history so polling and chat order do not overwrite sidebar state.
+        with self.lock:
+            return {
+                "projects": {
+                    pid: {"pinnedAt": pinned_at, "collapsed": bool(collapsed)}
+                    for pid, pinned_at, collapsed in self.db.execute(
+                        "select project,pinned_at,collapsed from sidebar_projects"
+                    )
+                },
+                "chats": dict(self.db.execute("select chat,pinned_at from sidebar_chats").fetchall()),
+                "personalCollapsed": self.db.execute(
+                    "select 1 from prefs where key=? and val='1'", (PERSONAL_COLLAPSED,)
+                ).fetchone() is not None,
+            }
+
+    def update_sidebar(self, group, ident, data):
+        allowed = {
+            "projects": {"pinned", "collapsed"},
+            "chats": {"pinned"},
+            "personal": {"collapsed"},
+        }[group]
+        if not data or set(data) - allowed or any(type(v) is not bool for v in data.values()):
+            raise Problem("侧边栏设置无效。")
+        with self.lock, self.db:
+            if group == "personal":
+                collapsed = data["collapsed"]
+                if collapsed:
+                    self.db.execute("insert or replace into prefs(key,val) values(?, '1')", (PERSONAL_COLLAPSED,))
+                else:
+                    self.db.execute("delete from prefs where key=?", (PERSONAL_COLLAPSED,))
+                return {"collapsed": collapsed}
+            if group == "chats":
+                self.chat(ident)
+                if not data["pinned"]:
+                    self.db.execute("delete from sidebar_chats where chat=?", (ident,))
+                    return {"pinnedAt": None}
+                self.db.execute(
+                    "insert into sidebar_chats(chat,pinned_at) values(?,?) on conflict(chat) do nothing",
+                    (ident, now()),
+                )
+                stamp = self.db.execute("select pinned_at from sidebar_chats where chat=?", (ident,)).fetchone()[0]
+                return {"pinnedAt": stamp}
+
+            self.project(ident)
+            row = self.db.execute("select pinned_at,collapsed from sidebar_projects where project=?", (ident,)).fetchone()
+            pinned_at, collapsed = row if row else (None, False)
+            if "pinned" in data:
+                pinned_at = (pinned_at if pinned_at is not None else now()) if data["pinned"] else None
+            collapsed = data.get("collapsed", bool(collapsed))
+            if pinned_at is None and not collapsed:
+                self.db.execute("delete from sidebar_projects where project=?", (ident,))
+            else:
+                self.db.execute(
+                    "insert into sidebar_projects(project,pinned_at,collapsed) values(?,?,?) "
+                    "on conflict(project) do update set pinned_at=excluded.pinned_at,collapsed=excluded.collapsed",
+                    (ident, pinned_at, int(collapsed)),
+                )
+            return {"pinnedAt": pinned_at, "collapsed": collapsed}
 
     def projects(self):
         with self.lock:

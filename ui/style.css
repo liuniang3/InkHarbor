@@ -69,19 +69,19 @@ textarea {
   overflow: hidden;
 }
 .side {
-  width: 255px;
+  width: 268px;
   flex: none;
   display: flex;
   flex-direction: column;
   background: var(--panel);
   border-right: 1px solid var(--line);
-  padding: 31px 19px 15px;
+  padding: 25px 14px 13px;
 }
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 5px 31px;
+  padding: 0 5px 23px;
 }
 .mark {
   width: 41px;
@@ -149,22 +149,23 @@ textarea {
 .newchat > svg {
   opacity: 0.65;
 }
-.sideheading {
+.sideTools {
+  margin-top: 9px;
+}
+.sideAddProject {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin: 35px 5px 11px;
-  color: #53635a;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 7px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  text-align: left;
   font-size: 12px;
-  font-weight: 650;
-  letter-spacing: 1px;
+  color: #466352;
 }
-.num {
-  font:
-    11px/1.4 Consolas,
-    monospace;
-  color: var(--muted);
-  letter-spacing: 1px;
+.sideAddProject:hover:not(:disabled) {
+  background: #e5eadf;
 }
 .search {
   display: flex;
@@ -188,54 +189,166 @@ textarea {
   outline: 2px solid #7ca38b;
   outline-offset: 1px;
 }
+.searchIcon {
+  display: grid;
+  place-items: center;
+  cursor: text;
+}
+.searchClear {
+  display: grid;
+  place-items: center;
+  padding: 1px;
+  border-radius: 4px;
+}
 .history {
   flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
-  margin-top: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: #c5d2c3 transparent;
+  margin: 8px -3px 7px 0;
+  padding: 2px 4px 7px 2px;
 }
-.history > button {
+.history ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sideSection + .sideSection,
+.history .sidePersonal {
+  margin-top: 15px;
+}
+.sideSection h2 {
   display: flex;
   align-items: center;
-  gap: 9px;
-  text-align: left;
-  width: 100%;
+  gap: 5px;
+  padding-inline: 7px;
+  margin: 4px 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #5c6f62;
+  letter-spacing: .6px;
+}
+.history ul.sidePersonal {
+  border-top: 1px solid #d7dfd3;
+  padding-top: 6px;
+}
+.sideRow {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin: 2px 0;
   border-radius: 7px;
-  padding: 10px 9px;
-  color: #53665a;
-  font-size: 13px;
+  padding-right: 2px;
 }
-.history > button span {
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-}
-.history > button:hover,
+.sideRow:hover,
+.sideRow:focus-within,
 .sidefoot button:hover {
   background: #e5eadf;
 }
-.history .selected {
+.sideRow.sideSelected {
   background: #dce7d9;
   color: #254c39;
   font-weight: 650;
+}
+.sideProjectActive {
+  background: #e5ece1;
+  color: #254c39;
+}
+.projectFold,
+.chatSelect {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 5px;
+  text-align: left;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.projectFold {
+  min-height: 32px;
+  font-weight: 630;
+}
+.chatSelect {
+  min-height: 30px;
+  color: inherit;
+}
+.sideChat {
+  color: #53665a;
+}
+.sideLabel {
+  display: block;
+  min-width: 0;
+}
+.projectFold .sideLabel,
+.sideLabel > span,
+.sideLabel > small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sideLabel > small {
+  color: #5e7164;
+  font-size: 10px;
+  font-weight: 400;
+}
+.sideAction {
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 27px;
+  padding: 0;
+  flex: none;
+  border-radius: 5px;
+  color: #5a7064;
+}
+.sideAction:hover,
+.sideAction:focus-visible,
+.sideAction.isPinned {
+  background: #dbe7da;
+  color: #285a45;
+}
+.sideAction[aria-disabled="true"] {
+  opacity: .55;
+  cursor: wait;
+}
+.sideRow button:focus-visible {
+  outline-offset: -2px;
+}
+.history .sideChildren {
+  margin: 0 1px 5px 13px;
+  padding-left: 7px;
+  border-left: 1px solid #d1dbce;
+}
+.sideGroupEmpty {
+  margin: 3px 3px 8px 23px;
+  color: #64766a;
+  font-size: 11px;
 }
 .emptyhist {
   display: flex;
   align-items: center;
   flex-direction: column;
-  padding: 34px 2px;
-  gap: 3px;
-  color: #778277;
-}
-.emptyhist > svg {
-  margin-bottom: 6px;
+  gap: 5px;
+  padding: 24px 2px;
+  color: #5a7064;
+  font-size: 12px;
 }
 .emptyhist b {
-  font-size: 12px;
   font-weight: 500;
 }
-.emptyhist small {
-  font-size: 11px;
-  color: #717e74;
+@media (hover: hover) and (pointer: fine) {
+  .sideChildren .sidePin {
+    opacity: 0;
+  }
+  .sideChildren .sideRow:hover .sidePin,
+  .sideChildren .sideRow:focus-within .sidePin {
+    opacity: 1;
+  }
 }
 .sidefoot {
   border-top: 1px solid #d4dbcf;
@@ -519,6 +632,11 @@ textarea {
 }
 .composer.drag {
   background: #edf5e9;
+}
+.attachmentHint {
+  margin: 3px 8px 5px;
+  color: #536b56;
+  font-size: 11px;
 }
 .composer textarea {
   display: block;
@@ -1000,8 +1118,8 @@ dialog::backdrop {
 }
 @media (max-width: 1020px) {
   .side {
-    width: 212px;
-    padding: 24px 14px 15px;
+    width: 225px;
+    padding: 20px 12px 12px;
   }
   .welcome,
   .messagegroup,
@@ -1028,11 +1146,13 @@ dialog::backdrop {
     top: 0;
     bottom: 0;
     z-index: 8;
-    width: 252px;
+    width: min(276px, 87vw);
+    visibility: hidden;
     transform: translateX(-101%);
-    transition: transform 0.18s;
+    transition: transform 0.18s, visibility 0.18s;
   }
   .side.show {
+    visibility: visible;
     transform: translateX(0);
   }
   .sideShade {
@@ -1246,40 +1366,17 @@ dialog::backdrop {
   padding: 6px 10px;
 }
 
-.projectChip {
-  margin-top: 14px;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  padding: 8px 10px;
-  text-align: left;
-  background: #f7f8f2;
-  border: 1px solid #d4ddcf;
-  border-radius: 8px;
-  color: #385942;
-}
-.projectChip span,
 .projectList button span {
   display: flex;
   flex: 1;
   min-width: 0;
   flex-direction: column;
 }
-.projectChip small {
-  font-size: 10px;
-  letter-spacing: 0.5px;
-  color: var(--muted);
-}
-.projectChip strong,
 .projectList strong {
   font-size: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.projectChip + .sideheading {
-  margin-top: 20px;
 }
 .projectCrumb {
   max-width: min(32vw, 200px);
@@ -1346,7 +1443,6 @@ dialog::backdrop {
 .effortpick select {
   max-width: 65px;
 }
-.projectChip:hover,
 .projectCrumb:hover {
   background: #e8eee2;
 }

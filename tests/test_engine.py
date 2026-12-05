@@ -153,6 +153,22 @@ def test_validation(bad):
         user_turn(bad)
 
 
+@pytest.mark.parametrize("message", ["", " \t\n", "　"])
+def test_attachments_require_user_text(message):
+    with pytest.raises(Problem, match="附件不会单独发送"):
+        user_turn(
+            {"text": message, "files": [{"name": "笔记.txt", "text": "附件内容"}]}
+        )
+
+
+def test_native_attachment_stdin_has_no_inserted_instruction():
+    body = "  只提取第二项。\n"
+    assert user_turn({"text": body})[2] == "只提取第二项。"
+    assert user_turn(
+        {"text": body, "files": [{"name": "笔记.txt", "text": "附件内容"}]}
+    )[2] == ("只提取第二项。\n\n--- 材料 1：笔记.txt ---\n附件内容\n--- 材料结束 ---")
+
+
 def test_native_arguments_and_separation():
     args = cli_args(["claude"], "uuid", False, "default")
     assert args[args.index("--tools") + 1] == ""

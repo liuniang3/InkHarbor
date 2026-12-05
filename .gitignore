@@ -37,9 +37,11 @@
 !/tests/test_reference_browser.py
 !/tests/test_references.py
 !/tests/test_routes.py
+!/tests/test_sidebar.py
 !/tests/test_updater.py
 !/ui/app.jsx
 !/ui/references.jsx
+!/ui/sidebar.jsx
 !/ui/style.css
 !/update_crypto.py
 !/update_feed.py

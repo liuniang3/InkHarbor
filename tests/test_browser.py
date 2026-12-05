@@ -74,7 +74,7 @@ def test_browser_workflows(tmp_path):
             pg.reload()
             expect(pg.locator(".crumb b")).to_have_text("样本验收")
             expect(pg.get_by_text("记得：PINE-27。")).to_be_visible()
-            pg.get_by_role("button", name="新建对话").click()
+            pg.get_by_role("button", name="新建对话", exact=True).click()
             pg.get_by_role("textbox", name="搜索对话").fill("别的词")
             expect(pg.get_by_text("没有匹配的对话")).to_be_visible()
             pg.get_by_role("textbox", name="搜索对话").fill("")
@@ -85,6 +85,20 @@ def test_browser_workflows(tmp_path):
                     "buffer": "南山样本".encode(),
                 }
             )
+            expect(pg.get_by_role("button", name="移除 资料.md")).to_be_visible()
+            expect(pg.get_by_role("button", name="发送", exact=True)).to_be_disabled()
+            expect(box).to_have_accessible_description(
+                "请先输入消息；附件不会单独发送。"
+            )
+            before_upload = len(lab.mock.calls)
+            chats_before = len(lab.api("chats")["chats"])
+            box.fill("　 ")
+            box.press("Enter")
+            expect(pg.get_by_role("status")).to_have_text(
+                "请先输入消息；附件不会单独发送。"
+            )
+            assert len(lab.mock.calls) == before_upload
+            assert len(lab.api("chats")["chats"]) == chats_before
             expect(pg.get_by_role("button", name="移除 资料.md")).to_be_visible()
             pg.get_by_label("模型", exact=True).select_option("sonnet")
             box.fill("FILE_MARKER")
@@ -115,7 +129,7 @@ def test_browser_workflows(tmp_path):
             pg.get_by_role("button", name="重新检测").click()
             expect(pg.get_by_text("未确认", exact=True)).to_be_visible()
             pg.get_by_role("button", name="关闭弹窗").click()
-            pg.get_by_role("button", name="新建对话").click()
+            pg.get_by_role("button", name="新建对话", exact=True).click()
             box.fill("do not send")
             before = len(lab.mock.calls)
             pg.get_by_role("button", name="发送", exact=True).click()
@@ -132,7 +146,7 @@ def test_browser_workflows(tmp_path):
                 pg.screenshot(path=str(pathlib.Path(screenshots) / "mobile.png"))
             pg.get_by_role("button", name="打开侧栏").click()
             pg.get_by_role("navigation", name="对话记录").get_by_role(
-                "button", name="样本验收"
+                "button", name="样本验收", exact=True
             ).click()
             expect(pg.locator(".crumb b")).to_have_text("样本验收")
             pg.get_by_role("button", name="连接待设置").click()

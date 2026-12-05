@@ -23,13 +23,12 @@ import {
   Feather,
   FileText,
   FolderOpen,
-  History,
+  FolderPlus,
   Layers,
   Link2,
   Undo2,
   LoaderCircle,
   Menu,
-  MessageSquare,
   MoreHorizontal,
   Paperclip,
   PenLine,
@@ -45,6 +44,7 @@ import {
   X,
 } from "lucide-react";
 import { uriFor, parseRef, refParts, draftRefs, refUrlTransform, remarkMessageRefs, RefButton, QuotePreview } from "./references.jsx";
+import { WorkspaceSidebar, sidebarKey } from "./sidebar.jsx";
 import "./style.css";
 const hash = new URLSearchParams(location.hash.slice(1));
 if (hash.has("key")) {
@@ -404,6 +404,8 @@ function App() {
   const [health, H] = useState(null),
     [list, L] = useState([]),
     [projects, PS] = useState([]),
+    [sidebar, setSidebar] = useState(null),
+    [sidebarPending, setSidebarPending] = useState(() => new Set()),
     [baseEffort, BE] = useState("auto"),
     [prefSaving, PF] = useState(false),
     [project, PR] = useState(null),
@@ -437,7 +439,9 @@ function App() {
   const selected = useRef(null),
     navEpoch = useRef(0),
     fileReads = useRef(new Set()),
+    sidebarWrites = useRef(new Set()),
     tref = useRef(null),
+    searchInput = useRef(null),
     input = useRef(null),
     attach = useRef(null),
     busy = useRef(false),
@@ -519,15 +523,17 @@ function App() {
     let alive = true;
     (async () => {
       try {
-        const [h, l, res, prefs] = await Promise.all([
+        const [h, l, res, prefs, layout] = await Promise.all([
           healthRefresh(),
           listRefresh(),
           api("projects"),
           api("preferences"),
+          api("sidebar"),
         ]);
         if (!alive) return;
         PS(res.projects);
         BE(prefs.defaultEffort);
+        setSidebar(layout);
         const pref = prefs.lastProject || "",
           remembered = sessionStorage.getItem("inkharbor-project") ?? pref;
         const chosen =
@@ -670,7 +676,10 @@ function App() {
   async function send(confirmedRoute = null) {
     if (busy.current || active || otherBusy || (cid && !detail)) return;
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
-    if (!draft.text.trim() && !draft.files.length) return;
+    if (!draft.text.trim()) {
+      if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
+      return;
+    }
     if (!health?.ready) {
       M("setup");
       return;
@@ -849,6 +858,37 @@ function App() {
     PE("");
     PP("");
   }
+  async function changeSidebar(kind, id, data) {
+    const key = sidebarKey(kind, id);
+    const writes = sidebarWrites.current;
+    if (!sidebar || writes.has(key)) return false;
+    writes.add(key);
+    setSidebarPending(new Set(writes));
+    try {
+      const path = id ? `sidebar/${kind}/${id}` : "sidebar/personal";
+      const result = await api(path, "PATCH", data);
+      setSidebar(old => {
+        if (kind === "personal") return { ...old, personalCollapsed: result.collapsed };
+        const next = { ...old[kind] };
+        if (result.pinnedAt == null && !result.collapsed) delete next[id];
+        else next[id] = kind === "chats" ? result.pinnedAt : result;
+        return { ...old, [kind]: next };
+      });
+      return true;
+    } catch (e) {
+      notify(e.message);
+      return false;
+    } finally {
+      writes.delete(key);
+      setSidebarPending(new Set(writes));
+    }
+  }
+  function newChatIn(pid) {
+    if (busy.current) return;
+    Q("");
+    pick(null, pid);
+    focusComposerSoon();
+  }
   function openProjects() {
     if (busy.current) return;
     PP("");
@@ -875,12 +915,7 @@ function App() {
       PK(false);
     }
   }
-  const title =
-      detail?.title || list.find((i) => i.id === cid)?.title || "新对话",
-    scoped = list.filter((c) => (c.project || null) === project),
-    shown = scoped.filter((c) =>
-      c.title.toLowerCase().includes(query.toLowerCase()),
-    );
+  const title = detail?.title || list.find((i) => i.id === cid)?.title || "新对话";
   if (updating) return <main className="locked"><Mark/><h1>正在重启工作台</h1><p>新版本会在新的页面打开，可以关闭此页。若未自动打开，请稍后双击原来的启动文件。</p></main>;
   if (fatal || shutdown)
     return (
@@ -911,11 +946,9 @@ function App() {
         </div>
         <button
           className="newchat"
-          disabled={posting}
-          onClick={() => {
-            pick(null);
-            focusComposerSoon();
-          }}
+          disabled={posting || !sidebar}
+          title={`在「${projectName}」中新建对话`}
+          onClick={() => newChatIn(project)}
         >
           <span>
             <Plus size={18} />
@@ -923,56 +956,31 @@ function App() {
           </span>
           <PenLine size={14} />
         </button>
-        <button
-          className="projectChip"
-          aria-label="选择项目文件夹"
-          onClick={openProjects}
-          disabled={posting}
-          title={thisProject?.path || "普通对话 · 未选择项目"}
-        >
-          <FolderOpen size={17} />
-          <span>
-            <small>项目文件夹</small>
-            <strong>{projectName}</strong>
-          </span>
-          <ChevronDown size={14} />
-        </button>
-        <div className="sideheading">
-          <span>对话记录</span>
-          <span className="num">{String(scoped.length).padStart(2, "0")}</span>
+        <div className="sideTools">
+          <button className="sideAddProject" aria-label="选择项目文件夹" type="button" onClick={openProjects} disabled={posting || !sidebar}>
+            <FolderPlus size={16} aria-hidden="true" />
+            添加项目文件夹
+          </button>
+          <div className="search">
+            <label htmlFor="sidebar-query" className="searchIcon"><Search size={15} aria-hidden="true" /></label>
+            <input
+              id="sidebar-query"
+              ref={searchInput}
+              placeholder="搜索对话或项目"
+              value={query}
+              onChange={(e) => Q(e.target.value)}
+              aria-label="搜索对话"
+            />
+            {query && <button type="button" className="searchClear" aria-label="清空搜索" onClick={() => { Q(""); searchInput.current?.focus(); }}><X size={13} /></button>}
+          </div>
         </div>
-        <label className="search">
-          <Search size={15} />
-          <input
-            placeholder="搜索对话"
-            value={query}
-            onChange={(e) => Q(e.target.value)}
-            aria-label="搜索对话"
-          />
-        </label>
-        <nav className="history" aria-label="对话记录">
-          {shown.map((c) => (
-            <button
-              key={c.id}
-              className={cid === c.id ? "selected" : ""}
-              disabled={posting}
-              onClick={() => pick(c.id, c.project || null)}
-            >
-              <MessageSquare size={15} />
-              <span>{c.title}</span>
-              {health?.busy === c.id && <i className="liveDot" />}
-            </button>
-          ))}
-          {!shown.length && (
-            <div className="emptyhist">
-              <History size={19} />
-              <b>{query ? "没有匹配的对话" : "这里还没有对话"}</b>
-              <small>
-                {query ? "换个关键词试试" : "发送第一条消息后自动保存"}
-              </small>
-            </div>
-          )}
-        </nav>
+        <WorkspaceSidebar
+          projects={projects} chats={list} state={sidebar} pending={sidebarPending}
+          query={query} openId={cid} activeProject={project} runningId={health?.busy}
+          posting={posting} onChange={changeSidebar}
+          onSelect={chat => { if (!busy.current) pick(chat.id, chat.project || null); }}
+          onNew={newChatIn}
+        />
         <div className="sidefoot">
           <button
             onClick={() => {
@@ -1142,12 +1150,16 @@ function App() {
                   ))}
                 </div>
               )}
+              {draft.files.length > 0 && <p className="attachmentHint" id="attachment-hint">
+                {draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
+              </p>}
               <textarea
                 ref={input}
                 rows={2}
                 maxLength={24000}
                 aria-label="消息"
-                placeholder="输入问题，或把文本材料拖到这里…"
+                aria-describedby={draft.files.length ? "attachment-hint" : undefined}
+                placeholder="输入消息，可拖入文本材料…"
                 value={draft.text}
                 onChange={(e) => updateText(e.target.value)}
                 onKeyDown={(e) => {
@@ -1235,7 +1247,7 @@ function App() {
                       posting || readingFiles ||
                       (cid && !detail) ||
                       !!otherBusy ||
-                      (!draft.text.trim() && !draft.files.length)
+                      !draft.text.trim()
                     }
                     className="send"
                     onClick={send}

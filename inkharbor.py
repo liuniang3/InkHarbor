@@ -111,6 +111,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, d.store.prefs())
             if p == "/api/preferences" and method == "PATCH":
                 return self.reply(200, d.prefs(self.body()))
+            if p == "/api/sidebar" and method == "GET":
+                return self.reply(200, d.store.sidebar())
+            if p == "/api/sidebar/personal" and method == "PATCH":
+                return self.reply(200, d.store.update_sidebar("personal", None, self.body()))
+            sidebar_target = re.fullmatch(r"/api/sidebar/(projects|chats)/" + UUID, p)
+            if sidebar_target and method == "PATCH":
+                return self.reply(200, d.store.update_sidebar(*sidebar_target.groups(), self.body()))
             if p == "/api/projects" and method == "GET":
                 return self.reply(200, {"projects": d.store.projects()})
             if p == "/api/projects" and method == "POST":

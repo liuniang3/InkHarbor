@@ -181,9 +181,9 @@ def user_turn(data):
         parts.append(f"\n\n--- 材料 {len(names)}：{name} ---\n{body}\n--- 材料结束 ---")
     if total > MAX_FILE_BYTES:
         raise Problem("所有材料合计不能超过 96 KiB。")
-    text = text.strip() or ("请概括这些材料的要点。" if files else "")
+    text = text.strip()
     if not text:
-        raise Problem("请先输入问题。")
+        raise Problem("请先输入消息；附件不会单独发送。" if files else "请先输入消息。")
     return text, names, text + "".join(parts), model
 
 
