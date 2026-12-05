@@ -1,17 +1,14 @@
-import React, { useEffect, useRef, useState, useCallback } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  AssistantRuntimeProvider,
-  useExternalStoreRuntime,
-  ThreadPrimitive,
-  MessagePrimitive,
-} from "@assistant-ui/react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   ArrowUp,
   ArrowUpRight,
   ArrowRight,
+  Archive,
+  GitFork,
+  PanelLeft,
+  PanelRight,
+  SlidersHorizontal,
   BookOpen,
   Check,
   CheckCheck,
@@ -39,13 +36,30 @@ import {
   Settings2,
   ShieldCheck,
   Square,
-  Trash2,
   Waypoints,
   X,
 } from "lucide-react";
-import { uriFor, parseRef, refParts, draftRefs, refUrlTransform, remarkMessageRefs, RefButton, QuotePreview } from "./references.jsx";
-import { WorkspaceSidebar, sidebarKey } from "./sidebar.jsx";
+import {
+  sessionUri, parseRef, draftRefs, QuotePreview,
+} from "./references.jsx";
+import { WorkspaceSidebar, sidebarKey, DEFAULT_VIEW } from "./sidebar.jsx";
+import { captureMenu, PopupMenu, sessionMenu, projectMenu, viewMenu } from "./dsh/SessionMenu.jsx";
+import { SessionTabs, Transcript, SessionDetails } from "./dsh/Conversation.jsx";
+import sidebarCss from "./dsh/SidebarRoot.module.css";
+import headerCss from "./dsh/HeaderLeadingControls.module.css";
+import toolbarCss from "./dsh/WorkspaceBrowser.module.css";
+import inputCss from "./dsh/InputBar.module.css";
+import heroCss from "./dsh/HeroShell.module.css";
+import "./dsh/design-platform.css";
+import "./dsh/corner-shape.css";
+import "./dsh/scrollbar.css";
 import "./style.css";
+import "./dsh/adapter.css";
+const readSession = (key, fallback) => {
+  try { return JSON.parse(sessionStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+};
+const saveSession = (key, value) => { try { sessionStorage.setItem(key, JSON.stringify(value)); } catch {} };
+const cx = (...parts) => parts.filter(Boolean).join(" ");
 const hash = new URLSearchParams(location.hash.slice(1));
 if (hash.has("key")) {
   sessionStorage.setItem("inkharbor-access", hash.get("key"));
@@ -98,6 +112,7 @@ const samples = [
     prompt: "请和我一起梳理这件事，把它拆成可以执行的步骤：",
   },
 ];
+const NO_MATCHES = Object.freeze({});
 const EMPTY = { text: "", files: [], quotes: {}, model: "default", effort: "auto" };
 const effortNames = {
   auto: "自动",
@@ -118,32 +133,10 @@ function Mark({ small = false }) {
     <img className={"mark " + (small ? "small" : "")} src="/mark.svg" alt="" />
   );
 }
-function Art() {
-  return (
-    <svg className="paperart" viewBox="0 0 220 136" aria-hidden="true">
-      <defs>
-        <pattern id="dots" width="9" height="9" patternUnits="userSpaceOnUse">
-          <circle cx="2" cy="2" r=".9" fill="#b8c3b4" />
-        </pattern>
-      </defs>
-      <rect x="40" y="15" width="157" height="105" fill="url(#dots)" />
-      <circle cx="167" cy="30" r="14" fill="#e3b595" />
-      <g stroke="#6a8375" strokeWidth="1.6" strokeLinejoin="round">
-        <path d="m29 86 73 32 85-42-73-29z" fill="#c7d6c7" />
-        <path d="m29 77 73 32 85-42-73-29z" fill="#e2e8dc" />
-        <path d="m29 68 73 32 85-42-73-29z" fill="#f7f6e9" />
-        <path
-          d="m49 67 32 14m-21-19 47 19m-36-24 47 19m-35-25 27 11"
-          stroke="#9cae99"
-        />
-        <path d="m124 40 21 9 13-6-20-9z" fill="#648370" />
-      </g>
-      <path d="M26 104h14m-7-7v14" stroke="#c19a72" strokeWidth="1.7" />
-    </svg>
-  );
-}
-function Modal({ title, eyebrow, close, children }) {
+const ModalFeedback = createContext("");
+function Modal({ title, eyebrow, close, children, reserveFeedback = false }) {
   const r = useRef(null);
+  const feedback = useContext(ModalFeedback);
   useEffect(() => {
     const d = r.current;
     d.showModal();
@@ -163,7 +156,7 @@ function Modal({ title, eyebrow, close, children }) {
         if (e.target === r.current) close();
       }}
     >
-      <section className="modalCard">
+      <div className={cx("dshDialogShell", reserveFeedback && "dshDialogHasFeedback")}>
         <div className="modaltop">
           <div>
             <span className="eyebrow">{eyebrow || "WORKSPACE"}</span>
@@ -173,165 +166,59 @@ function Modal({ title, eyebrow, close, children }) {
             <X />
           </button>
         </div>
-        {children}
-      </section>
+        <section className="modalCard">{children}</section>
+        <div className="modalFeedback" role="status">{feedback}</div>
+      </div>
     </dialog>
   );
 }
-const mdComponents = {
-  img: ({ alt }) => (
-    <span className="imagelabel">[图片：{alt || "未自动加载"}]</span>
-  ),
-  a: ({ href, children }) =>
-    /^https?:\/\//i.test(href || "") ? (
-      <a href={href} target="_blank" rel="noreferrer noopener">
-        {children}
-      </a>
-    ) : (
-      <span>{children}</span>
-    ),
-};
-const convert = (m) => ({
-  id: m.id,
-  role: m.role,
-  content: m.text || "",
-  createdAt: new Date(m.created),
-  metadata: { custom: { state: m.state, note: m.note, files: m.files, quotes: m.quotes } },
-});
-function Conversation({ detail, notify, anchor, onCopyRef, onOpenRef, titles }) {
-  const focusTarget = useCallback(el => {
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    const frame = requestAnimationFrame(() => {
-      if (!el.isConnected) return;
-      const viewport = el.closest(".stream");
-      el.scrollIntoView({ block: el.offsetHeight >= viewport.clientHeight ? "start" : "center", behavior: "instant" });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [anchor]);
-  const arr = detail.messages;
-  const runtime = useExternalStoreRuntime({
-    messages: arr,
-    convertMessage: convert,
-    isRunning: !!detail.active,
-    onNew: async () => {
-      throw Error("请使用工作台输入框。");
-    },
-  });
+function OpenLinkDialog({ open, close }) {
+  const [value, setValue] = useState("");
+  const [error, setError] = useState("");
+  const [opening, setOpening] = useState(false);
+  async function submit(e) {
+    e.preventDefault();
+    if (opening) return;
+    const target = parseRef(value.trim());
+    if (!target) {
+      setError("请粘贴完整的墨港会话或消息链接，不要使用浏览器启动地址。");
+      return;
+    }
+    setOpening(true);
+    try { await open(target); }
+    finally { setOpening(false); }
+  }
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <ThreadPrimitive.Root className="thread">
-        <ThreadPrimitive.Viewport className="stream" autoScroll={!anchor} scrollToBottomOnInitialize={!anchor} scrollToBottomOnRunStart={!anchor} scrollToBottomOnThreadSwitch={!anchor}>
-          <div className="messagegroup">
-            <ThreadPrimitive.Messages>
-              {({ message: m }) => {
-                const meta = m.metadata?.custom || {},
-                  text = m.content
-                    .filter((x) => x.type === "text")
-                    .map((x) => x.text)
-                    .join("\n"),
-                  user = m.role === "user",
-                  focused = anchor?.mid === m.id,
-                  refButton = (uri, label, key) => (
-                    <RefButton key={key} uri={uri} title={titles.get(parseRef(uri).cid)} open={u => onOpenRef(u, m.id)}>{label}</RefButton>
-                  );
-                return (
-                  <MessagePrimitive.Root
-                    data-message-id={m.id} tabIndex={-1} ref={focused ? focusTarget : undefined}
-                    className={"msg " + (user ? "fromUser" : "fromClaude") + (focused ? " refTarget" : "")}
-                  >
-                    <div className="msgAuthor">
-                      {user ? (
-                        <span className="person">你</span>
-                      ) : (
-                        <Mark small />
-                      )}
-                      <b>{user ? "你" : "Claude"}</b>
-                      {!user && <span className="microlabel">CLAUDE CODE</span>}
-                      {focused && <span className="targetTag"><Link2 size={12}/> 已定位</span>}
-                    </div>
-                    {user ? (
-                      <div className="userbody">{refParts(text).map((part, i) => part.uri ? refButton(part.uri, null, i) : part.text)}</div>
-                    ) : (
-                      <div className="md">
-                        <Markdown
-                          remarkPlugins={[remarkGfm, remarkMessageRefs]}
-                          skipHtml urlTransform={refUrlTransform}
-                          components={{ ...mdComponents, a: props => parseRef(props.href)
-                            ? refButton(props.href, props.children === props.href ? null : props.children)
-                            : mdComponents.a(props) }}
-                        >
-                          {text}
-                        </Markdown>
-                      </div>
-                    )}
-                    {meta.files?.length > 0 && (
-                      <div className="inlinefiles">
-                        {meta.files.map((n, i) => (
-                          <span key={i}>
-                            <Paperclip size={12} />
-                            {n}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {!user && meta.state === "running" && (
-                      <span className="typing">
-                        <span />
-                        {text ? "正在生成" : "正在等待 CLI 回复"}
-                      </span>
-                    )}
-                    {meta.note && (
-                      <div
-                        className={
-                          "notebox " + (meta.state === "error" ? "warn" : "")
-                        }
-                      >
-                        {meta.note}
-                      </div>
-                    )}
-                    {!!meta.quotes?.length && <small className="quoteReceipt">发送时附上了 {meta.quotes.length} 段引用原文</small>}
-                    <div className="msgActions">
-                    {!user && text && meta.state !== "running" && (
-                      <button
-                        className="copy"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(text);
-                            notify("回答已复制");
-                          } catch {
-                            notify("浏览器未允许复制，请选中文字复制。");
-                          }
-                        }}
-                      >
-                        <Copy size={13} /> 复制回答
-                      </button>
-                    )}
-                    {text.trim() && meta.state !== "running" && <button className="copy" type="button" onClick={() => onCopyRef(uriFor(detail.id, m.id))}><Link2 size={13}/> 复制消息链接</button>}
-                    </div>
-                  </MessagePrimitive.Root>
-                );
-              }}
-            </ThreadPrimitive.Messages>
-          </div>
-        </ThreadPrimitive.Viewport>
-      </ThreadPrimitive.Root>
-    </AssistantRuntimeProvider>
+    <Modal title="打开墨港链接" close={close}>
+      <p className="desc">粘贴从墨港复制的会话链接，直接打开整段对话。也可以打开旧的消息链接。</p>
+      <form onSubmit={submit}>
+        <label className="fieldlabel">
+          会话或消息链接
+          <input
+            type="text" autoFocus autoComplete="off" spellCheck={false} maxLength={160}
+            placeholder="inkharbor://session/…" value={value} readOnly={opening}
+            aria-invalid={!!error} aria-describedby={error ? "open-link-error" : undefined}
+            onChange={e => { setValue(e.target.value); setError(""); }}
+          />
+        </label>
+        {error && <p id="open-link-error" className="notebox warn" role="alert">{error}</p>}
+        <div className="modalactions">
+          <button type="button" className="quiet" onClick={close}>取消</button>
+          <button type="submit" className="primary" disabled={!value.trim() || opening}>
+            {opening ? "正在打开…" : "打开链接"}
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 function Welcome({ choose, health, setup }) {
   return (
     <div className="welcomeScroll">
       <div className="welcome">
-        <div className="intro">
-          <div className="introtext">
-            <div className="eyebrow">
-              <i /> LOCAL WORKSPACE
-            </div>
-            <h1>今天，想从哪里开始？</h1>
-            <p>写点东西，读份材料，或把一个想法聊清楚。</p>
-          </div>
-          <Art />
+        <div className={cx(heroCss.headline, "dshHeroTitle")}>
+          <span className={heroCss.fishHitbox}><Mark /></span>
+          <div className={heroCss.titleGroup}><h1>今天，想从哪里开始？</h1></div>
         </div>
         <div className="suggestlabel">
           <span>试试这样开始</span>
@@ -405,6 +292,14 @@ function App() {
     [list, L] = useState([]),
     [projects, PS] = useState([]),
     [sidebar, setSidebar] = useState(null),
+    [listView, setListView] = useState(DEFAULT_VIEW),
+    [matched, setMatched] = useState(null),
+    [popup, setPopup] = useState(null),
+    [panelState, setPanelState] = useState(() => readSession("inkharbor-dsh-views", {})),
+    [jump, setJump] = useState(null),
+    [sideCollapsed, setSideCollapsed] = useState(() => readSession("inkharbor-dsh-rail", false)),
+    [sideWidth, setSideWidth] = useState(() => readSession("inkharbor-dsh-width", 258)),
+    [task, setTask] = useState(null),
     [sidebarPending, setSidebarPending] = useState(() => new Set()),
     [baseEffort, BE] = useState("auto"),
     [prefSaving, PF] = useState(false),
@@ -414,7 +309,7 @@ function App() {
     [picking, PK] = useState(false),
     [cid, C] = useState(null),
     [detail, D] = useState(null),
-    [drafts, W] = useState({}),
+    [drafts, W] = useState(() => readSession("inkharbor-drafts", {})),
     [query, Q] = useState(""),
     [modal, M] = useState(""),
     [toast, T] = useState(""),
@@ -424,7 +319,6 @@ function App() {
     [preview, setPreview] = useState(null),
     [fatal, F] = useState(""),
     [mobile, MB] = useState(false),
-    [menu, MN] = useState(false),
     [posting, P] = useState(false),
     [readingKeys, setReadingKeys] = useState(() => new Set()),
     [checking, CK] = useState(false),
@@ -442,11 +336,12 @@ function App() {
     sidebarWrites = useRef(new Set()),
     tref = useRef(null),
     searchInput = useRef(null),
+    chatHeading = useRef(null),
     input = useRef(null),
     attach = useRef(null),
     busy = useRef(false),
     mounted = useRef(true);
-  const thisProject = projects.find((p) => p.id === project),
+  const thisProject = projects.find((p) => p.id === project) || (detail?.workspace?.id === project ? detail.workspace : null),
     projectName = thisProject?.name || "普通对话";
   const dk = cid || "_new:" + (project || "personal"),
     draft = {
@@ -455,6 +350,19 @@ function App() {
       effort: detail?.effort || baseEffort,
       ...(drafts[dk] || {}),
     };
+  const sessionView = panelState[cid]?.view || "chat";
+  const detailsMode = panelState[cid]?.details || "";
+  const term = query.trim();
+  const snippets = matched?.term === term ? matched.results : NO_MATCHES;
+  const setView = (view, id = cid) => { if (id) setPanelState(prev => ({ ...prev, [id]: { ...prev[id], view } })); };
+  const showDetails = value => { if (cid) setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid], details: value } })); };
+  const popRef = useRef(null);
+  popRef.current = popup;
+  const closePopup = useCallback((focus = false) => {
+    const trigger = popRef.current?.trigger;
+    setPopup(null);
+    if (focus && trigger?.isConnected) trigger.focus({ preventScroll: true });
+  }, []);
   const refs = React.useMemo(() => draftRefs(draft.text), [draft.text]);
   const titles = React.useMemo(() => new Map(list.map(c => [c.id, c.title])), [list]);
   const readingFiles = readingKeys.has(dk);
@@ -490,6 +398,12 @@ function App() {
     L(r.chats);
     return r.chats;
   }, []);
+  const projectRefresh = useCallback(async () => { const p = await api("projects"); PS(p.projects); return p.projects; }, []);
+  const markRead = useCallback(async (id, unread) => {
+    await api(`chats/${id}`, "PATCH", { unread });
+    L(old => old.map(c => c.id === id ? { ...c, unread } : c));
+    D(old => old?.id === id ? { ...old, unread } : old);
+  }, []);
   const load = useCallback(async (id) => {
     if (!id) return;
     const d = await api("chats/" + id);
@@ -500,40 +414,45 @@ function App() {
     (id, pid, visit = {}) => {
       ++navEpoch.current;
       if (!visit.internal) setTrail([]);
-      setAnchor(visit.mid ? { mid: visit.mid } : null);
+      setAnchor(visit.mid ? { mid: visit.mid, epoch: navEpoch.current } : null);
+      setJump(null);
+      if (id && visit.internal) setView("chat", id);
       if (pid !== undefined) {
         PR(pid);
         sessionStorage.setItem("inkharbor-project", pid || "");
       }
+      const entry = selected.current !== id;
       selected.current = id;
       C(id);
       D(visit.detail || null);
       MB(false);
-      MN(false);
+      setPopup(null);
       ST(false);
       try {
         sessionStorage.setItem("inkharbor-chat", id || "");
       } catch {}
-      if (id && !visit.detail) load(id).catch((e) => notify(e.message));
+      if (id) (visit.detail ? Promise.resolve(visit.detail) : load(id)).then(d => {
+        if (entry && !visit.retainUnread && d?.unread && mounted.current && selected.current === id) return markRead(id, false);
+      }).catch(e => notify(e.message));
     },
-    [load, notify],
+    [load, notify, markRead],
   );
   useEffect(() => {
     mounted.current = true;
     let alive = true;
     (async () => {
       try {
-        const [h, l, res, prefs, layout] = await Promise.all([
+        const [h, l, res, prefs, layout, mode] = await Promise.all([
           healthRefresh(),
           listRefresh(),
           api("projects"),
           api("preferences"),
-          api("sidebar"),
+          api("sidebar"), api("sidebar/view"),
         ]);
         if (!alive) return;
         PS(res.projects);
         BE(prefs.defaultEffort);
-        setSidebar(layout);
+        setSidebar(layout); setListView(mode);
         const pref = prefs.lastProject || "",
           remembered = sessionStorage.getItem("inkharbor-project") ?? pref;
         const chosen =
@@ -543,19 +462,21 @@ function App() {
           h.busy ||
           l.find((x) => x.id === last)?.id ||
           (last === null
-            ? l.find((c) => (c.project || null) === chosen)?.id
+            ? l.find((c) => !c.archived && (c.project || null) === chosen)?.id
             : null);
         pick(
           id || null,
           (id ? l.find((c) => c.id === id)?.project : chosen) || null,
+          { retainUnread: !!last && id === last },
         );
       } catch (e) {
         if (alive) F(e.message);
       }
     })();
     const timer = setInterval(() => {
-      if (document.visibilityState === "visible")
-        healthRefresh().catch(() => {});
+      if (document.visibilityState === "visible") {
+        Promise.allSettled([healthRefresh(), listRefresh()]);
+      }
     }, 20000);
     return () => {
       alive = false;
@@ -594,6 +515,7 @@ function App() {
           if (r.state !== "running") {
             ST(false);
             await Promise.all([load(id), listRefresh(), healthRefresh()]);
+            if (selected.current === id && document.visibilityState === "visible") await markRead(id, false);
             break;
           }
         } catch (e) {
@@ -609,20 +531,46 @@ function App() {
     })();
     return () => ctl.abort();
   }, [active, cid]);
+  useEffect(() => { saveSession("inkharbor-dsh-views", panelState); }, [panelState]);
+  useEffect(() => { saveSession("inkharbor-dsh-rail", sideCollapsed); }, [sideCollapsed]);
+  useEffect(() => { saveSession("inkharbor-dsh-width", sideWidth); }, [sideWidth]);
+  useEffect(() => { saveSession("inkharbor-drafts", drafts); }, [drafts]);
   useEffect(() => {
-    const f = (e) => {
-      if (e.key === "Escape") {
-        MN(false);
-        MB(false);
+    if (!term) { setMatched(null); return; }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      api(`sidebar/search?q=${encodeURIComponent(term)}`, "GET", undefined, controller.signal)
+        .then(r => { if (!controller.signal.aborted) setMatched({ term, results: r.snippets }); })
+        .catch(() => { if (!controller.signal.aborted) setMatched({ term, results: {} }); });
+    }, 150);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [term]);
+  function toggleSidebar() {
+    if (matchMedia("(max-width: 720px)").matches) MB(!mobile);
+    else setSideCollapsed(!sideCollapsed);
+  }
+  function moveSidebar(e) {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+  useEffect(() => {
+    const f = e => {
+      if (e.key === "Escape") { closePopup(); MB(false); }
+      if (modal) return;
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyL") { e.preventDefault(); openLinkDialog(); }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyK") {
+        e.preventDefault(); setSideCollapsed(false); if (matchMedia("(max-width: 720px)").matches) MB(true);
+        requestAnimationFrame(() => searchInput.current?.focus());
       }
+      if (e.ctrlKey && e.altKey && e.code === "KeyN") { e.preventDefault(); newChatIn(thisProject?.listed === 0 ? null : project); }
     };
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
-  }, []);
-  function focusComposerSoon() {
+  });
+  function focusComposerSoon(target = input) {
     const epoch = navEpoch.current;
     requestAnimationFrame(() => {
-      if (mounted.current && navEpoch.current === epoch) input.current?.focus({ preventScroll: true });
+      if (mounted.current && navEpoch.current === epoch) target.current?.focus({ preventScroll: true });
     });
   }
   function updateText(text) {
@@ -630,11 +578,17 @@ function App() {
     patch({ text, quotes: Object.fromEntries(Object.entries(draft.quotes).filter(([uri]) => keep.has(uri))) });
   }
   async function copyRef(uri) {
-    try { await navigator.clipboard.writeText(uri); notify("已复制消息链接，粘贴到另一段墨港对话即可定位原文。"); }
-    catch { setManualLink(uri); M("copyRef"); }
+    const isSession = !parseRef(uri).mid;
+    try {
+      await navigator.clipboard.writeText(uri);
+      notify(isSession ? "已复制会话链接，可在墨港中打开整段对话。" : "已复制消息链接，粘贴到另一段墨港对话即可定位原文。");
+    } catch {
+      setManualLink({ uri, isSession });
+      M("copyRef");
+    }
   }
-  // Verify chat ownership and message existence before changing either the draft or the view.
-  async function visitRef(to, from, back = false) {
+  // Verify existence on the authenticated loopback before changing the view or draft selection.
+  async function visitRef(to, from, back = false, onOpened) {
     if (busy.current) return;
     const epoch = ++navEpoch.current;
     try {
@@ -643,22 +597,35 @@ function App() {
       if (to.mid && !d?.messages.some(m => m.id === to.mid)) {
         throw Object.assign(new Error(), { status: 404 });
       }
+      if (!back && !to.mid && to.cid === selected.current) {
+        onOpened?.();
+        notify("当前已打开这段会话。");
+        return;
+      }
       setTrail(old => back ? old.slice(0, -1) : [...old.slice(-15), from]);
       Q(to.query || "");
       pick(to.cid, d ? d.project || null : to.project, { internal: true, detail: d, mid: to.mid });
-      if (!to.mid) focusComposerSoon();
+      onOpened?.();
+      if (!to.mid) focusComposerSoon(back ? input : chatHeading);
     } catch (e) {
       if (epoch !== navEpoch.current || !mounted.current) return;
       if (back && e.status === 404) setTrail(old => old.slice(0, -1));
-      notify(e.status === 404 ? "找不到引用的消息。原会话可能已删除，或不在这份本机历史中。" : e.message);
+      notify(e.status !== 404 ? e.message : to.mid
+        ? "找不到引用的消息。原会话可能已删除，或不在这份本机历史中。"
+        : "找不到链接对应的会话。它可能已删除，或不在这份本机历史中。");
     }
   }
-  function openRef(uri, sourceMid = null) {
-    const to = parseRef(uri);
-    if (to) visitRef(to, { cid, project, mid: sourceMid, query });
+  function openRef(to, sourceMid = null, onOpened) {
+    return visitRef(to, { cid, project, mid: sourceMid, query }, false, onOpened);
+  }
+  function openLinkDialog() {
+    if (busy.current) return;
+    ++navEpoch.current;
+    M("openLink");
+    MB(false);
   }
   async function previewRef(ref) {
-    if (busy.current) return;
+    if (busy.current || !ref.mid) return;
     const epoch = ++navEpoch.current;
     try {
       const source = await api(`chats/${ref.cid}/messages/${ref.mid}`);
@@ -674,7 +641,7 @@ function App() {
     setPreview(null); M("");
   }
   async function send(confirmedRoute = null) {
-    if (busy.current || active || otherBusy || (cid && !detail)) return;
+    if (busy.current || active || otherBusy || detail?.archived || (cid && !detail)) return;
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim()) {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
@@ -690,7 +657,7 @@ function App() {
       notify("接收引用的 CLI 连接已变化，请取消附文，再重新预览并确认。"); return;
     }
     ++navEpoch.current;
-    setAnchor(null); setTrail([]);
+    setAnchor(null); setJump(null); setTrail([]); setView("chat");
     busy.current = true;
     P(true);
     let id = cid;
@@ -831,7 +798,7 @@ function App() {
     try {
       await fn();
       M("");
-      MN(false);
+      setPopup(null);
     } catch (e) {
       notify(e.message);
     }
@@ -848,7 +815,7 @@ function App() {
       const next =
         list.find(
           (c) => c.id === health?.busy && (c.project || null) === pid,
-        ) || list.find((c) => (c.project || null) === pid);
+        ) || list.find((c) => !c.archived && (c.project || null) === pid);
       pick(next?.id || null, pid);
     } else {
       sessionStorage.setItem("inkharbor-project", pid || "");
@@ -915,7 +882,68 @@ function App() {
       PK(false);
     }
   }
+  async function updateListView(key, value) {
+    try { setListView(await api("sidebar/view", "PATCH", { [key]: value })); }
+    catch (e) { notify(e.message); }
+  }
+  async function reorder(kind, payload) {
+    try { await api(`sidebar/order/${kind}`, "POST", payload); await (kind === "chats" ? listRefresh() : projectRefresh()); }
+    catch (e) { notify(e.message); }
+  }
+  async function showProject(pid) {
+    try { await api(`projects/${pid}/show`, "POST", {}); }
+    catch (e) { notify(e.message); }
+  }
+  function edit(target, kind) {
+    if (busy.current) return;
+    setTask(target); RN(target.title || target.name); M(kind);
+  }
+  async function archiveChat(chat, archived, stopActive = false) {
+    if (busy.current) return;
+    if (archived && !stopActive && (chat.active || health?.busy === chat.id)) { setTask(chat); M("archiveActive"); return; }
+    try {
+      await api(`chats/${chat.id}`, "PATCH", { archived, ...(stopActive ? { stopActive } : {}) });
+      if (stopActive) M("");
+      if (archived && selected.current === chat.id && listView.archive === "hide") pick(null, thisProject?.listed === 0 ? null : project);
+      else if (selected.current === chat.id) await load(chat.id);
+      await Promise.all([listRefresh(), healthRefresh()]);
+      notify(archived ? "会话已归档，可在列表筛选中恢复。" : "会话已恢复。");
+    } catch(e) { notify(e.message); }
+  }
+  async function copyIdentity(chat) {
+    try {
+      const { id, native } = await api(`chats/${chat.id}/identity`);
+      try { await navigator.clipboard.writeText(id); notify(native ? "已复制原生 Claude Code Session ID。" : "已复制墨港会话 ID（此会话尚无原生 ID）。"); }
+      catch { setManualLink({ uri: id, identity: true, native }); M("copyRef"); }
+    } catch(e) { notify(e.message); }
+  }
+  function forkAt(chat, mid = null) { if (!busy.current) { setTask({ ...chat, mid }); M("fork"); } }
+  function locate(mid) { if (mid) { setJump({ mid, epoch: Date.now() }); setView("chat"); } else setJump(null); }
+  async function toggleRead(chat, unread) { try { await markRead(chat.id, unread); } catch(e) { notify(e.message); } }
+  const chatActions = {
+    pin: (chat, pinned) => changeSidebar("chats", chat.id, { pinned }),
+    rename: chat => edit(chat, "rename"), read: toggleRead, fork: forkAt, identity: copyIdentity,
+    copy: id => copyRef(sessionUri(id)), show: showProject, archive: archiveChat,
+    export: chat => { if (chat.messages?.length) exportChat(chat); else notify("这段会话还没有可导出的消息。"); },
+    remove: chat => { setTask(chat); M("delete"); },
+  };
+  const projectActions = { rename: p => edit(p, "renameProject"), show: showProject,
+    pin: (p, pinned) => changeSidebar("projects", p.id, { pinned }), remove: p => { setTask(p); M("removeProject"); } };
+  function openChatMenu(e, chat, fromHeader = false) {
+    if (busy.current) return;
+    const kind = fromHeader ? "header" : "chat";
+    if (popup?.kind === kind && popup.target === chat.id && e.type !== "contextmenu") { closePopup(true); return; }
+    const row = list.find(c => c.id === chat.id) || chat;
+    const canFork = !!health?.fork && !!(row.canFork || chat.messages?.some(m => m.canFork));
+    const menu = sessionMenu(chat, chatActions, { pinned: sidebar?.chats[chat.id] != null, canFork, fromHeader });
+    setPopup(captureMenu(e, chat.id, kind, "会话选项", menu));
+  }
+  function openProjectMenu(e, p) {
+    if (popup?.kind === "project" && popup.target === p.id && e.type !== "contextmenu") { closePopup(true); return; }
+    setPopup(captureMenu(e, p.id, "project", "项目选项", projectMenu(p, projectActions, sidebar?.projects[p.id]?.pinnedAt != null)));
+  }
   const title = detail?.title || list.find((i) => i.id === cid)?.title || "新对话";
+  let quoteNumber = 0;
   if (updating) return <main className="locked"><Mark/><h1>正在重启工作台</h1><p>新版本会在新的页面打开，可以关闭此页。若未自动打开，请稍后双击原来的启动文件。</p></main>;
   if (fatal || shutdown)
     return (
@@ -928,7 +956,8 @@ function App() {
       </main>
     );
   return (
-    <div className="shell">
+    <ModalFeedback.Provider value={toast}>
+    <div className={cx("shell dshShell", sideCollapsed && "dshRail")} style={{ "--ink-sidebar-width": `${Math.min(410, Math.max(210, Number(sideWidth) || 258))}px` }}>
       {mobile && (
         <button
           className="sideShade"
@@ -936,7 +965,7 @@ function App() {
           onClick={() => MB(false)}
         />
       )}
-      <aside className={"side " + (mobile ? "show" : "")}>
+      <aside className={cx("side", sidebarCss.root, mobile && "show")}>
         <div className="brand">
           <Mark />
           <div>
@@ -945,10 +974,10 @@ function App() {
           </div>
         </div>
         <button
-          className="newchat"
+          className={cx("newchat", sidebarCss.newSession)}
           disabled={posting || !sidebar}
           title={`在「${projectName}」中新建对话`}
-          onClick={() => newChatIn(project)}
+          onClick={() => newChatIn(thisProject?.listed === 0 ? null : project)}
         >
           <span>
             <Plus size={18} />
@@ -957,10 +986,19 @@ function App() {
           <PenLine size={14} />
         </button>
         <div className="sideTools">
-          <button className="sideAddProject" aria-label="选择项目文件夹" type="button" onClick={openProjects} disabled={posting || !sidebar}>
-            <FolderPlus size={16} aria-hidden="true" />
-            添加项目文件夹
-          </button>
+          <div className={cx(toolbarCss.sectionHeader, "dshToolbar")}>
+            <span className={toolbarCss.sectionLabel}>会话</span>
+            <div className="sideCommands">
+            <button className="sideAddProject" title="选择项目文件夹" aria-label="选择项目文件夹" type="button" onClick={openProjects} disabled={posting || !sidebar}>
+              <FolderPlus size={16} aria-hidden="true" />
+            </button>
+            <button className="sideAddProject sideOpenLink" title="打开墨港链接 · Alt+L" aria-label="打开墨港链接" type="button" onClick={openLinkDialog} disabled={posting || !sidebar}>
+              <Link2 size={15} aria-hidden="true" />
+            </button>
+            <button className="sideAddProject" type="button" aria-label="会话列表选项" title="会话列表选项" aria-haspopup="menu" aria-expanded={popup?.kind === "view"}
+              onClick={e => popup?.kind === "view" ? closePopup(true) : setPopup(captureMenu(e, "view", "view", "会话列表选项", viewMenu(listView, updateListView)))}><SlidersHorizontal size={15} /></button>
+            </div>
+          </div>
           <div className="search">
             <label htmlFor="sidebar-query" className="searchIcon"><Search size={15} aria-hidden="true" /></label>
             <input
@@ -976,8 +1014,9 @@ function App() {
         </div>
         <WorkspaceSidebar
           projects={projects} chats={list} state={sidebar} pending={sidebarPending}
-          query={query} openId={cid} activeProject={project} runningId={health?.busy}
-          posting={posting} onChange={changeSidebar}
+          query={query} snippets={snippets} searching={!!term && matched?.term !== term} view={listView} openId={cid} activeProject={project} runningId={health?.busy}
+          posting={posting} onChange={changeSidebar} popup={popup} onSessionMenu={openChatMenu} onProjectMenu={openProjectMenu}
+          onRename={chatActions.rename} onArchive={archiveChat} onReorder={reorder}
           onSelect={chat => { if (!busy.current) pick(chat.id, chat.project || null); }}
           onNew={newChatIn}
         />
@@ -997,16 +1036,20 @@ function App() {
           </div>
         </div>
       </aside>
+      {sideCollapsed && <div className="dshCollapsedRail" aria-label="快捷侧栏">
+        <button type="button" className="icon" aria-label="展开会话侧栏" title="展开会话侧栏" onClick={toggleSidebar}><PanelLeft size={17} /></button>
+        <button type="button" className="icon" aria-label="快速新建对话" title="新建对话" onClick={() => newChatIn(thisProject?.listed === 0 ? null : project)} disabled={posting}><Plus size={18} /></button>
+        <button type="button" className="icon" aria-label="快速搜索会话" title="搜索会话" onClick={() => { setSideCollapsed(false); requestAnimationFrame(() => searchInput.current?.focus()); }}><Search size={17} /></button>
+        <button type="button" className="icon" aria-label="打开连接与设置" title="连接与设置" onClick={() => M("setup")}><Settings2 size={17} /></button>
+      </div>}
+      {!sideCollapsed && <div className="dshResize" role="separator" aria-label="调整会话侧栏宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={moveSidebar} onPointerMove={e => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) setSideWidth(Math.min(410, Math.max(210, Math.round(e.clientX))));
+      }} onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); setSideWidth(w => Math.min(410, Math.max(210, w + (e.key === "ArrowLeft" ? -12 : 12)))); } }} />}
       <main className="main">
         <header>
           <div className="crumb">
-            <button
-              className="icon hamburger"
-              onClick={() => MB(true)}
-              aria-label="打开侧栏"
-            >
-              <Menu />
-            </button>
+            <button className={cx("icon dshSideToggle", headerCss.iconButton)} type="button" onClick={toggleSidebar}
+              title={sideCollapsed ? "打开侧栏" : "显示或收起侧栏"} aria-label="打开侧栏"><PanelLeft size={17} /></button>
             <button
               className="crumbroot projectCrumb"
               onClick={openProjects}
@@ -1018,7 +1061,7 @@ function App() {
               <span>{projectName}</span>
             </button>
             <span className="sep">/</span>
-            <b>{title}</b>
+            <b tabIndex={-1} ref={chatHeading}>{title}</b>
           </div>
           <div className="righthead">
             <button
@@ -1032,71 +1075,24 @@ function App() {
                   ? "CLI 已就绪"
                   : "连接待设置"}
             </button>
-            {cid && (
-              <div className="menubox">
-                <button
-                  className="icon"
-                  aria-label="对话选项"
-                  aria-expanded={menu}
-                  onClick={() => MN(!menu)}
-                >
-                  <MoreHorizontal />
-                </button>
-                {menu && (
-                  <>
-                    <button
-                      className="dismiss"
-                      aria-label="关闭对话选项"
-                      onClick={() => MN(false)}
-                    />
-                    <div className="popmenu">
-                      <button
-                        onClick={() => {
-                          RN(title);
-                          MN(false);
-                          M("rename");
-                        }}
-                      >
-                        <PenLine />
-                        重命名
-                      </button>
-                      <button
-                        disabled={!detail?.messages.length}
-                        onClick={() => {
-                          exportChat(detail);
-                          MN(false);
-                        }}
-                      >
-                        <Download />
-                        导出 Markdown
-                      </button>
-                      <button
-                        className="danger"
-                        disabled={!!active}
-                        onClick={() => {
-                          MN(false);
-                          M("delete");
-                        }}
-                      >
-                        <Trash2 />
-                        删除本机记录
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
+            {cid && detail && <>
+              <button type="button" className="icon" aria-expanded={!!detailsMode} aria-label="会话详情" title="会话详情" onClick={() => showDetails(detailsMode ? "" : "open")}><PanelRight size={18}/></button>
+              <button type="button" className="icon" aria-label="对话选项" aria-haspopup="menu" aria-expanded={popup?.kind === "header"} onClick={e => openChatMenu(e, detail, true)}><MoreHorizontal /></button>
+            </>}
           </div>
+          {cid && detail && <SessionTabs view={sessionView} setView={setView} />}
         </header>
+        <div className={cx("dshConversationBody", !cid && "dshBlankBody")}>
         <div className="content">
-          {!!trail.length && <div className="refNav" role="navigation" aria-label="引用导航"><span><Link2 size={15}/> 正在查看引用原文</span><button type="button" disabled={posting} onClick={() => visitRef(trail.at(-1), null, true)}><Undo2 size={14}/> 返回引用处</button></div>}
+          {!!trail.length && <div className="refNav" role="navigation" aria-label="引用导航"><span><Link2 size={15}/> {anchor ? "正在查看引用原文" : "已打开链接中的会话"}</span><button type="button" disabled={posting} onClick={() => visitRef(trail.at(-1), null, true)}><Undo2 size={14}/> 返回引用处</button></div>}
           {cid && !detail ? (
             <div className="loading">
               <LoaderCircle className="spin" />
               正在读取对话…
             </div>
-          ) : detail?.messages.length ? (
-            <Conversation key={cid} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} />
+          ) : cid && detail ? (
+            <Transcript key={cid} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} Mark={Mark}
+              jump={jump} onLocated={locate} view={sessionView} setView={setView} onFork={forkAt} allowFork={!!health?.fork} />
           ) : (
             <Welcome
               health={health}
@@ -1107,9 +1103,10 @@ function App() {
               }}
             />
           )}
+          {detail?.archived ? <div className="dshArchiveNotice"><Archive size={16} /><span>此会话已归档 · 只读</span><button type="button" className="quiet" onClick={() => archiveChat(detail, false)}>恢复会话</button></div> :
           <div className="composewrap">
             <div
-              className={"composer " + (drag ? "drag" : "")}
+              className={cx("composer", inputCss.card, drag && "drag")}
               onDragOver={(e) => {
                 e.preventDefault();
                 DR(true);
@@ -1122,12 +1119,12 @@ function App() {
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
-                <small>墨港内部引用 · 默认只定位，不向 Claude 附上原文</small>
-                {refs.map((r, i) => <div className="draftRef" key={r.uri}>
-                  <span title={titles.get(r.cid)}><Link2 size={13}/> {i+1}. {titles.get(r.cid) || "本机消息"}</span>
-                  <button type="button" disabled={posting} onClick={() => openRef(r.uri)}>定位原文</button>
-                  {draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
-                    <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>}
+                <small>墨港内部链接 · 打开不调用 Claude，默认不附上原文</small>
+                {refs.map(r => <div className="draftRef" key={r.uri}>
+                  <span title={titles.get(r.cid)}><Link2 size={13}/> {r.mid ? `${++quoteNumber}. ` : "会话 · "}{titles.get(r.cid) || (r.mid ? "本机消息" : "本机会话")}</span>
+                  <button type="button" disabled={posting} onClick={() => openRef(r)}>{r.mid ? "定位原文" : "打开会话"}</button>
+                  {r.mid && (draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
+                    <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
                 </div>)}
               </section>}
               {draft.files.length > 0 && (
@@ -1276,10 +1273,23 @@ function App() {
               </span>
               <span>Enter 发送 · Shift + Enter 换行</span>
             </div>
-          </div>
+          </div>}
+        </div>
+        {detailsMode && detail && <SessionDetails key={cid} detail={detail} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
+          close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />}
         </div>
       </main>
-      {modal === "copyRef" && <Modal title="复制消息链接" close={() => M("")}><p className="desc">浏览器未允许写入剪贴板。请复制下方链接，在墨港对话中粘贴。</p><input className="manualRef" aria-label="内部消息链接" autoFocus readOnly value={manualLink} onFocus={e => e.target.select()}/></Modal>}
+      <PopupMenu menu={popup} close={closePopup} />
+      {modal === "copyRef" && manualLink && (
+        <Modal title={manualLink.identity ? "复制会话 ID" : manualLink.isSession ? "复制会话链接" : "复制消息链接"} close={() => M("")}>
+          <p className="desc">浏览器未允许写入剪贴板。{manualLink.identity ? (manualLink.native ? "请手动复制原生 Claude Code Session ID。" : "请手动复制墨港会话 ID。") : "请手动复制下方链接，在墨港内打开。"}</p>
+          <input className="manualRef" aria-label={manualLink.identity ? "会话 ID" : manualLink.isSession ? "内部会话链接" : "内部消息链接"} autoFocus readOnly value={manualLink.uri} onFocus={e => e.target.select()} />
+        </Modal>
+      )}
+      {modal === "openLink" && <OpenLinkDialog
+        open={target => openRef(target, anchor?.mid, () => M(""))}
+        close={() => { ++navEpoch.current; M(""); }}
+      />}
       {modal === "quoteRef" && preview && <Modal title="预览引用原文" close={() => { setPreview(null); M(""); }}><QuotePreview key={preview.uri} source={preview} canAdd={!!health?.ready} routeName={preview.routeName} close={() => { setPreview(null); M(""); }} accept={acceptQuote}/></Modal>}
       {modal === "projects" && (
         <Modal
@@ -1357,7 +1367,7 @@ function App() {
         </Modal>
       )}
       {modal === "setup" && (
-        <Modal title="连接与设置" eyebrow="CONNECTION" close={() => M("")}>
+        <Modal title="连接与设置" reserveFeedback eyebrow="CONNECTION" close={() => M("")}>
           <p className="desc">
             沿用本机 Claude Code 的配置。这里不需要填写
             Key，检查连接也不会消耗额度。
@@ -1492,65 +1502,54 @@ function App() {
           <div className="modalactions"><button className="quiet" disabled={!!updateBusy} onClick={() => M("setup")}>取消</button><button className="primary" disabled={!!updateBusy} onClick={installRelease}>{updateBusy === "install" ? "正在校验安装…" : "确认安装并重启"}</button></div>
         </Modal>
       )}
-      {modal === "rename" && (
-        <Modal title="重命名对话" close={() => M("")}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              action(async () => {
-                await api("chats/" + cid, "PATCH", { title: rename });
-                await Promise.all([load(cid), listRefresh()]);
-              });
-            }}
-          >
-            <label className="fieldlabel">
-              对话标题
-              <input
-                autoFocus
-                maxLength={60}
-                value={rename}
-                onChange={(e) => RN(e.target.value)}
-              />
-            </label>
-            <div className="modalactions">
-              <button type="button" className="quiet" onClick={() => M("")}>
-                取消
-              </button>
-              <button className="primary" disabled={!rename.trim()}>
-                保存标题
-              </button>
-            </div>
+      {(modal === "rename" || modal === "renameProject") && task && (
+        <Modal title={modal === "rename" ? "重命名对话" : "重命名项目"} close={() => M("")}>
+          <form onSubmit={e => {
+            e.preventDefault(); action(async () => {
+              if (modal === "rename") {
+                await api(`chats/${task.id}`, "PATCH", { title: rename });
+                await Promise.all([selected.current === task.id ? load(task.id) : null, listRefresh()]);
+              } else {
+                await api(`projects/${task.id}`, "PATCH", { name: rename });
+                await Promise.all([projectRefresh(), listRefresh(), selected.current ? load(selected.current) : null]);
+              }
+            });
+          }}>
+            <label className="fieldlabel">{modal === "rename" ? "对话标题" : "项目名称"}<input autoFocus maxLength={60} value={rename} onChange={e => RN(e.target.value)} /></label>
+            <div className="modalactions"><button type="button" className="quiet" onClick={() => M("")}>取消</button><button className="primary" disabled={!rename.trim()}>{modal === "rename" ? "保存标题" : "保存项目名称"}</button></div>
           </form>
         </Modal>
       )}
-      {modal === "delete" && (
-        <Modal title="删除这段本机记录？" close={() => M("")}>
-          <p className="desc">
-            「{title}」将从工作台移除，不可撤销。Claude Code
-            自己的原生记录不受影响。
-          </p>
-          <div className="modalactions">
-            <button className="quiet" onClick={() => M("")}>
-              取消
-            </button>
-            <button
-              className="destructive"
-              onClick={() =>
-                action(async () => {
-                  await api("chats/" + cid, "DELETE", {});
-                  const l = await listRefresh();
-                  pick(
-                    l.find((c) => (c.project || null) === project)?.id || null,
-                    project,
-                  );
-                })
-              }
-            >
-              确认删除
-            </button>
-          </div>
-        </Modal>
-      )}
+      {modal === "fork" && task && <Modal title="分叉这段会话？" close={() => M("")}>
+        <p className="desc">会从{task.mid ? "选中的" : "最后一个"}已完成回合创建「{task.title}」的独立分支。现在不会请求模型；你发送新消息时，原版 Claude Code 才会用原连接续接该原生位置。</p>
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="primary" onClick={() => action(async () => {
+          const { id } = await api(`chats/${task.id}/fork`, "POST", task.mid ? { message: task.mid } : {});
+          Q(""); if (listView.archive === "only") await updateListView("archive", "hide");
+          await listRefresh(); pick(id, task.project || null); focusComposerSoon();
+        })}><GitFork size={14}/> 创建分叉</button></div>
+      </Modal>}
+      {modal === "archiveActive" && task && <Modal title="停止并归档这段会话？" close={() => M("")}>
+        <p className="desc">「{task.title}」正在生成。归档会先停止当前生成；恢复后不会自动重发。</p>
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" onClick={() => archiveChat(task, true, true)}>停止并归档</button></div>
+      </Modal>}
+      {modal === "removeProject" && task && <Modal title="从侧栏移除项目？" close={() => M("")}>
+        <p className="desc">只移除「{task.name}」的项目登记，不删除文件夹和历史。已有会话仍绑定原目录，可从普通对话分组或原链接打开。重新添加同一目录可以恢复项目。</p>
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" onClick={() => action(async () => {
+          await api(`projects/${task.id}`, "DELETE", {});
+          if (project === task.id && !selected.current) pick(null, null);
+          await Promise.all([projectRefresh(), api("sidebar").then(setSidebar), selected.current ? load(selected.current) : null]);
+        })}>移除项目登记</button></div>
+      </Modal>}
+      {modal === "delete" && task && <Modal title="删除这段本机记录？" close={() => M("")}>
+        <p className="desc">「{task.title}」将从工作台移除，不可撤销。Claude Code 自己的原生记录不受影响。</p>
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" disabled={health?.busy === task.id} onClick={() => action(async () => {
+          await api(`chats/${task.id}`, "DELETE", {});
+          const remaining = await listRefresh();
+          if (selected.current === task.id) pick(remaining.find(c => !c.archived && (c.project || null) === project)?.id || null, project);
+          W(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== task.id)));
+          setSidebar(await api("sidebar"));
+        })}>确认删除</button></div>
+      </Modal>}
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
@@ -1574,12 +1573,13 @@ function App() {
           </div>
         </Modal>
       )}
-      {toast && (
+      {!modal && toast && (
         <div className="toast" role="status">
           {toast}
         </div>
       )}
     </div>
+    </ModalFeedback.Provider>
   );
 }
 createRoot(document.getElementById("root")).render(<App />);

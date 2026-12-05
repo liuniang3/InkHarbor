@@ -111,7 +111,7 @@ class Mock(BaseHTTPRequestHandler):
                 else "没有见过这个标记。"
             )
         elif "CHECK_LOCAL_REFERENCE" in last:
-            if "inkharbor://chat/" in last or "NEVER_INCLUDE_" in last:
+            if "inkharbor://chat/" in last or "inkharbor://session/" in last or "NEVER_INCLUDE_" in last:
                 txt = "引用验收：发送了不应发送的内容。"
             elif "唯一允许的引文" in last:
                 txt = "引用验收：仅收到选定原文。"

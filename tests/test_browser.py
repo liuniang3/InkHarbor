@@ -60,13 +60,13 @@ def test_browser_workflows(tmp_path):
                 0, timeout=15000
             )
             pg.get_by_role("button", name="对话选项").click()
-            pg.get_by_role("button", name="重命名", exact=True).click()
+            pg.get_by_role("menuitem", name="重命名", exact=True).click()
             pg.get_by_role("textbox", name="对话标题").fill("样本验收")
             pg.get_by_role("button", name="保存标题").click()
             expect(pg.locator(".crumb b")).to_have_text("样本验收")
             pg.get_by_role("button", name="对话选项").click()
             with pg.expect_download() as d:
-                pg.get_by_role("button", name="导出 Markdown").click()
+                pg.get_by_role("menuitem", name="导出 Markdown").click()
             assert d.value.suggested_filename == "样本验收.md"
             q = tmp_path / "export.md"
             d.value.save_as(q)
@@ -121,7 +121,7 @@ def test_browser_workflows(tmp_path):
             if screenshots:
                 pg.screenshot(path=str(pathlib.Path(screenshots) / "chat.png"))
             pg.get_by_role("button", name="对话选项").click()
-            pg.get_by_role("button", name="删除本机记录").click()
+            pg.get_by_role("menuitem", name="删除本机记录").click()
             pg.get_by_role("button", name="确认删除").click()
             expect(pg.locator(".crumb b")).to_have_text("样本验收")
             lab.setroute(False)

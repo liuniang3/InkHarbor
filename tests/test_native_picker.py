@@ -1,6 +1,6 @@
 """Native picker integration. Address only the dialog in our isolated test process tree."""
 
-import os, threading, time
+import os, time
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 from offline_lab import Lab
@@ -14,6 +14,14 @@ def test_packaged_folder_dialog_select_and_cancel(tmp_path):
     lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     pool = ThreadPoolExecutor(max_workers=1)
     u = c.windll.user32
+    u.GetWindow.argtypes = [w.HWND, w.UINT]
+    u.GetWindow.restype = w.HWND
+    u.GetWindowLongPtrW.argtypes = [w.HWND, c.c_int]
+    u.GetWindowLongPtrW.restype = c.c_ssize_t
+    u.IsWindowVisible.argtypes = [w.HWND]
+    u.IsWindowVisible.restype = w.BOOL
+    u.IsWindow.argtypes = [w.HWND]
+    u.IsWindow.restype = w.BOOL
     try:
         folder = tmp_path / "已选 项目"
         folder.mkdir()
@@ -54,10 +62,17 @@ def test_packaged_folder_dialog_select_and_cancel(tmp_path):
                 if req.done()
                 else "No native picker in our isolated process"
             )
+            dialog = to[0]
+            assert u.GetWindowLongPtrW(dialog, -20) & 0x00000008, "picker is not topmost"
+            owner = u.GetWindow(dialog, 4)  # GW_OWNER
+            pid = w.DWORD()
+            assert owner and u.GetWindowThreadProcessId(w.HWND(owner), c.byref(pid))
+            assert pid.value in procs and not u.IsWindowVisible(owner)
             time.sleep(0.3)
-            u.PostMessageW(w.HWND(to[0]), 0x111, cmd, 0)
+            u.PostMessageW(w.HWND(dialog), 0x111, cmd, 0)
             result = req.result(timeout=8)["project"]
             assert result["id"] == first["id"] if cmd == 1 else result is None
+            assert not u.IsWindow(dialog) and not u.IsWindow(owner)
         assert lab.api("projects")["projects"] == [first]
     finally:
         lab.close()

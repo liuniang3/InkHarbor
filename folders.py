@@ -32,6 +32,26 @@ def local_folder(value, *, bound=False):
         ) from exc
 
 
+
+def _picker_owner(user, kernel):
+    """Hidden, short-lived owner: only its own native picker can be topmost."""
+    import ctypes as c
+    from ctypes import wintypes as wt
+
+    create = user.CreateWindowExW
+    create.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                       c.c_int, c.c_int, c.c_int, c.c_int, wt.HWND, wt.HMENU,
+                       wt.HINSTANCE, c.c_void_p]
+    create.restype = wt.HWND
+    module = kernel.GetModuleHandleW
+    module.argtypes = [wt.LPCWSTR]
+    module.restype = wt.HMODULE
+    user.DestroyWindow.argtypes = [wt.HWND]
+    user.DestroyWindow.restype = wt.BOOL
+    # WS_EX_TOPMOST | WS_EX_TOOLWINDOW; WS_POPUP with no WS_VISIBLE or taskbar entry.
+    return create(0x00000008 | 0x00000080, "STATIC", "", 0x80000000,
+                  0, 0, 0, 0, None, None, module(None), None)
+
 def choose_folder(initial=None):
     if os.name != "nt":
         raise Problem("请粘贴项目文件夹的完整路径。", 503)
@@ -46,6 +66,8 @@ def choose_folder(initial=None):
     ref = c.byref
     ole = c.WinDLL("ole32")
     shell = c.WinDLL("shell32")
+    user = c.WinDLL("user32")
+    kernel = c.WinDLL("kernel32")
     ptr = c.POINTER
 
     def guid(s):
@@ -76,6 +98,7 @@ def choose_folder(initial=None):
     initial_item = P()
     string = P()
     init = False
+    owner = None
     try:
         check(ole.CoInitializeEx(None, 2))
         init = True
@@ -101,7 +124,12 @@ def choose_folder(initial=None):
             check(
                 method(dialog, 12, H, P)(dialog, initial_item)
             )  # SetFolder only when an existing project is selected.
-        hr = method(dialog, 3, H, P)(dialog, None)  # IModalWindow::Show
+        owner = _picker_owner(user, kernel)
+        if not owner:
+            raise OSError("cannot create folder picker owner")
+        # IModalWindow::Show. The browser is deliberately not disabled, reparented,
+        # or made topmost. The owned dialog stays above ordinary windows until it closes.
+        hr = method(dialog, 3, H, P)(dialog, owner)
         if hr & 0xFFFFFFFF == 0x800704C7:
             return None
         check(hr)
@@ -120,5 +148,7 @@ def choose_folder(initial=None):
         for obj in (res, initial_item, dialog):
             if obj:
                 method(obj, 2, U)(obj)
+        if owner:
+            user.DestroyWindow(owner)
         if init:
             ole.CoUninitialize()

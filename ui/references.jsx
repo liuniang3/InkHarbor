@@ -3,19 +3,21 @@ import { Link2 } from "lucide-react";
 import { defaultUrlTransform } from "react-markdown";
 
 const id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const pattern = `inkharbor://chat/(${id})/message/(${id})`;
+const pattern = `(?:inkharbor://session/(${id})|inkharbor://chat/(${id})/message/(${id}))`;
 const exact = new RegExp(`^${pattern}$`);
 const scan = new RegExp(`(?<![A-Za-z0-9_./:@%+?#=&-])${pattern}(?![A-Za-z0-9_/:@%+?#=&-]|\\.[A-Za-z0-9])`, "g");
+const target = ([, sid, cid, mid]) => sid ? { cid: sid, mid: null } : { cid, mid };
+export const sessionUri = cid => `inkharbor://session/${cid}`;
 export const uriFor = (cid, mid) => `inkharbor://chat/${cid}/message/${mid}`;
 export function parseRef(uri) {
   const m = typeof uri === "string" && exact.exec(uri);
-  return m && m[0] === uri ? { cid: m[1], mid: m[2] } : null;
+  return m && m[0] === uri ? target(m) : null;
 }
 export function refParts(text) {
   const result = []; let pos = 0;
   for (const match of text.matchAll(scan)) {
     if (match.index > pos) result.push({ text: text.slice(pos, match.index) });
-    result.push({ uri: match[0], cid: match[1], mid: match[2] });
+    result.push({ uri: match[0], ...target(match) });
     pos = match.index + match[0].length;
   }
   if (pos < text.length) result.push({ text: text.slice(pos) });
@@ -24,7 +26,7 @@ export function refParts(text) {
 export const draftRefs = (text) => [...new Map(refParts(text).filter(p => p.uri).map(p => [p.uri, p])).values()];
 export const refUrlTransform = (url, key) => key === "href" && parseRef(url) ? url : defaultUrlTransform(url);
 // Transform only Markdown prose. Code, existing anchors, images and raw HTML remain inert.
-export function remarkMessageRefs() {
+export function remarkInternalLinks() {
   const skip = new Set(["link", "linkReference", "image", "imageReference", "code", "inlineCode", "html", "definition"]);
   function walk(node) {
     if (!node.children || skip.has(node.type)) return;
@@ -35,8 +37,17 @@ export function remarkMessageRefs() {
   }
   return walk;
 }
-export function RefButton({ uri, title, open, children }) {
-  return <button className="messageRef" type="button" title={`在墨港内定位原消息 · ${title || "本机对话"}`} onClick={() => open(uri)}><Link2 size={14} aria-hidden="true"/>{children || title || "查看引用的消息"}</button>;
+export function RefButton({ reference, title, open, children }) {
+  const message = Boolean(reference.mid);
+  const action = message ? "定位原消息" : "打开会话";
+  return (
+    <button
+      className="messageRef" type="button" data-ref-kind={message ? "message" : "session"}
+      title={`在墨港内${action} · ${title || "本机对话"}`} onClick={open}
+    >
+      <Link2 size={14} aria-hidden="true" />{children || title || action}
+    </button>
+  );
 }
 export function QuotePreview({ source, routeName, canAdd, accept, close }) {
   const length = Array.from(source.text).length;

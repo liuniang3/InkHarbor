@@ -106,6 +106,9 @@ def main():
         citing = api("chats", "POST", {"project": pid})["id"]
         api("chats/" + citing, "PATCH", {"title": "升级前保存的内部引用"})
         link = f"inkharbor://chat/{cid}/message/{ids[1]}"
+        whole = f"inkharbor://session/{cid}"
+        if version_key(h["appVersion"]) >= version_key("1.5.0"):
+            api(f"sidebar/projects/{other_pid}", "PATCH", {"pinned": True, "collapsed": True})
         with sqlite3.connect(data / "history.sqlite3") as db:
             for mid, role, text in zip(ids, ("user", "assistant"), texts):
                 db.execute(
@@ -114,7 +117,7 @@ def main():
                 )
             db.execute(
                 "insert into messages(id,chat,role,text,files,state,note,created) values(?,?,'user',?,'[]','done','',?)",
-                (str(uuid.uuid4()), citing, link, now),
+                (str(uuid.uuid4()), citing, link + "\n" + whole, now),
             )
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge", headless=True)
@@ -168,13 +171,21 @@ def main():
             expect(group).to_be_visible()
             expect(other_group).to_be_visible()
             nav.get_by_role("button", name="升级前保存的内部引用", exact=True).click()
-            pg2.locator(".messageRef").click()
+            if version_key(h["appVersion"]) >= version_key("1.5.0"):
+                assert api("sidebar")["projects"][other_pid]["collapsed"] and api("sidebar")["projects"][other_pid]["pinnedAt"]
+            pg2.locator('[data-ref-kind="message"]').click()
             expect(pg2.locator(".refTarget")).to_have_attribute(
                 "data-message-id", ids[1]
             )
             expect(pg2.locator(".refTarget")).to_contain_text(texts[1])
             pg2.get_by_role("button", name="返回引用处", exact=True).click()
             expect(pg2.locator(".crumb b")).to_have_text("升级前保存的内部引用")
+            pg2.locator('[data-ref-kind="session"]').click()
+            expect(pg2.locator(".crumb b")).to_have_text("升级前的本地记录")
+            expect(pg2.locator(".refTarget")).to_have_count(0)
+            expect(pg2.get_by_text(texts[0], exact=True)).to_be_visible()
+            expect(pg2.get_by_text(texts[1], exact=True)).to_be_visible()
+            pg2.get_by_role("button", name="返回引用处", exact=True).click()
             nav.get_by_role(
                 "button", name="置顶对话：升级前保存的内部引用", exact=True
             ).focus()
@@ -224,6 +235,7 @@ def main():
             projectAndHistoryPreserved=True,
             preferencesPreserved=True,
             savedMessageReferenceResolved=True,
+            wholeSessionLinkResolved=True,
             sidebarWorksWithMigratedHistory=True,
             stagingCleaned=True,
             subsequentCheck="up-to-date",

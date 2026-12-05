@@ -1,0 +1,180 @@
+/* InkHarbor bridge for the imported DeepSeek Harness Web component styles.
+   DSH owns typography tokens, row geometry, focus surfaces and tab indicators;
+   this file binds missing runtime slots and styles InkHarbor-only affordances. */
+body {
+  --bg: var(--dsw-alias-bg-layer-1);
+  --panel: var(--dsw-specific-sidebar-fill);
+  --ink: var(--dsw-alias-label-primary);
+  --muted: var(--dsw-alias-label-secondary);
+  --hint: var(--dsw-alias-label-tertiary);
+  --line: var(--dsw-alias-border-l2);
+  --green: var(--dsw-alias-state-business-primary);
+  --dsw-focus-ring-width: 2px;
+  --dsw-focus-ring-color: var(--dsw-alias-state-business-primary);
+  --dsh-composer-card-max-width: 760px;
+  --dsh-chat-content-width: 728px;
+  --dsh-composer-side-clearance: clamp(16px, 5cqw, 38px);
+  color: var(--ink);
+  background: var(--bg);
+}
+.dshShell { font-size: 14px; line-height: 1.45; }
+.dshShell :is(button, input, textarea, select, summary):focus-visible { outline-color: var(--dsw-focus-ring-color); }
+.dshShell .side { --dsh-sidebar-inline-padding: 8px; --dsh-sidebar-row-padding: 12px; --dsh-sidebar-label-gap: 6px; --dsh-sidebar-paint-inset: 3px; width: var(--ink-sidebar-width); padding: 9px 8px 6px; background: var(--panel); border-right: 0; min-width: 0; }
+.dshShell .brand { min-height: 40px; padding: 0 9px 8px; gap: 8px; }
+.dshShell .brand .mark { width: 25px; height: 25px; border-radius: 7px; }
+.dshShell .brand strong { font-size: 16px; letter-spacing: -0.25px; }
+.dshShell .brand small { display: none; }
+.dshShell .brand .englishBrand { font-size: 12px; color: var(--muted); }
+.dshShell .newchat { flex: 0 0 38px; height: 38px; margin: 2px 4px 8px; padding: 0 9px; min-height: 34px; width: auto; color: var(--ink); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--line); border-radius: var(--dsw-radius-md,8px); box-shadow: none; display: flex; justify-content: space-between; }
+.dshShell .newchat span { gap: 6px; }
+.dshShell .newchat:hover, .dshShell .icon:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dshShell .sideTools { display: block; margin: 0; padding: 0 4px; }
+.dshToolbar { justify-content: space-between; gap: 4px; }
+.dshToolbar > span { position: static; inset: auto; margin: 0; padding: 0 6px; min-width: 0; }
+.dshShell .sideCommands { display: flex; gap: 1px; flex: none; }
+.dshShell .sideAddProject { display: grid; place-items: center; width: 28px; height: 28px; min-height: unset; padding: 0; border-radius: var(--dsw-radius-sm,6px); color: var(--muted); border: 0; background: transparent; }
+.dshShell .sideAddProject:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dshShell .search { height: 31px; border: 1px solid var(--line); border-radius: var(--dsw-radius-md,8px); background: var(--dsw-alias-bg-layer-1); margin: 2px 0 8px; }
+.dshShell .search input { font-size: 12px; }
+.dshHistory { padding: 0; margin: 0; scrollbar-gutter: stable; }
+.dshHistory ul { list-style: none; padding: 0; margin: 0; }
+.dshHistory .sideSection h2 { font-size: 12px; font-weight: 500; margin: 5px 0 3px; padding-inline: 12px; color: var(--dsw-alias-label-tertiary); }
+.dshHistory .sideSection { margin-bottom: 5px; }
+.dshHistory .sideGroupEmpty { padding: 1px 0 4px 35px; color: var(--hint); font-size: 11px; }
+.dshProjectRow, .dshSessionRow { position: relative; }
+.dshShell .dshSessionRow .dshRowPress, .dshShell .dshProjectRow .dshRowPress { display: flex; align-items: center; padding: 0; min-width: 0; width: 100%; height: 100%; gap: 0; border-radius: 5px; margin: 0; text-align: left; font-size: 13px; }
+.dshShell .dshProjectRow .dshRowPress { gap: var(--dsh-sidebar-label-gap); }
+.dshShell .dshRowPress:focus-visible { outline-offset: -1px; }
+.dshRowPress > span:nth-child(2) { text-overflow: ellipsis; }
+.dshRowPress > .dshRowResting { margin-left: auto; }
+.dshShell .dshRowActions { position: absolute; top: 4px; right: 5px; height: 24px; display: inline-flex; gap: 3px; opacity: 0; }
+.dshShell .dshRowActions button { width: 21px; height: 23px; border-radius: 4px; color: var(--muted); }
+.dshShell :is(.dshProjectRow,.dshSessionRow):is(:hover,:focus-within,:has([aria-expanded=true][aria-haspopup=menu])) .dshRowActions { opacity: 1; pointer-events: auto; background: var(--dsw-specific-sidebar-fill); }
+.dshShell .dshProjectRow:is(:hover,:focus-within) .dshRowPress { padding-right: 76px; }
+.dshShell .dshSessionRow:is(:hover,:focus-within,:has([aria-expanded=true][aria-haspopup=menu])) .dshRowPress { padding-right: 74px; }
+.dshShell .dshSessionRow:is(:hover,:focus-within,:has([aria-expanded=true][aria-haspopup=menu])) .dshRowResting { display: none; }
+.dshShell [data-unread=true] .dshRowPress { font-weight: 600; }
+.dshStateDot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.dshStateDot.running { animation: pulse 1s ease infinite alternate; }
+.dshProjectBadge { max-width: 48px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.dshSearchSnippet { margin: -2px 8px 3px 36px; overflow: hidden; color: var(--hint); }
+.dshHoverCard { z-index: 34; position: fixed; max-width: min(285px, calc(100vw - 16px)); border-radius: 9px; padding: 12px 15px; background: var(--dsw-alias-hovercard-bg, #25272d); box-shadow: 0 5px 20px #0003; pointer-events: none; }
+.dshResize { position: relative; z-index: 5; flex: 0 0 5px; margin-left: -2px; margin-right: -2px; cursor: col-resize; touch-action: none; }
+.dshResize::before { content: ""; position: absolute; inset: 0 2px; background: var(--line); }
+.dshResize:is(:hover,:focus-visible)::before { inset-inline: 1px; background: var(--green); }
+.dshShell .sidefoot > button { border-radius: 7px; }
+.dshShell .sidefoot > button:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dshShell .main { min-width: 0; background: var(--bg); }
+.dshShell .main > header { min-height: 43px; height: auto; display: grid; grid-template-columns: minmax(0,1fr) max-content; align-items: center; gap: 2px; padding: 5px 14px 3px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.dshShell .main > header:has([role=tablist]) { padding-bottom: 0; }
+.dshShell .crumb { gap: 8px; }
+.dshShell .crumb b { font-size: 13px; }
+.dshShell .projectCrumb { color: var(--muted); }
+.dshShell .righthead { gap: 3px; }
+.dshShell .righthead .status { color: var(--muted); background: transparent; border: 0; }
+.dshShell .righthead .status.ready i { background: #28a56c; }
+.dshShell .dshSideToggle, .dshShell .righthead > .icon { display: grid; place-items: center; width: 29px; height: 29px; padding: 0; }
+.dshViewTabs { padding-left: 7px; margin-top: 9px; }
+.dshConversationBody { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; container-type: inline-size; }
+.dshConversationBody > .content { min-width: 0; overflow: hidden; }
+.dshBlankBody > .content { justify-content: center; }
+.dshBlankBody .welcomeScroll { flex: 0 1 auto; }
+.dshShell .welcome { padding: 12px 0 18px; margin-top: auto; max-width: 730px; }
+.dshHeroTitle { padding-bottom: 17px; }
+.dshHeroTitle h1 { margin: 0; font-size: inherit; font-weight: inherit; letter-spacing: -.3px; }
+.dshHeroTitle img { width: 34px; height: 34px; border-radius: 8px; }
+.dshShell .suggestlabel, .dshShell .suggest small { color: var(--hint); }
+.dshShell .suggest { border: 1px solid var(--line); border-radius: 9px; background: var(--bg); }
+.dshShell .suggest:hover { border-color: var(--green); }
+.dshShell .tile { color: var(--green); background: var(--dsw-alias-interactive-bg-hover); }
+.dshShell .composewrap { width: min(calc(100% - 44px), var(--dsh-composer-card-max-width)); margin: 0 auto; }
+.dshShell .composer { border: 1px solid var(--line); border-radius: var(--dsw-radius-panel,15px); box-shadow: 0 3px 16px #18243d12; background: var(--dsw-specific-input-major,white); gap: 5px; }
+.dshShell .composer:focus-within, .dshShell .composer.drag { border-color: var(--green); }
+.dshShell .composer textarea { padding: 4px 10px 0; }
+.dshShell :is(.send, .primary) { background: var(--green); color: white; }
+.dshShell .composerfoot { padding: 5px 0; }
+.dshShell .modeldot { background: var(--green); }
+.dshShell .composewrap :is(.modelpick,.attach) { border-radius: 6px; }
+.dshShell .thread, .dshShell .stream { min-width: 0; }
+.dshShell .stream { padding-inline: clamp(19px,7%,55px); }
+.dshShell .messagegroup { width: 100%; padding: 12px 0; min-height: 100%; }
+.dshShell .msg { margin-bottom: 18px; }
+.dshShell .msgAuthor time { font-size: 10px; margin-left: auto; color: var(--hint); font-variant-numeric: tabular-nums; }
+.dshShell .fromUser .userbody { background: var(--dsw-alias-interactive-bg-hover); border: 0; border-radius: 13px; }
+.dshShell .targetTag, .dshShell .draftRefs, .dshShell .refNav { color: var(--green); border-color: var(--line); background: var(--panel); }
+.dshShell .refTarget { outline-color: var(--green); }
+.dshShell .copy:hover { color: var(--green); }
+.dshShell .refNav { flex: none; }
+.dshTurnStats, .dshSessionNotice, .dshArchiveNotice, .dshForkBack { color: var(--muted); }
+.dshSessionNotice, .dshArchiveNotice, .dshForkBack { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 7px 11px; font-size: 12px; }
+.dshSessionNotice, .dshArchiveNotice { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.dshArchiveNotice { margin: 8px auto; }
+.dshJumpBottom { position: absolute; z-index: 6; bottom: 8px; right: 20px; width: 33px; height: 33px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; background: var(--bg); box-shadow: 0 2px 8px #1529411c; }
+.dshProcess { max-width: 100%; padding: 3px 8px; margin: 4px 0 8px; background: var(--panel); border-radius: 6px; font-size: 12px; color: var(--muted); }
+.dshTrajectory { flex: 1; overflow: auto; min-height: 0; }
+.dshTrajectoryToolbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 6px 9px; }
+.dshTrajectoryToolbar :is(input, select) { max-width: 100%; padding: 5px; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; font-size: 12px; }
+.dshTrajectoryMetrics { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.dshTraceTurn { width: min(100%, 880px); margin: auto; border-bottom: 1px solid var(--line); }
+.dshTraceHead { width: 100%; display: flex; gap: 10px; align-items: center; padding: 9px 12px; text-align: left; }
+.dshTraceHead[aria-expanded=false] > svg { transform: rotate(-90deg); }
+.dshTraceHead:hover { background: var(--panel); }
+.dshTraceHead b, .dshTraceHead small { white-space: nowrap; }
+.dshTraceExcerpt { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dshTraceBody { padding: 3px 12px 12px; color: var(--muted); }
+.dshTraceBody p { margin: 2px 20px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dshDetails { background: var(--bg); border-left: 1px solid var(--line); display: flex; flex: 0 0 min(31%, 342px); min-width: 220px; min-height: 0; flex-direction: column; overflow: auto; z-index: 5; }
+.dshDetailsFull { position: absolute; inset: 0; border: none; box-shadow: none; }
+.dshDetailsHead { display: flex; align-items: center; gap: 3px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.dshDetailsHead b { margin-right: auto; font-size: 13px; }
+.dshDetailsHead .icon { width: 27px; height: 27px; }
+.dshDetailsTabs { display: flex; padding: 3px 12px; border-bottom: 1px solid var(--line); gap: 10px; }
+.dshDetailsTabs button { padding: 4px; font-size: 12px; }
+.dshDetailsTabs button[aria-selected=true] { color: var(--green); box-shadow: 0 2px var(--green); }
+.dshDetails [data-session-panel-details], .dshDetailFiles { padding: 12px 16px; }
+.dshDetails [data-session-panel-details] { --dsw-alias-hovercard-label-primary: var(--ink); --dsw-alias-hovercard-label-secondary: var(--muted); --dsw-alias-hovercard-label-tertiary: var(--hint); }
+.dshDetailsActions { display: flex; flex-direction: column; gap: 6px; }
+.dshDetailsActions .copy { text-align: left; }
+.dshDetailFiles { list-style: none; margin: 0; overflow-wrap: anywhere; }
+.dshPopup { position: fixed; z-index: 44; display: flex; flex-direction: column; width: max-content; min-width: 172px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow: auto; gap: 1px; border-radius: var(--dsw-radius-lg,10px); padding: 4px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--line); color: var(--ink); box-shadow: 0 6px 24px #242a3c33; }
+.dshPopup button { text-align: left; display: flex; align-items: center; gap: 7px; min-height: 28px; width: 100%; padding: 4px 8px; font-size: 13px; border-radius: 5px; }
+.dshPopup button > span { width: 16px; display: inline-grid; place-items: center; color: inherit; }
+.dshPopup button:is(:hover,:focus-visible):not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); outline-offset: -1px; }
+.dshPopup > [role=separator] { border-top: 1px solid var(--line); margin: 3px 5px; }
+.dshMenuHeading { color: var(--hint); padding: 4px 10px 2px; font-size: 11px; }
+.dshShell dialog { background: var(--bg); color: var(--ink); border-color: var(--line); }
+.dshShell dialog :is(input, select) { background: var(--bg); }
+.dshDialogShell { max-height: calc(90dvh - 2px); display: flex; flex-direction: column; }
+.dshDialogShell .modaltop { flex: none; padding: 13px 22px 3px; border-bottom: 1px solid var(--line); }
+.dshDialogShell .modalCard { flex: 0 1 auto; padding: 13px 22px 18px; overflow: auto; }
+.modalFeedback { flex: none; z-index: 10; width: fit-content; max-width: calc(100% - 14px); margin: 0 7px 6px auto; padding: 6px 10px; background: var(--dsw-static-neutral-bluish-900, #25272d); color: white; border-radius: 7px; font-size: 12px; box-shadow: 0 3px 14px #16213044; overflow-wrap: anywhere; pointer-events: none; }
+.modalFeedback:empty { position: absolute; padding: 0; margin: 0; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.dshShell .toast { z-index: 55; background: var(--dsw-static-neutral-bluish-900, #25272d); }
+@media (min-width: 721px) {
+  .dshShell.dshRail .side { width: 0; visibility: hidden; padding: 0; overflow: hidden; }
+}
+@media (max-width: 720px) {
+  .dshShell .side { width: min(var(--ink-sidebar-width), 84vw); }
+  .dshShell .dshResize { display: none; }
+  .dshShell .main > header { padding-inline: 7px; }
+  .dshShell .righthead { gap: 0; }
+  .dshShell .composewrap { width: calc(100% - 16px); }
+  .dshShell .stream { padding-inline: 12px; }
+  .dshDetails { position: absolute; inset: 0; box-shadow: none; }
+  .dshShell .welcome { width: calc(100% - 30px); padding-top: 16px; }
+  .dshHeroTitle { font-size: 22px; }
+  .dshShell .dshTrajectoryMetrics { display: none; }
+}
+@media (hover: none) {
+  .dshShell .dshRowActions { opacity: 1; pointer-events: auto; }
+  .dshShell .dshRowPress { padding-right: 76px !important; }
+  .dshShell .dshRowResting, .dshHoverCard { display: none !important; }
+}
+
+.dshCollapsedRail { flex: 0 0 43px; display: flex; flex-direction: column; align-items: center; padding: 7px 0; gap: 6px; background: var(--panel); border-right: 1px solid var(--line); }
+.dshCollapsedRail .icon { width: 30px; height: 30px; }
+.dshCollapsedRail .icon:last-child { margin-top: auto; }
+@media (max-width: 720px) { .dshCollapsedRail { display: none; } }
+
+.dshDialogHasFeedback .modalFeedback { min-height: 28px; }
+.dshDialogHasFeedback .modalFeedback:empty { position: static; width: 1px; height: auto; padding: 0; margin: 0 7px 6px auto; }

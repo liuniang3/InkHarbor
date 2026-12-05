@@ -113,6 +113,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, d.prefs(self.body()))
             if p == "/api/sidebar" and method == "GET":
                 return self.reply(200, d.store.sidebar())
+            if p == "/api/sidebar/view" and method == "GET":
+                return self.reply(200, d.store.view())
+            if p == "/api/sidebar/view" and method == "PATCH":
+                return self.reply(200, d.store.set_view(self.body()))
+            sort_group = re.fullmatch(r"/api/sidebar/order/(projects|chats)", p)
+            if sort_group and method == "POST":
+                d.store.reorder(sort_group[1], self.body())
+                return self.reply(200, {"ok": True})
+            if p == "/api/sidebar/search" and method == "GET":
+                terms = parse_qs(u.query).get("q", [""])
+                return self.reply(200, {"snippets": d.store.search(terms[0])})
             if p == "/api/sidebar/personal" and method == "PATCH":
                 return self.reply(200, d.store.update_sidebar("personal", None, self.body()))
             sidebar_target = re.fullmatch(r"/api/sidebar/(projects|chats)/" + UUID, p)
@@ -127,6 +138,23 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/projects/pick" and method == "POST":
                 body = self.body()
                 return self.reply(200, {"project": d.pick_project(body.get("project"))})
+            m = re.fullmatch("/api/projects/" + UUID + "(/show)?", p)
+            if m:
+                if m[2] and method == "POST":
+                    if self.body():
+                        raise Problem("不接受自定义打开路径。")
+                    d.show_project(m[1])
+                    return self.reply(200, {"ok": True})
+                if not m[2] and method == "PATCH":
+                    body = self.body()
+                    if set(body) != {"name"}:
+                        raise Problem("项目设置无效。")
+                    d.store.rename_project(m[1], body["name"])
+                    return self.reply(200, {"ok": True})
+                if not m[2] and method == "DELETE":
+                    self.body()
+                    d.store.remove_project(m[1])
+                    return self.reply(200, {"ok": True})
             if p == "/api/chats" and method == "GET":
                 return self.reply(200, {"chats": d.store.rows()})
             if p == "/api/chats" and method == "POST":
@@ -139,15 +167,18 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self.reply(200, d.detail(cid))
                 if method == "PATCH":
-                    body = self.body()
-                    if "project" in body:
-                        raise Problem("已有对话不能迁移到其他项目。", 409)
-                    d.store.rename(cid, body.get("title"))
+                    d.update_chat(cid, self.body())
                     return self.reply(200, {"ok": True})
                 if method == "DELETE":
                     self.body()
                     d.remove(cid)
                     return self.reply(200, {"ok": True})
+            m = re.fullmatch("/api/chats/" + UUID + "/(fork|identity)", p)
+            if m:
+                if m[2] == "fork" and method == "POST":
+                    return self.reply(201, {"id": d.fork(m[1], self.body())})
+                if m[2] == "identity" and method == "GET":
+                    return self.reply(200, d.store.identity(m[1]))
             m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID, p)
             if m and method == "GET":
                 return self.reply(200, d.store.reference(m[1], m[2]))
@@ -244,6 +275,16 @@ def default_data_root():
     return new
 
 
+def native_notice(message, *, error=False):
+    from ctypes import WinDLL, wintypes
+
+    box = WinDLL("user32").MessageBoxW
+    box.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    box.restype = wintypes.INT
+    foreground, topmost = 0x00010000, 0x00040000
+    box(None, message, "墨港 InkHarbor", foreground | topmost | (0x10 if error else 0x40))
+
+
 def main():
     parser = argparse.ArgumentParser(description="InkHarbor 本机 Claude 工作台")
     parser.add_argument("--no-browser", action="store_true")
@@ -275,13 +316,8 @@ def main():
             raise RuntimeError("另一个工作台正在启动，请稍后再试。")
         if info.get("app") != "InkHarbor" and root.name == "PingDesk":
             if WIN and not args.no_browser:
-                import ctypes
-
-                ctypes.windll.user32.MessageBoxW(
-                    None,
-                    "请先在旧工作台中点击「连接与设置 → 退出工作台」，再打开墨港。已有历史不会改变。",
-                    "墨港 InkHarbor",
-                    0x40,
+                native_notice(
+                    "请先在旧工作台中点击「连接与设置 → 退出工作台」，再打开墨港。已有历史不会改变。"
                 )
             return 1
         if not args.no_browser:
@@ -339,13 +375,9 @@ if __name__ == "__main__":
         if "--finish-update" in sys.argv or "--update-receipt" in sys.argv:
             sys.exit(1)
         if WIN and getattr(sys, "frozen", False):
-            import ctypes
-
-            ctypes.windll.user32.MessageBoxW(
-                None,
+            native_notice(
                 "启动失败。请检查本机用户目录是否可写，以及安全软件是否阻止启动。",
-                "InkHarbor",
-                0x10,
+                error=True,
             )
         else:
             raise

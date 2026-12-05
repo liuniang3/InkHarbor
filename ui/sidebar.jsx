@@ -1,209 +1,139 @@
-import React, { useLayoutEffect, useMemo, useRef } from "react";
-import {
-  ChevronDown,
-  ChevronRight,
-  Folder,
-  FolderOpen,
-  History,
-  MessageSquare,
-  PenLine,
-  Pin,
-  PinOff,
-} from "lucide-react";
+/** Adapted from DeepSeek Harness WorkspaceBrowser and its workspace tree. MIT. */
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { History, Pin } from "lucide-react";
+import { WorkspaceRow, SessionRow } from "./dsh/SessionRows.jsx";
+import browser from "./dsh/WorkspaceBrowser.module.css";
 
-export const sidebarKey = (kind, id) => `${kind}:${id || ""}`;
-const personal = { id: null, name: "普通对话" };
-const contains = (value, query) => value.toLocaleLowerCase().includes(query);
-
-function PinAction({ project, title, pinned, pending, actionKey, onClick }) {
-  const label = `${pinned ? "取消置顶" : "置顶"}${project ? "项目" : "对话"}：${title}`;
-  const Icon = pinned ? PinOff : Pin;
-  return (
-    <button
-      type="button"
-      className={"sideAction sidePin" + (pinned ? " isPinned" : "")}
-      data-sidebar-pin={actionKey}
-      aria-label={label}
-      aria-disabled={pending || undefined}
-      title={label}
-      onClick={onClick}
-    >
-      <Icon size={14} aria-hidden="true" />
-    </button>
-  );
+export const sidebarKey = (kind, id) => `${kind}:${id || "personal"}`;
+export const DEFAULT_VIEW = { group: "workspace", order: "manual", archive: "hide" };
+const PERSONAL = { id: null, name: "普通对话", path: "" };
+const canonical = path => path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+const sortAt = (a, b) => (b.updated || 0) - (a.updated || 0);
+function sortRows(rows, order, pinnedAt = () => 0) {
+  const stable = new Map(rows.map((entry, index) => [entry.id, index]));
+  const fallback = (a, b) => pinnedAt(b.id) - pinnedAt(a.id) || stable.get(a.id) - stable.get(b.id);
+  return [...rows].sort((a, b) => order === "manual"
+    ? (a.manualRank ?? -1) - (b.manualRank ?? -1) || fallback(a, b)
+    : sortAt(a, b) || fallback(a, b));
 }
-
-export function WorkspaceSidebar({
-  projects, chats, state, pending, query, openId, activeProject, runningId,
-  posting, onChange, onSelect, onNew,
-}) {
-  const nav = useRef(null);
-  const restoreFocus = useRef(new Map());
+export function WorkspaceSidebar({ projects, chats, state, pending, view, query, snippets, searching, openId, activeProject, runningId, posting,
+  onChange, onSelect, onNew, onSessionMenu, onProjectMenu, onRename, onArchive, onReorder, popup }) {
+  const hover = useRef(false), nav = useRef(null), dragging = useRef(null);
+  const [mark, setMark] = useState(null), [now, setNow] = useState(Date.now());
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(timer); }, []);
   const term = query.trim().toLocaleLowerCase();
   const model = useMemo(() => {
-    const names = new Map(projects.map(p => [p.id, p.name]));
-    const byProject = new Map();
-    const pinnedCounts = new Map();
-    const pinnedChats = [];
-    for (const chat of chats) {
-      const key = chat.project || null;
-      if (state?.chats[chat.id] != null) {
-        pinnedCounts.set(key, (pinnedCounts.get(key) || 0) + 1);
-        if (!term || contains(chat.title, term) || contains(names.get(key) || personal.name, term)) {
-          pinnedChats.push(chat);
+    if (!state) return null;
+    const byProject = new Map(projects.map(p => [p.id, p]));
+    const allowed = chats.filter(c => (view.archive === "all" || (view.archive === "only" ? !!c.archived : !c.archived)));
+    const matching = allowed.filter(c => {
+      const p = byProject.get(c.project);
+      return !term || [c.title, p?.name, p?.path, c.workspaceName, c.project ? null : PERSONAL.name].some(v => v?.toLocaleLowerCase().includes(term)) || Object.hasOwn(snippets, c.id);
+    });
+    const pinnedChats = sortRows(matching.filter(c => state.chats[c.id] != null), view.order, id => state.chats[id] || 0);
+    const unpinned = sortRows(matching.filter(c => state.chats[c.id] == null), view.order);
+    const groups = new Map();
+    for (const p of [PERSONAL, ...projects]) groups.set(p.id, { project: p, rows: [], children: [], pinnedCount: 0, parent: null });
+    for (const c of unpinned) (groups.get(c.project) || groups.get(null)).rows.push(c);
+    for (const c of pinnedChats) (groups.get(c.project) || groups.get(null)).pinnedCount++;
+    const ordered = sortRows(projects, view.order, id => state.projects[id]?.pinnedAt || 0);
+    const pinnedProjects = [], regularProjects = [];
+    if (view.group === "tree" && !term) {
+      const paths = new Map(projects.map(p => [canonical(p.path), p.id]));
+      for (const p of ordered) {
+        const here = groups.get(p.id);
+        if (state.projects[p.id]?.pinnedAt != null) continue;
+        for (let path = canonical(p.path), i; (i = path.lastIndexOf("/")) > 0;) {
+          path = path.slice(0, i);
+          const parent = paths.get(path);
+          if (parent && parent !== p.id) { here.parent = parent; groups.get(parent).children.push(here); break; }
         }
-      } else {
-        if (!byProject.has(key)) byProject.set(key, []);
-        byProject.get(key).push(chat);
       }
     }
-    const pinnedProjects = [], regularProjects = [];
-    let personalGroup;
-    for (const project of [...projects, personal]) {
-      const saved = project.id ? state?.projects[project.id] : { collapsed: state?.personalCollapsed };
-      const all = byProject.get(project.id) || [];
-      const nameMatch = contains(project.name, term);
-      const rows = nameMatch ? all : all.filter(chat => contains(chat.title, term));
-      if (term && !nameMatch && !rows.length) continue;
-      const group = { project, rows, saved, pinnedCount: pinnedCounts.get(project.id) || 0 };
-      if (project.id == null) personalGroup = group;
-      else (saved?.pinnedAt != null ? pinnedProjects : regularProjects).push(group);
+    for (const p of ordered) {
+      const g = groups.get(p.id);
+      if (g.parent || (term && !g.rows.length && !g.pinnedCount && ![p.name, p.path].some(v => v.toLocaleLowerCase().includes(term)))) continue;
+      (state.projects[p.id]?.pinnedAt != null ? pinnedProjects : regularProjects).push(g);
     }
-    pinnedChats.sort((a, b) => state.chats[b.id] - state.chats[a.id]);
-    pinnedProjects.sort((a, b) => b.saved.pinnedAt - a.saved.pinnedAt);
-    return { names, pinnedChats, pinnedProjects, regularProjects, personalGroup };
-  }, [projects, chats, state, term]);
+    const personal = groups.get(null);
+    const personalGroup = !term || personal.rows.length || personal.pinnedCount || PERSONAL.name.includes(term) ? personal : null;
+    return { pinnedProjects, pinnedChats, regularProjects, personalGroup, unpinned, byProject };
+  }, [projects, chats, state, view, term, snippets]);
 
-  useLayoutEffect(() => {
-    for (const [key, { from, kind, id, pin, parent }] of restoreFocus.current) {
-      const isPinned = (kind === "chats" ? state?.chats[id] : state?.projects[id]?.pinnedAt) != null;
-      if (isPinned !== pin) continue;
-      restoreFocus.current.delete(key);
-      if (from.isConnected || document.activeElement !== document.body || !nav.current) continue;
-      const targets = [...nav.current.querySelectorAll("[data-sidebar-pin], [data-sidebar-group]")];
-      const replacement = targets.find(el => el.dataset.sidebarPin === key)
-        || targets.find(el => el.dataset.sidebarGroup === (parent || "personal"));
-      (replacement || nav.current).focus();
-    }
-  }, [state]);
-
-  async function togglePin(e, kind, id, pin, parent = null) {
+  function drag(kind, id, bucket, enabled = true) {
+    if (!enabled || term || view.order !== "manual" || posting) return null;
     const key = sidebarKey(kind, id);
-    if (pending.has(key) || restoreFocus.current.has(key)) return;
-    // A row that moves to another section loses its DOM focus. Restore it after
-    // React commits the new layout, but never steal focus from another control.
-    const from = e.currentTarget;
-    if (from === document.activeElement) restoreFocus.current.set(key, { from, kind, id, pin, parent });
-    if (!(await onChange(kind, id, { pinned: pin }))) restoreFocus.current.delete(key);
+    const half = e => e.clientY < e.currentTarget.getBoundingClientRect().top + e.currentTarget.offsetHeight / 2 ? "before" : "after";
+    const valid = () => dragging.current?.kind === kind && dragging.current.id !== id && dragging.current.bucket === bucket;
+    return { mark: mark?.key === key ? mark.side : null, handlers: {
+      draggable: true,
+      onDragStart(e) { dragging.current = { kind, id, bucket }; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("application/x-dsh-session", id); },
+      onDragOver(e) {
+        if (!valid()) return;
+        e.preventDefault(); e.dataTransfer.dropEffect = "move";
+        const side = half(e); setMark(previous => previous?.key === key && previous.side === side ? previous : { key, side });
+      },
+      onDragLeave(e) { if (!e.currentTarget.contains(e.relatedTarget)) setMark(previous => previous?.key === key ? null : previous); },
+      onDragEnd() { dragging.current = null; setMark(null); },
+      onDrop(e) {
+        if (!valid()) return;
+        e.preventDefault(); e.stopPropagation(); const source = dragging.current.id; dragging.current = null; setMark(null);
+        onReorder(kind, { id: source, target: id, placement: half(e) });
+      },
+    } };
   }
-
-  function chatRow(chat, pinned = false) {
-    const folder = model.names.get(chat.project) || personal.name;
-    const actionKey = sidebarKey("chats", chat.id);
-    return (
-      <li key={chat.id} className={"sideRow sideChat" + (chat.id === openId ? " sideSelected" : "")}>
-        <button
-          className="chatSelect"
-          type="button"
-          title={pinned ? `${chat.title} · ${folder}` : chat.title}
-          aria-label={chat.title}
-          aria-current={chat.id === openId ? "true" : undefined}
-          disabled={posting}
-          onClick={() => onSelect(chat)}
-        >
-          <MessageSquare size={13} aria-hidden="true" />
-          <span className="sideLabel">
-            <span>{chat.title}</span>
-            {pinned && <small>{folder}</small>}
-          </span>
-          {runningId === chat.id && <i className="liveDot" aria-label="正在生成" />}
-        </button>
-        <PinAction
-          title={chat.title} pinned={pinned} actionKey={actionKey}
-          pending={pending.has(actionKey)}
-          onClick={e => togglePin(e, "chats", chat.id, !pinned, chat.project)}
-        />
-      </li>
-    );
+  async function pin(e, kind, id, pin, parent = null) {
+    const keyboard = e.detail === 0, key = sidebarKey(kind, id);
+    if (pending.has(key)) return;
+    if (!await onChange(kind, id, { pinned: pin })) return;
+    if (keyboard) requestAnimationFrame(() => {
+      const next = nav.current?.querySelector(`[data-pin-key="${key}"]`) || nav.current?.querySelector(`[data-sidebar-group="${parent || "personal"}"]`) || nav.current;
+      next?.focus({ preventScroll: true });
+    });
   }
-
-  function projectGroup({ project, rows, saved, pinnedCount }) {
-    const id = project.id || "personal";
-    const kind = project.id ? "projects" : "personal";
-    const key = sidebarKey(kind, project.id);
-    const saving = pending.has(key);
-    const searchExpanded = Boolean(term && rows.length);
+  function chatRow(chat, pinned = false, depth = 0) {
+    const label = model.byProject.get(chat.project)?.name || chat.workspaceName || PERSONAL.name;
+    return <li key={chat.id}>
+      <SessionRow chat={chat} selected={chat.id === openId} posting={posting} pinned={pinned} pinKey={sidebarKey("chats", chat.id)}
+        running={runningId === chat.id} project={label} depth={depth} now={now} inFlat={view.group === "flat" || pinned} snippet={snippets[chat.id]}
+        onSelect={() => onSelect(chat)} onMenu={e => onSessionMenu(e, chat)} menuOpen={popup?.kind === "chat" && popup.target === chat.id}
+        onRename={() => onRename(chat)} onPin={e => pin(e, "chats", chat.id, !pinned, chat.project)}
+        onArchive={() => onArchive(chat, !chat.archived)} hover={hover} drag={drag("chats", chat.id, `${pinned}:${view.group === "flat" ? "*" : chat.project}`)} />
+    </li>;
+  }
+  function projectGroup(group, depth = 0) {
+    const { project, rows, children, pinnedCount } = group, id = project.id || "personal";
+    const kind = project.id ? "projects" : "personal", pinKey = sidebarKey(kind, project.id);
+    const saved = project.id ? state.projects[project.id] : { collapsed: state.personalCollapsed };
+    const pinned = saved?.pinnedAt != null;
+    const searchExpanded = Boolean(term && (rows.length || pinnedCount));
     const expanded = searchExpanded || !saved?.collapsed;
-    const Icon = project.id ? (expanded ? FolderOpen : Folder) : MessageSquare;
-    const Arrow = expanded ? ChevronDown : ChevronRight;
-    return (
-      <li key={id} className="sideGroup">
-        <div className={"sideRow sideGroupHeader" + (project.id === activeProject ? " sideProjectActive" : "")}>
-          <button
-            className="projectFold"
-            type="button"
-            data-sidebar-group={id}
-            title={searchExpanded ? "搜索时临时展开匹配的会话" : `${expanded ? "折叠" : "展开"} · ${project.path || project.name}`}
-            aria-expanded={expanded}
-            aria-controls={`side-children-${id}`}
-            aria-disabled={searchExpanded || saving || undefined}
-            onClick={() => { if (!searchExpanded) onChange(kind, project.id, { collapsed: expanded }); }}
-          >
-            <Arrow size={13} aria-hidden="true" />
-            <Icon size={15} aria-hidden="true" />
-            <span className="sideLabel">{project.name}</span>
-          </button>
-          {project.id && (
-            <PinAction
-              project title={project.name} pinned={saved?.pinnedAt != null} pending={saving} actionKey={key}
-              onClick={e => togglePin(e, kind, project.id, saved?.pinnedAt == null, project.id)}
-            />
-          )}
-          <button
-            type="button" className="sideAction sideNew" disabled={posting}
-            title={`在「${project.name}」中新建对话`}
-            aria-label={`在「${project.name}」中新建对话`}
-            onClick={() => onNew(project.id)}
-          >
-            <PenLine size={14} aria-hidden="true" />
-          </button>
-        </div>
-        <div id={`side-children-${id}`} hidden={!expanded}>
-          {expanded && (rows.length ? (
-            <ul className="sideChildren">{rows.map(chat => chatRow(chat))}</ul>
-          ) : (
-            <p className="sideGroupEmpty">{pinnedCount ? "会话已显示在「置顶」" : "还没有对话"}</p>
-          ))}
-        </div>
-      </li>
-    );
+    return <li key={id} className={browser.groupSection}>
+      <WorkspaceRow project={project} active={project.id === activeProject} expanded={expanded} blocked={searchExpanded || pending.has(pinKey)} group={id} posting={posting} hover={hover}
+        onFold={() => onChange(kind, project.id, { collapsed: expanded })} onNew={() => onNew(project.id)} pinned={pinned} pinKey={pinKey}
+        onPin={e => pin(e, kind, project.id, !pinned, project.id)} onMenu={project.id ? e => onProjectMenu(e, project) : undefined}
+        menuOpen={popup?.kind === "project" && popup.target === project.id} depth={depth}
+        drag={drag("projects", id, `project:${pinned}:${group.parent || ""}`, !!project.id)} />
+      <div id={`side-children-${id}`} hidden={!expanded}>
+        {expanded && (rows.length || children.length ? <ul>{children.map(c => projectGroup(c, depth + 1))}{rows.map(c => chatRow(c, false, depth + 1))}</ul> :
+          <p className="sideGroupEmpty">{pinnedCount ? "会话已显示在「置顶」" : "还没有对话"}</p>)}
+      </div>
+    </li>;
   }
-
-  const { pinnedProjects, pinnedChats, regularProjects, personalGroup } = model;
-  const hasPins = pinnedProjects.length > 0 || pinnedChats.length > 0;
-  return (
-    <nav className="history" aria-label="对话记录" ref={nav} tabIndex={-1}>
-      {!state ? <p className="sideGroupEmpty">正在读取项目和对话…</p> : (
-        <>
-          {hasPins && (
-            <section className="sideSection" aria-labelledby="sidebar-pins">
-              <h2 id="sidebar-pins"><Pin size={12} aria-hidden="true" />置顶</h2>
-              <ul>{pinnedChats.map(chat => chatRow(chat, true))}{pinnedProjects.map(projectGroup)}</ul>
-            </section>
-          )}
-          {(regularProjects.length > 0 || (!term && !projects.length)) && (
-            <section className="sideSection" aria-labelledby="sidebar-projects">
-              <h2 id="sidebar-projects">项目</h2>
-              {regularProjects.length ? <ul>{regularProjects.map(projectGroup)}</ul> :
-                <p className="sideGroupEmpty">还没有项目文件夹</p>}
-            </section>
-          )}
-          {personalGroup && <ul className="sidePersonal">{projectGroup(personalGroup)}</ul>}
-          {term && !hasPins && !regularProjects.length && !personalGroup && (
-            <div className="emptyhist"><History size={19} /><b>没有匹配的对话或项目</b></div>
-          )}
-        </>
-      )}
-    </nav>
-  );
+  const hasPins = model && ((view.group !== "flat" && model.pinnedProjects.length) || model.pinnedChats.length);
+  const any = model && (model.pinnedChats.length || model.unpinned.length || (view.group !== "flat" && (model.pinnedProjects.length || model.regularProjects.length || model.personalGroup)));
+  return <nav className="history dshHistory" aria-label="对话记录" ref={nav} tabIndex={-1}>
+    {!model ? <p className="sideGroupEmpty">正在读取项目和对话…</p> : <>
+      {!!hasPins && <section className="sideSection" aria-labelledby="sidebar-pins"><h2 id="sidebar-pins"><Pin size={12} />置顶</h2>
+        <ul>{model.pinnedChats.map(c => chatRow(c, true))}{view.group !== "flat" && model.pinnedProjects.map(g => projectGroup(g))}</ul></section>}
+      {view.group === "flat" ? <ul aria-label="全部会话">{model.unpinned.map(c => chatRow(c))}</ul> : <>
+        {(model.regularProjects.length > 0 || (!term && !projects.length)) && <section className="sideSection" aria-labelledby="sidebar-projects">
+          <h2 id="sidebar-projects">项目</h2>{model.regularProjects.length ? <ul>{model.regularProjects.map(g => projectGroup(g))}</ul> : <p className="sideGroupEmpty">还没有项目文件夹</p>}
+        </section>}
+        {model.personalGroup && <ul className="sidePersonal">{projectGroup(model.personalGroup)}</ul>}
+      </>}
+      {term && !any && <div className="emptyhist"><History size={19} /><b>{searching ? "正在搜索本机记录…" : "没有匹配的对话或项目"}</b></div>}
+      {!term && view.group === "flat" && !model.pinnedChats.length && !model.unpinned.length && <p className="sideGroupEmpty">没有符合筛选的会话</p>}
+    </>}
+  </nav>;
 }

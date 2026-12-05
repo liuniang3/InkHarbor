@@ -7,6 +7,14 @@ from references import LINKS
 
 
 PERSONAL_COLLAPSED = "sidebar.personalCollapsed"
+VIEWS = {
+    "group": ("workspace", "tree", "flat"),
+    "order": ("manual", "updated"),
+    "archive": ("hide", "all", "only"),
+}
+# The initial ordering agrees with dsh; newly created entries sit before the
+# manually ordered region and recency never changes a saved manual order.
+MANUAL = "manual_rank is null desc, manual_rank, rowid desc"
 
 
 def uid():
@@ -57,6 +65,21 @@ class Store:
                 self.db.execute(
                     "ALTER TABLE chats ADD COLUMN effort TEXT NOT NULL DEFAULT 'auto'"
                 )
+            for name, sql in {
+                "created": "INTEGER", "archived": "INTEGER", "unread": "INTEGER NOT NULL DEFAULT 0",
+                "manual_rank": "INTEGER", "fork_source": "TEXT", "fork_native": "TEXT", "fork_anchor": "TEXT",
+            }.items():
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE chats ADD COLUMN {name} {sql}")
+            msg_cols = {r[1] for r in self.db.execute("pragma table_info(messages)")}
+            for name, sql in {"native_anchor": "TEXT", "meta": "TEXT NOT NULL DEFAULT '{}'"}.items():
+                if name not in msg_cols:
+                    self.db.execute(f"ALTER TABLE messages ADD COLUMN {name} {sql}")
+            project_cols = {r[1] for r in self.db.execute("pragma table_info(projects)")}
+            for name, sql in {"manual_rank": "INTEGER", "listed": "INTEGER NOT NULL DEFAULT 1"}.items():
+                if name not in project_cols:
+                    self.db.execute(f"ALTER TABLE projects ADD COLUMN {name} {sql}")
+            self.db.execute("UPDATE chats SET created=COALESCE((SELECT min(created) FROM messages WHERE chat=chats.id),updated) WHERE created IS NULL")
             self.db.execute(
                 "UPDATE messages SET state='stopped',note='工作台上次退出，未自动重发本轮。' WHERE state='running'"
             )
@@ -66,7 +89,10 @@ class Store:
             return [
                 dict(r)
                 for r in self.db.execute(
-                    "select id,title,updated,model,project,effort from chats order by updated desc,rowid desc"
+                    "select id,title,updated,model,project,effort,created,archived,unread,manual_rank as manualRank, "
+                    "(select name from projects where id=project) as workspaceName, "
+                    "(native is not null and exists(select 1 from messages where chat=chats.id and native_anchor is not null)) as canFork "
+                    "from chats order by updated desc,rowid desc"
                 )
             ]
 
@@ -83,7 +109,7 @@ class Store:
     def set_prefs(self, data):
         with self.lock, self.db:
             if "lastProject" in data:
-                self.project(data["lastProject"])
+                self.project(data["lastProject"], listed=True)
             self.db.executemany(
                 "insert into prefs(key,val) values(?,?) on conflict(key) do update set val=excluded.val",
                 data.items(),
@@ -134,7 +160,7 @@ class Store:
                 stamp = self.db.execute("select pinned_at from sidebar_chats where chat=?", (ident,)).fetchone()[0]
                 return {"pinnedAt": stamp}
 
-            self.project(ident)
+            self.project(ident, listed=True)
             row = self.db.execute("select pinned_at,collapsed from sidebar_projects where project=?", (ident,)).fetchone()
             pinned_at, collapsed = row if row else (None, False)
             if "pinned" in data:
@@ -150,51 +176,160 @@ class Store:
                 )
             return {"pinnedAt": pinned_at, "collapsed": collapsed}
 
+    def view(self):
+        with self.lock:
+            return {**{k: choices[0] for k, choices in VIEWS.items()}, **dict(self.db.execute(
+                "select substr(key,14),val from prefs where key in ('sidebar.view.group','sidebar.view.order','sidebar.view.archive')"
+            ))}
+
+    def set_view(self, data):
+        if not data or any(key not in VIEWS or value not in VIEWS[key] for key, value in data.items()):
+            raise Problem("无效的会话列表设置。")
+        with self.lock, self.db:
+            self.db.executemany(
+                "insert or replace into prefs(key,val) values(?,?)",
+                [(f"sidebar.view.{k}", v) for k, v in data.items()],
+            )
+            return self.view()
+
+    def reorder(self, group, data):
+        if set(data) != {"id", "target", "placement"} or data["placement"] not in ("before", "after") or not all(
+            isinstance(data[k], str) for k in ("id", "target")
+        ):
+            raise Problem("无效的排序操作。")
+        ident, target, placement = data["id"], data["target"], data["placement"]
+        with self.lock, self.db:
+            view = self.view()
+            if view["order"] != "manual":
+                raise Problem("请先切换到手动排序。", 409)
+            if group == "chats":
+                source, anchor = self.chat(ident), self.chat(target)
+                if view["group"] != "flat" and source["project"] != anchor["project"]:
+                    raise Problem("已绑定的会话不能换到其他项目。", 409)
+                pins = self.sidebar()["chats"]
+                if (ident in pins) != (target in pins):
+                    raise Problem("请在相同置顶分组内调整顺序。", 409)
+                limit = ""
+            else:
+                self.project(ident, listed=True)
+                self.project(target, listed=True)
+                pins = self.sidebar()["projects"]
+                if bool(pins.get(ident, {}).get("pinnedAt")) != bool(pins.get(target, {}).get("pinnedAt")):
+                    raise Problem("请在相同置顶分组内调整顺序。", 409)
+                limit = "where listed=1"
+            if ident != target:
+                # group is supplied by a fixed route, never a user-entered SQL identifier.
+                order = [r[0] for r in self.db.execute(f"select id from {group} {limit} order by {MANUAL}")]
+                order.remove(ident)
+                order.insert(order.index(target) + (placement == "after"), ident)
+                self.db.executemany(f"update {group} set manual_rank=? where id=?", enumerate(order))
+
+    def search(self, q):
+        q = q.strip().casefold()
+        if not q or len(q) > 180:
+            return {}
+        with self.lock:
+            self.db.create_function("folded", 1, str.casefold, deterministic=True)
+            rows = self.db.execute(
+                "select chat, text from messages where chat in (select id from chats) "
+                "and instr(folded(text), ?) > 0 order by seq desc", (q,)
+            )
+            results = {}
+            for cid, text in rows:
+                if cid in results:
+                    continue
+                i = text.casefold().find(q)
+                start, end = max(0, i - 33), min(len(text), i + len(q) + 44)
+                results[cid] = ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
+                if len(results) >= 180:
+                    break
+            return results
+
     def projects(self):
         with self.lock:
-            return [
-                dict(r)
-                for r in self.db.execute(
-                    "select id,name,path from projects order by updated desc,rowid desc"
-                )
-            ]
+            return [dict(r) for r in self.db.execute(
+                "select id,name,path,updated,manual_rank as manualRank from projects where listed=1 order by updated desc,rowid desc"
+            )]
 
     def add_project(self, path):
-        key = os.path.normcase(str(path))
-        ident = uid()
+        key, ident = os.path.normcase(str(path)), uid()
         with self.lock, self.db:
             self.db.execute(
-                "insert into projects(id,name,path,pathkey,updated) values(?,?,?,?,?) on conflict(pathkey) do update set updated=excluded.updated",
-                (ident, path.name, str(path), key, now()),
+                "insert into projects(id,name,path,pathkey,updated) values(?,?,?,?,?) "
+                "on conflict(pathkey) do update set updated=case when projects.listed=0 then excluded.updated else projects.updated end, listed=1",
+                (ident, path.name or str(path), str(path), key, now()),
             )
-            return dict(
-                self.db.execute(
-                    "select id,name,path from projects where pathkey=?", (key,)
-                ).fetchone()
-            )
+            return dict(self.db.execute(
+                "select id,name,path,updated,manual_rank as manualRank from projects where pathkey=?", (key,)
+            ).fetchone())
 
-    def project(self, pid):
+    def project(self, pid, *, listed=False):
         if pid is None:
             return None
         if not isinstance(pid, str):
             raise Problem("项目编号无效。")
         with self.lock:
             row = self.db.execute(
-                "select id,name,path from projects where id=?", (pid,)
+                "select id,name,path,listed from projects where id=?", (pid,)
             ).fetchone()
-            if not row:
+            if not row or (listed and not row["listed"]):
                 raise Problem("没有这个项目，请重新选择文件夹。", 404)
             return dict(row)
 
-    def create(self, project=None):
-        cid = uid()
+    def rename_project(self, pid, name):
+        name = self.valid_name(name, "项目名称")
         with self.lock, self.db:
-            self.project(project)
+            self.project(pid, listed=True)
+            self.db.execute("update projects set name=? where id=?", (name, pid))
+
+    def remove_project(self, pid):
+        # Removing a sidebar registration must never relocate a CLI session or touch its files.
+        with self.lock, self.db:
+            self.project(pid, listed=True)
+            self.db.execute("update projects set listed=0,manual_rank=null where id=?", (pid,))
+            self.db.execute("delete from sidebar_projects where project=?", (pid,))
+            self.db.execute("delete from prefs where key='lastProject' and val=?", (pid,))
+
+    def create(self, project=None):
+        cid, stamp = uid(), now()
+        with self.lock, self.db:
+            self.project(project, listed=True)
             self.db.execute(
-                "insert into chats(id,title,updated,project,effort) values(?,?,?,?,?)",
-                (cid, "新对话", now(), project, self.prefs()["defaultEffort"]),
+                "insert into chats(id,title,updated,project,effort,created) values(?,?,?,?,?,?)",
+                (cid, "新对话", stamp, project, self.prefs()["defaultEffort"], stamp),
             )
         return cid
+
+    def fork(self, cid, message=None):
+        new, stamp = uid(), now()
+        with self.lock, self.db:
+            source = self.chat(cid)
+            if not source["native"] or not source["route_key"]:
+                raise Problem("这个会话还没有可分叉的原生回合。请在原连接完成一次新回复。", 409)
+            tail = self.db.execute(
+                "select seq,native_anchor from messages where chat=? and native_anchor is not null "
+                "and (? is null or id=?) order by seq desc limit 1", (cid, message, message)
+            ).fetchone()
+            if not tail:
+                raise Problem("没有可分叉的已完成回合。旧记录请先完成一次新回复。", 409)
+            self.db.execute(
+                "insert into chats(id,title,updated,created,model,project,effort,route_key,fork_source,fork_native,fork_anchor) "
+                "values(?,?,?,?,?,?,?,?,?,?,?)",
+                (new, (source["title"][:55] + "（分叉）"), stamp, stamp, source["model"], source["project"],
+                 source["effort"], source["route_key"], cid, source["native"], tail["native_anchor"]),
+            )
+            self.db.executemany(
+                "insert into messages(id,chat,role,text,files,state,note,created,quotes,meta) values(?,?,?,?,?,?,?,?,?,?)",
+                [(uid(), new, *r) for r in self.db.execute(
+                    "select role,text,files,state,note,created,quotes,meta from messages where chat=? and seq<=? order by seq",
+                    (cid, tail["seq"]),
+                )],
+            )
+        return new
+
+    def identity(self, cid):
+        chat = self.chat(cid)
+        return {"id": chat["native"] or cid, "native": bool(chat["native"])}
 
     def chat(self, cid):
         with self.lock:
@@ -206,18 +341,22 @@ class Store:
     def detail(self, cid):
         with self.lock:
             r = self.chat(cid)
-            r["needsRouteConfirmation"] = bool(
-                r.pop("native") and not r.get("route_key")
-            )
+            native = r.pop("native")
+            r["needsRouteConfirmation"] = bool(native and not r.pop("route_key", None))
             r.pop("route_key", None)
+            r["pendingFork"] = bool(r.pop("fork_native")) and not native
+            r.pop("fork_anchor", None)
+            r.pop("manual_rank", None)
+            r["workspace"] = self.project(r["project"])
             r["messages"] = []
             for m in self.db.execute(
-                "select id,role,text,files,state,note,created,quotes from messages where chat=? order by seq",
+                "select id,role,text,files,state,note,created,quotes,meta,(native_anchor is not null) as canFork from messages where chat=? order by seq",
                 (cid,),
             ):
                 d = dict(m)
                 d["files"] = json.loads(d["files"])
                 d["quotes"] = json.loads(d["quotes"])
+                d["meta"] = json.loads(d["meta"])
                 r["messages"].append(d)
             return r
 
@@ -247,7 +386,9 @@ class Store:
                 ).fetchone()
                 and title == "新对话"
             ):
-                title = " ".join(LINKS.sub("引用消息", text).split())[:28]
+                title = " ".join(
+                    LINKS.sub(lambda m: "会话链接" if m["session"] else "引用消息", text).split()
+                )[:28]
             self.db.execute(
                 "update chats set updated=?,title=?,model=?,effort=?,route_key=COALESCE(route_key,?) where id=?",
                 (stamp, title, model, effort, route, cid),
@@ -271,21 +412,34 @@ class Store:
             )
         return mid, native or uid(), bool(native)
 
-    def save(self, cid, mid, text, state, note, native=None):
+    def save(self, cid, mid, text, state, note, native=None, anchor=None, meta=None):
         with self.lock, self.db:
             self.db.execute(
-                "update messages set text=?,state=?,note=? where id=?",
-                (text, state, note, mid),
+                "update messages set text=?,state=?,note=?,native_anchor=?,meta=? where id=?",
+                (text, state, note, anchor, json.dumps(meta or {}), mid),
             )
             if native:
-                self.db.execute("update chats set native=? where id=?", (native, cid))
+                self.db.execute("update chats set native=?, fork_native=null, fork_anchor=null where id=?", (native, cid))
+            if state != "running":
+                self.db.execute("update chats set unread=1,updated=? where id=?", (now(), cid))
 
-    def rename(self, cid, title):
-        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 60:
-            raise Problem("标题须为 1–60 个字符。")
+    @staticmethod
+    def valid_name(value, label):
+        if not isinstance(value, str) or not 1 <= len(value.strip()) <= 60 or any(ord(c) < 32 for c in value.strip()):
+            raise Problem(f"{label}须为 1–60 个字符，且不能包含换行。")
+        return value.strip()
+
+    def update_chat(self, cid, data):
+        setters = {"title": lambda v: self.valid_name(v, "标题"), "unread": int, "archived": lambda v: now() if v else None}
+        if not data or set(data) - setters.keys() or any(type(data[k]) is not bool for k in ("unread", "archived") if k in data):
+            raise Problem("会话设置无效。")
         with self.lock, self.db:
             self.chat(cid)
-            self.db.execute("update chats set title=? where id=?", (title.strip(), cid))
+            for key, val in data.items():
+                self.db.execute(f"update chats set {key}=? where id=?", (setters[key](val), cid))
+
+    def rename(self, cid, title):
+        self.update_chat(cid, {"title": title})
 
     def remove(self, cid):
         with self.lock, self.db:

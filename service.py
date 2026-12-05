@@ -1,6 +1,6 @@
 """Run one native CLI turn at a time; expose resumable, coalesced text snapshots."""
 
-import json, os, subprocess, threading, time
+import json, os, re, subprocess, threading, time
 from collections import deque
 from app_version import VERSION
 from engine import (
@@ -80,16 +80,16 @@ class Desk:
         self.jobs = {}
         self.active = None
         self.closing = False
-        self.efforts = []
+        self.efforts, self.features = [], set()
         self.folder_lock = threading.Lock()
-        self.cmd, self.version = cli_info(self.workspace, self.efforts)
+        self.cmd, self.version = cli_info(self.workspace, self.efforts, self.features)
 
     def health(self, refresh=False):
         if refresh:
-            efforts = []
-            cmd, version = cli_info(self.workspace, efforts)
+            efforts, features = [], set()
+            cmd, version = cli_info(self.workspace, efforts, features)
             with self.lock:
-                self.cmd, self.version, self.efforts = cmd, version, efforts
+                self.cmd, self.version, self.efforts, self.features = cmd, version, efforts, features
         route = self.guard.check()
         return {
             **route,
@@ -99,6 +99,7 @@ class Desk:
             "version": self.version,
             "appVersion": VERSION,
             "efforts": list(self.efforts),
+            "fork": "fork" in self.features,
             "busy": (
                 self.active.chat
                 if self.active and self.active.state == "running"
@@ -128,6 +129,44 @@ class Desk:
             return self.add_project(path) if path else None
         finally:
             self.folder_lock.release()
+
+    def show_project(self, pid):
+        project = self.store.project(pid)
+        if not project or not WIN:
+            raise Problem("仅支持在 Windows 中打开已绑定的项目文件夹。", 409)
+        folder = local_folder(project["path"], bound=True)
+        try:
+            os.startfile(str(folder), "explore")
+        except OSError:
+            raise Problem("Windows 未能打开项目文件夹。", 409)
+
+    def fork(self, cid, data):
+        if set(data) - {"message"} or ("message" in data and not (
+            isinstance(data["message"], str) and re.fullmatch(r"[0-9a-f-]{36}", data["message"])
+        )):
+            raise Problem("无效的分叉位置。")
+        with self.lock:
+            if "fork" not in self.features:
+                raise Problem("当前 Claude Code 不支持原生分叉。请更新 CLI。", 412)
+            return self.store.fork(cid, data.get("message"))
+
+    def update_chat(self, cid, data):
+        if "project" in data:
+            raise Problem("已有对话不能迁移到其他项目。", 409)
+        stop_active = data.pop("stopActive", False)
+        if type(stop_active) is not bool or (stop_active and data.get("archived") is not True):
+            raise Problem("无效的归档确认。")
+        job = None
+        with self.lock:
+            running = self.active and self.active.chat == cid and self.active.state == "running"
+            if running and data.get("archived") is True and not stop_active:
+                raise Problem("这段会话正在生成，请明确确认停止并归档。", 409)
+            self.store.update_chat(cid, data)
+            if running and data.get("archived") is True:
+                job = self.active
+                job.stop("archive")
+        if job:
+            job.done.wait(7)  # _run publishes the terminal state under this desk lock.
 
     def context(self, cid):
         chat = self.store.chat(cid)
@@ -162,6 +201,8 @@ class Desk:
             if self.active and self.active.state == "running":
                 raise Problem("已有对话在生成，请先停止或等待它完成。", 409)
             chat, folder = self.context(cid)
+            if chat["archived"]:
+                raise Problem("该会话已归档；恢复后才能继续发送。", 409)
             if "project" in data and data["project"] != chat["project"]:
                 raise Problem("已有对话不能更换项目，请在目标项目中新建对话。", 409)
             effort = data.get("effort", chat["effort"])
@@ -190,6 +231,11 @@ class Desk:
                     409,
                 )
             prompt, quotes = prepare_references(self.store, text, prompt, data, route)
+            fork = None
+            if not chat["native"] and chat.get("fork_native"):
+                if "fork" not in self.features:
+                    raise Problem("当前 Claude Code 不支持原生分叉。请更新 CLI。", 412)
+                fork = (chat["fork_native"], chat["fork_anchor"])
             mid, native, resume = self.store.begin(
                 cid, text, names, model, effort, route, quotes
             )
@@ -205,6 +251,7 @@ class Desk:
                 model,
                 effort,
                 project=chat["project"] is not None,
+                fork=fork,
             )
             threading.Thread(
                 target=self._run, args=(j, args, prompt, native, folder), daemon=True
@@ -309,7 +356,13 @@ class Desk:
             code = proc.wait(timeout=8)
             stderr_thread.join(1)
             if out.error or code or out.result is None:
-                note = explain_error(out.error + " " + "".join(err), code)
+                diagnostics = out.error + " " + "".join(err)
+                if "--fork-session" in args and any(p in diagnostics.lower() for p in (
+                    "no message found", "unknown option", "no conversation found", "session not found",
+                )):
+                    note = "Claude Code 无法载入这条分叉的原生位置。没有回退到其他会话，也没有自动重试。"
+                else:
+                    note = explain_error(diagnostics, code)
             elif out.sid != native:
                 note = "CLI 返回的会话编号不匹配，未绑定续聊。请新建对话。"
             elif not out.text.strip():
@@ -338,14 +391,18 @@ class Desk:
                     goodnative = None
                     note = {
                         "user": "已停止。本轮可能只保存了部分回答。",
+                        "archive": "已停止并归档，不会自动重发。",
                         "timeout": "已达到 12 分钟等待上限，未自动重试。",
                         "exit": "工作台已退出，未自动重发。",
                     }.get(j.stop_reason, "已停止。")
-                    if "--session-id" in args:
+                    if "--fork-session" in args:
+                        note += " 分叉尚未绑定，下一条消息仍以同一个原生位置为起点。"
+                    elif "--session-id" in args:
                         note += " 尚未完成首轮，下一条消息会开启新的 CLI 上下文。"
                 txt = out.text if not out.error else ""
                 try:
-                    self.store.save(j.chat, j.mid, txt, state, note, goodnative)
+                    self.store.save(j.chat, j.mid, txt, state, note, goodnative,
+                                    out.anchor if goodnative else None, out.metadata)
                 finally:
                     j.publish(text=txt, state=state, note=note, model=out.model)
                     j.done.set()
