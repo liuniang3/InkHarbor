@@ -7,7 +7,7 @@ Push-Location -LiteralPath $project
 try {
   $head=git rev-parse HEAD;$tagHead=git rev-list -n 1 $tag
   if($LASTEXITCODE -ne 0 -or $head -ne $tagHead -or (git status --porcelain)){throw 'Tag a clean, committed revision first.'}
-  $visibility=gh repo view $repo --json visibility --jq .visibility;if($LASTEXITCODE -ne 0 -or $visibility -ne 'PRIVATE'){throw 'Expected the private InkHarbor repository.'}
+  $visibility=gh repo view $repo --json visibility --jq .visibility;if($LASTEXITCODE -ne 0 -or $visibility -ne 'PUBLIC'){throw 'Expected the public InkHarbor repository.'}
   & $Python (Join-Path $PSScriptRoot 'audit-release.py') --source $project --assets $dir
   if($LASTEXITCODE -ne 0){throw 'Publish audit failed.'}
   $assets=@('InkHarbor.exe','update.json','update.sig',$zip) | ForEach-Object { $p=Join-Path $dir $_;if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw "Missing $_"};$p }

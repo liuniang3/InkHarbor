@@ -17,3 +17,8 @@
 - 按 [DSH_SESSION_MATRIX.md](DSH_SESSION_MATRIX.md) 对照上游界面。`tests/test_dsh_browser.py` 覆盖完整会话链接、回退草稿、失效目标、本地正文搜索、手动拖放、项目树、未读/归档、详情/轨迹、分叉菜单、窄屏和设置框前台反馈。`tests/test_native_picker.py` 还验证原生选择器可见、置顶、所属窗口正确、可选择/取消且无残留。
 - `tests/test_dsh_sessions.py` 用真实 Claude Code CLI + loopback 夹具核对不调用模型的操作与实际原生分叉。会话先前的检查点不得看到来源之后的回合；还测试了独立续聊、归档中止、项目登记移除后的 cwd、会话链接不隐式附文及路由/鉴权边界。
 - `scripts/verify-private-upgrade.py` 从 v1.5.0 临时副本走实际私库的签名更新，除项目、历史、置顶及折叠状态，还覆盖升级前写入的两种内部链接。测试与扫描均不需要模型 Key；GitHub 的下载只使用已授权的本机 CLI。
+
+## v1.6.1 公开下载与更新
+
+- 更新客户端直接匿名读取官方公开发行附件：从最新稳定版链接取清单，固定标签取签名与 EXE。不读取 GitHub CLI、账户访问令牌或模型凭据。拒绝非允许 GitHub 主机的跳转、错误文件段、不完整下载以及签名/哈希不匹配。
+- `scripts/verify-private-upgrade.py --anonymous-client` 使用空 GitHub CLI 配置并移除 GitHub 访问令牌，验证实际发行端到端更新。旧正式 EXE 如果还依赖 gh，要用启用匿名传输的低版本隔离测试包跑该模式；正式旧版的回归可单独使用原先的已授权环境。

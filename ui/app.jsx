@@ -1419,7 +1419,7 @@ function App() {
           </label>
           <section className="updateBox" aria-label="软件更新">
             <div className="updateRow"><div><b>软件更新</b><small>当前 v{health?.appVersion || "…"} · Windows 稳定版</small></div><button className="quiet" disabled={!!updateBusy} onClick={checkRelease}><RefreshCw size={14} className={updateBusy === "check" ? "spin" : ""}/>{updateBusy === "check" ? "正在检查" : "检查更新"}</button></div>
-            <p>仅使用本机 GitHub CLI 登录访问私有发布，不需要模型 Key。无权限或未安装 gh 时，可让管理员提供便携包。</p>
+            <p>从公开的 GitHub 发布下载并验证签名，不需要 GitHub 登录、GitHub CLI 或模型 Key。网络不通时可手动下载便携包。</p>
             <p><a className="localnotice" href="https://github.com/liuniang3/InkHarbor/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
             {(updateNote || health?.lastUpdate) && <p className="updateNote" aria-live="polite">{updateNote || health.lastUpdate}</p>}
             {release?.available && (release.installable ? <button className="launchSwitch" disabled={!!updateBusy || !!health?.busy} onClick={() => M("confirmUpdate")}><Download size={15}/>下载并安装 v{release.latest}</button> : <p>源码运行不支持原位安装，请下载便携版。</p>)}

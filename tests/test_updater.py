@@ -83,56 +83,61 @@ def test_even_signed_invalid_metadata_rejected(signed, fields):
         crypto.manifest(*signed(**fields))
 
 
-def test_latest_asset_ids_and_length(signed, monkeypatch):
+def test_public_latest_verifies_at_fixed_tag(signed, monkeypatch):
     raw, sig = signed()
-    metadata = {
-        "tag_name": "v2.0.0",
-        "draft": False,
-        "prerelease": False,
-        "assets": [
-            {"id": 1, "name": "update.json", "state": "uploaded", "size": len(raw)},
-            {"id": 2, "name": "update.sig", "state": "uploaded", "size": 64},
-            {"id": 3, "name": "InkHarbor.exe", "state": "uploaded", "size": 4},
-        ],
-    }
     paths = []
+    parts = {network.LATEST: raw, "download/v2.0.0/update.sig": sig}
 
     def query(path, limit):
-        paths.append(path)
-        return {
-            "latest": json.dumps(metadata).encode(),
-            "assets/1": raw,
-            "assets/2": sig,
-        }[path]
+        paths.append((path, limit))
+        return parts[path]
 
     monkeypatch.setattr(network, "query", query)
-    assert network.Feed().latest()[-1] == 3 and paths == [
-        "latest",
-        "assets/1",
-        "assets/2",
+    assert network.Feed().latest()[-1] == "v2.0.0" and paths == [
+        (network.LATEST, crypto.MANIFEST_LIMIT), ("download/v2.0.0/update.sig", crypto.SIG_BYTES),
     ]
-    metadata["assets"][2]["size"] = 5
+    paths.clear()
+    parts[network.LATEST] = b'{"version":"../../external.invalid/file"}'
     with pytest.raises(Problem):
         network.Feed().latest()
-    metadata["prerelease"] = True
+    assert paths == [(network.LATEST, crypto.MANIFEST_LIMIT)]
+    parts[network.LATEST] = raw + b" "
     with pytest.raises(Problem):
         network.Feed().latest()
 
 
-def test_github_child_does_not_receive_model_or_ci_credentials(monkeypatch):
-    for k in (
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_DEBUG",
-        "CLAUDE_CONFIG_DIR",
-        "CC_SWITCH_PASSWORD",
-        "GIT_TRACE_CURL",
-    ):
-        monkeypatch.setenv(k, "test-only")
-    filtered = network.gh_environment()
-    assert "test-only" not in filtered.values() and filtered["GH_HOST"] == "github.com"
+def test_anonymous_transport_does_not_attach_credentials(monkeypatch):
+    import io
+    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"):
+        monkeypatch.setenv(key, "test-only")
+    called = []
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": "3"}
+
+        def geturl(self):
+            return "https://release-assets.githubusercontent.com/fixture"
+
+    def open_response(req, timeout):
+        called.append((req.full_url, {k.lower(): v for k, v in req.header_items()}, timeout))
+        return Response(b"abc")
+
+    def opener(handler):
+        assert isinstance(handler, network.GitHubRedirect)
+        return SimpleNamespace(open=open_response)
+
+    monkeypatch.setattr(network, "build_opener", opener)
+    for path in (network.LATEST, "download/v2.0.0/update.sig"):
+        assert network.query(path, 3) == b"abc"
+    assert [link for link,_,_ in called] == [
+        f"https://github.com/{REPOSITORY}/releases/{network.LATEST}",
+        f"https://github.com/{REPOSITORY}/releases/download/v2.0.0/update.sig",
+    ]
+    for _,headers,timeout in called:
+        assert set(headers) == {"user-agent", "accept", "accept-encoding"}
+        assert headers["accept"] == "application/octet-stream" and "test-only" not in headers.values()
+        assert timeout == 20
 
 
 @pytest.mark.parametrize("case", ["hash", "short", "stale", "same", "older", "busy"])
@@ -245,36 +250,47 @@ def test_browser_update_error_and_authenticated_control(tmp_path):
         lab.close()
 
 
-@pytest.mark.parametrize(
-    "path,accept",
-    [
-        ("latest", "application/vnd.github+json"),
-        ("assets/1", "application/octet-stream"),
-    ],
-)
-def test_gh_asset_transport_uses_binary_media_type(tmp_path, monkeypatch, path, accept):
+@pytest.mark.parametrize("url", [
+    "https://release-assets.githubusercontent.com.invalid/download",
+    "http://github.com/unsafe",
+    "https://release-assets.githubusercontent.com:8443/download",
+    "https://github.com@example.invalid/asset",
+    "https://user@github.com/asset",
+])
+def test_public_release_redirects_refuse_non_github_targets(url):
+    from urllib.request import Request
     import io
+    req = Request(f"https://github.com/{REPOSITORY}/releases/{network.LATEST}")
+    fp = io.BytesIO()
+    handler = network.GitHubRedirect()
+    with pytest.raises(Problem):
+        handler.redirect_request(req, fp, 302, "", {}, url)
+    assert fp.closed
+    good = handler.redirect_request(req, io.BytesIO(), 302, "", {}, "https://release-assets.githubusercontent.com/fixture")
+    assert good.host == "release-assets.githubusercontent.com"
 
-    monkeypatch.setattr(network, "gh_binary", lambda: tmp_path / "gh.exe")
-    calls = []
 
-    class Process:
-        def __init__(self, args, **kw):
-            calls.append(args)
-            self.stdout = io.BytesIO(b"abc")
+@pytest.mark.parametrize("kind", ["good", "too_big", "wrong_range", "unsupported"])
+def test_public_binary_response_is_bounded_and_range_checked(monkeypatch, kind):
+    import io
+    class Response(io.BytesIO):
+        status = 200 if kind == "unsupported" else 206
+        headers = {"Content-Range": "bytes 1-3/9" if kind == "wrong_range" else "bytes 2-4/9"}
 
-        def wait(self):
-            return 0
+        def geturl(self):
+            return "https://release-assets.githubusercontent.com/fixture"
 
-        def poll(self):
-            return 0
+    def open_response(req, timeout):
+        assert req.get_header("Range") == "bytes=2-4"
+        return Response(b"abcd" if kind == "too_big" else b"abc")
 
-    monkeypatch.setattr(network.subprocess, "Popen", Process)
-    assert network.query(path, 3) == b"abc"
-    assert (
-        calls[0][calls[0].index("-H") + 1] == "Accept: " + accept
-        and calls[0][-1] == "repos/" + REPOSITORY + "/releases/" + path
-    )
+    monkeypatch.setattr(network, "build_opener", lambda *_: SimpleNamespace(open=open_response))
+    path = "download/v2.0.0/InkHarbor.exe"
+    if kind == "good":
+        assert network.query(path, 3, byte_range=(2,4)) == b"abc"
+    else:
+        with pytest.raises(network.RangeUnsupported if kind == "unsupported" else Problem):
+            network.query(path, 3, byte_range=(2,4))
 
 
 def test_segmented_downloader_preserves_order_and_bounds(monkeypatch):
@@ -287,7 +303,7 @@ def test_segmented_downloader_preserves_order_and_bounds(monkeypatch):
 
     def chunk(path, cap, **kw):
         a, b = kw["byte_range"]
-        assert path == "assets/42" and b - a + 1 == cap <= 512 * 1024
+        assert path == "download/v2.0.0/InkHarbor.exe" and b - a + 1 == cap <= 512 * 1024
         with lock:
             seen.add(a)
         return data[a : b + 1]
@@ -295,7 +311,7 @@ def test_segmented_downloader_preserves_order_and_bounds(monkeypatch):
     monkeypatch.setattr(network, "query", chunk)
     out = io.BytesIO()
     assert (
-        network.Feed().download(42, size, out) == size
+        network.Feed().download("v2.0.0", size, out) == size
         and out.getvalue() == data
         and len(seen) == 7
     )
@@ -313,7 +329,7 @@ def test_segmented_downloader_protocol_fallback_and_short(monkeypatch):
         return kw["output"].write(b"a" * cap)
 
     monkeypatch.setattr(network, "query", fallback)
-    assert network.Feed().download(5, size, out) == size
+    assert network.Feed().download("v2.0.0", size, out) == size
     monkeypatch.setattr(network, "query", lambda *a, **kw: b"")
     with pytest.raises(Problem):
-        network.Feed().download(5, size, io.BytesIO())
+        network.Feed().download("v2.0.0", size, io.BytesIO())

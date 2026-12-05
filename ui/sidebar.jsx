@@ -1,5 +1,5 @@
 /** Adapted from DeepSeek Harness WorkspaceBrowser and its workspace tree. MIT. */
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { History, Pin } from "lucide-react";
 import { WorkspaceRow, SessionRow } from "./dsh/SessionRows.jsx";
 import browser from "./dsh/WorkspaceBrowser.module.css";
@@ -18,7 +18,7 @@ function sortRows(rows, order, pinnedAt = () => 0) {
 }
 export function WorkspaceSidebar({ projects, chats, state, pending, view, query, snippets, searching, openId, activeProject, runningId, posting,
   onChange, onSelect, onNew, onSessionMenu, onProjectMenu, onRename, onArchive, onReorder, popup }) {
-  const hover = useRef(false), nav = useRef(null), dragging = useRef(null);
+  const hover = useRef(false), nav = useRef(null), dragging = useRef(null), pinFocus = useRef(null);
   const [mark, setMark] = useState(null), [now, setNow] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(timer); }, []);
   const term = query.trim().toLocaleLowerCase();
@@ -82,14 +82,24 @@ export function WorkspaceSidebar({ projects, chats, state, pending, view, query,
       },
     } };
   }
+  useLayoutEffect(() => {
+    // A pin moves the row between lists. Restore keyboard focus after React
+    // commits the new row, not on an animation frame racing that commit.
+    const request = pinFocus.current;
+    if (!request || !state) return;
+    const pinnedAt = request.kind === "chats" ? state.chats[request.id] : state.projects[request.id]?.pinnedAt;
+    if ((pinnedAt != null) !== request.pin) return;
+    pinFocus.current = null;
+    const next = nav.current?.querySelector(`[data-pin-key="${request.key}"]`)
+      || nav.current?.querySelector(`[data-sidebar-group="${request.parent || "personal"}"]`) || nav.current;
+    next?.focus({ preventScroll: true });
+  }, [state]);
   async function pin(e, kind, id, pin, parent = null) {
-    const keyboard = e.detail === 0, key = sidebarKey(kind, id);
+    const key = sidebarKey(kind, id);
     if (pending.has(key)) return;
-    if (!await onChange(kind, id, { pinned: pin })) return;
-    if (keyboard) requestAnimationFrame(() => {
-      const next = nav.current?.querySelector(`[data-pin-key="${key}"]`) || nav.current?.querySelector(`[data-sidebar-group="${parent || "personal"}"]`) || nav.current;
-      next?.focus({ preventScroll: true });
-    });
+    const request = e.detail === 0 ? { kind, id, pin, parent, key } : null;
+    if (request) pinFocus.current = request;
+    if (!await onChange(kind, id, { pinned: pin }) && pinFocus.current === request) pinFocus.current = null;
   }
   function chatRow(chat, pinned = false, depth = 0) {
     const label = model.byProject.get(chat.project)?.name || chat.workspaceName || PERSONAL.name;

@@ -1,4 +1,4 @@
-"""Opt-in private release acceptance; creates synthetic local history, never contacts any model."""
+"""Opt-in real GitHub release acceptance; creates synthetic local history, never contacts any model."""
 
 import argparse, hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
@@ -30,6 +30,7 @@ def main():
     a.add_argument("--expected-exe", type=Path, required=True)
     a.add_argument("--work-dir", type=Path, required=True)
     a.add_argument("--confirm-github-download", action="store_true", required=True)
+    a.add_argument("--anonymous-client", action="store_true", help="Remove GitHub token variables and isolate the gh configuration.")
     args = a.parse_args()
     qa = args.work_dir.resolve()
     qa.mkdir(parents=True, exist_ok=True)
@@ -49,8 +50,9 @@ def main():
     stage = "launch"
     report = {
         "modelMessagesSubmitted": 0,
-        "source": "private GitHub stable release",
+        "source": "public GitHub stable release (anonymous)" if args.anonymous_client else "GitHub stable release",
         "outcome": "incomplete",
+        "anonymousClient": args.anonymous_client,
     }
     op = request.build_opener(request.ProxyHandler({}))
     env = {
@@ -59,6 +61,11 @@ def main():
     cfg = root / "empty-cli-configuration"
     cfg.mkdir()
     env["CLAUDE_CONFIG_DIR"] = str(cfg)
+    if args.anonymous_client:
+        gh = root / "empty-gh-configuration"
+        gh.mkdir()
+        env = {k: v for k,v in env.items() if k.upper() not in {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}}
+        env["GH_CONFIG_DIR"] = str(gh)
 
     def connect(info):
         origin = "http://127.0.0.1:" + str(int(info["port"]))
