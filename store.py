@@ -343,6 +343,7 @@ class Store:
             r = self.chat(cid)
             native = r.pop("native")
             r["needsRouteConfirmation"] = bool(native and not r.pop("route_key", None))
+            r["nativeReady"] = bool(native)
             r.pop("route_key", None)
             r["pendingFork"] = bool(r.pop("fork_native")) and not native
             r.pop("fork_anchor", None)
@@ -373,7 +374,7 @@ class Store:
             return {"id": r["id"], "title": r["title"], "role": r["role"],
                     "text": r["text"].replace("\r\n", "\n").replace("\r", "\n")}
 
-    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=()):
+    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None):
         mid = uid()
         stamp = now()
         with self.lock, self.db:
@@ -394,7 +395,7 @@ class Store:
                 (stamp, title, model, effort, route, cid),
             )
             self.db.executemany(
-                "insert into messages(id,chat,role,text,files,state,note,created,quotes) values(?,?,?,?,?,?,?,?,?)",
+                "insert into messages(id,chat,role,text,files,state,note,created,quotes,meta) values(?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
                         uid(),
@@ -406,8 +407,9 @@ class Store:
                         "",
                         stamp,
                         json.dumps(quotes),
+                        "{}",
                     ),
-                    (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]"),
+                    (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps({"slash": slash}) if slash else "{}"),
                 ],
             )
         return mid, native or uid(), bool(native)

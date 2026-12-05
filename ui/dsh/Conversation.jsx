@@ -103,7 +103,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
             const refButton = (reference, label, key) => <RefButton key={key} reference={reference} title={titles.get(reference.cid)} open={() => onOpenRef(reference, m.id)}>{label}</RefButton>;
             return <article className={cx("msg", user ? "fromUser" : "fromClaude", focused && "refTarget")} key={m.id}
               data-message-id={m.id} tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
-              <div className="msgAuthor">{user ? <span className="person">你</span> : <Mark small />}<b>{user ? "你" : "Claude"}</b>
+              <div className="msgAuthor">{user ? <span className="person">你</span> : <Mark small />}<b>{user ? "你" : m.meta?.slash ? `Claude Code · /${m.meta.slash}` : "Claude"}</b>
                 {!user && <span className="microlabel">CLAUDE CODE</span>}
                 {focused && <span className="targetTag"><Link2 size={12}/> 已定位</span>}
                 <time title={labelDate(m.created)}>{labelDate(m.created)}</time>
@@ -155,7 +155,7 @@ function Trajectory({ turns, open, allowFork, onFork }) {
           <small>{stateLabel[m?.state] || "—"}</small><span className="dshTrajectoryMetrics">{integer(m?.meta?.input)} · {integer(m?.meta?.output)} · {duration(m?.meta?.durationMs)}</span>
         </button>
         {opened[t.id] && <div className="dshTraceBody">
-          {t.rows.map(row => <React.Fragment key={row.id}><div className={turnGroup.root}><b className={turnGroup.title}>{row.role === "user" ? "用户消息" : "Claude 回复"}</b><time className={turnGroup.description}>{labelDate(row.created)}</time><button type="button" className="copy" onClick={() => open(row.id)}>定位到对话</button></div><p>{row.text || row.note || "—"}</p></React.Fragment>)}
+          {t.rows.map(row => <React.Fragment key={row.id}><div className={turnGroup.root}><b className={turnGroup.title}>{row.role === "user" ? "用户消息" : row.meta?.slash ? `Claude Code · /${row.meta.slash}` : "Claude 回复"}</b><time className={turnGroup.description}>{labelDate(row.created)}</time><button type="button" className="copy" onClick={() => open(row.id)}>定位到对话</button></div><p>{row.text || row.note || "—"}</p></React.Fragment>)}
           {!!tools.length && <p><b>原生工具：</b>{tools.join("、")}</p>}
           {m?.meta?.model && <p><b>模型：</b>{m.meta.model}</p>}
           {Number.isInteger(m?.meta?.cacheRead) && <p><b>缓存读取 / 写入：</b>{integer(m.meta.cacheRead)} / {integer(m.meta.cacheWrite)}</p>}

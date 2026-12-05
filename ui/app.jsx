@@ -45,6 +45,7 @@ import {
 import { WorkspaceSidebar, sidebarKey, DEFAULT_VIEW } from "./sidebar.jsx";
 import { captureMenu, PopupMenu, sessionMenu, projectMenu, viewMenu } from "./dsh/SessionMenu.jsx";
 import { SessionTabs, Transcript, SessionDetails } from "./dsh/Conversation.jsx";
+import { useSlashMenu } from "./dsh/SlashMenu.jsx";
 import sidebarCss from "./dsh/SidebarRoot.module.css";
 import headerCss from "./dsh/HeaderLeadingControls.module.css";
 import toolbarCss from "./dsh/WorkspaceBrowser.module.css";
@@ -373,6 +374,13 @@ function App() {
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
+  const canEditSlash = !posting && !readingFiles && !active && !otherBusy && !detail?.archived && (!cid || !!detail) && !modal;
+  const slash = useSlashMenu({
+    text: draft.text, draftKey: dk, enabled: canEditSlash, input, onChange: updateText, notify,
+    nativeCommands: health?.slashCommands || [], nativeReady: detail?.nativeReady,
+    models: modelNames, efforts: Object.fromEntries(["auto", ...(health?.efforts || [])].map(key => [key, effortNames[key]])),
+  });
+  const commandHint = slash.intent?.entry?.hint;
   const patch = (obj, key = dk) =>
     W((old) => ({
       ...old,
@@ -555,6 +563,7 @@ function App() {
   }
   useEffect(() => {
     const f = e => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") { closePopup(); MB(false); }
       if (modal) return;
       if (e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyL") { e.preventDefault(); openLinkDialog(); }
@@ -646,6 +655,32 @@ function App() {
     if (!draft.text.trim()) {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
       return;
+    }
+    if (slash.intent) {
+      const { name, entry, args, multiline } = slash.intent;
+      if (!name) { slash.show(); return; }
+      if (!entry) { notify("此命令未适配。若要按普通文本发送，请在 / 前加空格。"); return; }
+      if (multiline) { notify("斜杠命令必须单独写在一行。若要发送字面文本，请在 / 前加空格。"); return; }
+      if (args && !entry.acceptsArgs && !entry.values) { notify(`/${name} 不接受参数，请单独运行。`); return; }
+      if (entry.kind === "local") {
+        if (name === "help") { slash.fill("/", true); return; }
+        const value = args.toLowerCase();
+        if (entry.values) {
+          if (!value) { slash.fill(`/${name} `, true); return; }
+          if (!Object.hasOwn(entry.values, value)) {
+            notify(`/${name} 可选：${Object.keys(entry.values).join("、")}。`); return;
+          }
+          patch({ [name]: value });
+          notify(`已设置${name === "model" ? "模型" : "思考深度"}：${entry.values[value]}`);
+        }
+        slash.fill("");
+        if (name === "new") newChatIn(thisProject?.listed === 0 ? null : project);
+        return;
+      }
+      if (entry.blocked) { notify(entry.blocked + "。"); return; }
+      if (draft.files.length || /inkharbor:\/\//i.test(draft.text) || Object.keys(draft.quotes).length) {
+        notify("原生命令请单独运行，不能附带材料、内部链接或引用原文。草稿已保留。"); return;
+      }
     }
     if (!health?.ready) {
       M("setup");
@@ -1104,7 +1139,8 @@ function App() {
             />
           )}
           {detail?.archived ? <div className="dshArchiveNotice"><Archive size={16} /><span>此会话已归档 · 只读</span><button type="button" className="quiet" onClick={() => archiveChat(detail, false)}>恢复会话</button></div> :
-          <div className="composewrap">
+          <div className="composewrap slashAnchor">
+            {slash.menu}
             <div
               className={cx("composer", inputCss.card, drag && "drag")}
               onDragOver={(e) => {
@@ -1148,29 +1184,28 @@ function App() {
                 </div>
               )}
               {draft.files.length > 0 && <p className="attachmentHint" id="attachment-hint">
-                {draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
+                {slash.intent ? "材料不会随命令发送；运行原生命令前请先移除材料。" :
+                  draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
               </p>}
               <textarea
                 ref={input}
                 rows={2}
                 maxLength={24000}
                 aria-label="消息"
-                aria-describedby={draft.files.length ? "attachment-hint" : undefined}
-                placeholder="输入消息，可拖入文本材料…"
+                {...slash.textarea}
+                aria-describedby={[draft.files.length ? "attachment-hint" : "", commandHint ? "slash-command-hint" : ""].filter(Boolean).join(" ") || undefined}
+                placeholder="输入消息，或键入 / 查看命令…"
                 value={draft.text}
-                onChange={(e) => updateText(e.target.value)}
+                onChange={(e) => slash.change(e.target.value)}
                 onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.nativeEvent.isComposing &&
-                    e.nativeEvent.keyCode !== 229
-                  ) {
+                  if (slash.keyDown(e)) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     send();
                   }
                 }}
               />
+              {commandHint && <p className="attachmentHint" id="slash-command-hint">{commandHint}</p>}
               <div className="composetools">
                 <div className="toolsleft">
                   <input
@@ -1247,15 +1282,15 @@ function App() {
                       !draft.text.trim()
                     }
                     className="send"
-                    onClick={send}
-                    aria-label="发送"
+                    onClick={() => send()}
+                    aria-label={slash.intent?.entry ? "执行命令" : "发送"}
                   >
                     {posting ? (
                       <LoaderCircle className="spin" size={16} />
                     ) : (
                       <ArrowUp size={18} />
                     )}
-                    发送
+                    {slash.intent?.entry ? "执行" : "发送"}
                   </button>
                 )}
               </div>
@@ -1271,7 +1306,12 @@ function App() {
                   <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接">Claude Code · {health?.ready ? health.route : "连接待设置"}</button>
                 )}
               </span>
-              <span>Enter 发送 · Shift + Enter 换行</span>
+              <span>
+                <button type="button" className="slashTrigger" aria-label="斜杠命令" title="输入 / 查看命令"
+                  aria-haspopup="listbox" aria-expanded={slash.open} aria-controls={slash.open ? slash.listId : undefined}
+                  onMouseDown={e => e.preventDefault()} onClick={slash.show} disabled={!canEditSlash}>/ 命令</button>
+                <span className="composerKeys">Enter 发送 · Shift + Enter 换行</span>
+              </span>
             </div>
           </div>}
         </div>

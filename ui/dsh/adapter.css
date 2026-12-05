@@ -178,3 +178,23 @@ body {
 
 .dshDialogHasFeedback .modalFeedback { min-height: 28px; }
 .dshDialogHasFeedback .modalFeedback:empty { position: static; width: 1px; height: auto; padding: 0; margin: 0 7px 6px auto; }
+
+.dshShell .slashAnchor { position: relative; }
+.composerfoot .slashTrigger {
+  flex: none;
+  border: 1px solid var(--line);
+  padding: 2px 7px;
+  margin-inline-end: 3px;
+  border-radius: 4px;
+  font: inherit;
+  color: inherit;
+  white-space: nowrap;
+}
+.composerfoot .slashTrigger:hover:not(:disabled), .composerfoot .slashTrigger:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover, #f1f2f4);
+  color: var(--ink);
+}
+@media (max-width: 560px) {
+  .composerfoot .composerKeys { display: none; }
+  .composerfoot .slashTrigger { min-height: 24px; }
+}

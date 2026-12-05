@@ -5,14 +5,17 @@ from collections import deque
 from app_version import VERSION
 from engine import (
     HIDDEN,
+    NATIVE_SLASH,
     WIN,
     Problem,
     Transcript,
     cc_switch_exe,
     cli_args,
     cli_info,
+    cli_stdin,
     explain_error,
     kill_owned,
+    parse_native_slash,
     RouteGuard,
     user_turn,
 )
@@ -100,6 +103,10 @@ class Desk:
             "appVersion": VERSION,
             "efforts": list(self.efforts),
             "fork": "fork" in self.features,
+            "slashCommands": [
+                {"name": n, **config, "available": "slash" in self.features}
+                for n, config in NATIVE_SLASH.items()
+            ],
             "busy": (
                 self.active.chat
                 if self.active and self.active.state == "running"
@@ -195,6 +202,12 @@ class Desk:
 
     def submit(self, cid, data):
         text, names, prompt, model = user_turn(data)
+        invocation = parse_native_slash(text)
+        slash = invocation[0] if invocation else None
+        if invocation:
+            if names or data.get("quotedReferences", []) != [] or "inkharbor://" in text.lower():
+                raise Problem("原生命令请单独运行，不能附带材料、内部链接或引用原文。")
+            prompt = invocation[1]
         with self.lock:
             if self.closing:
                 raise Problem("工作台正在退出。", 409)
@@ -205,6 +218,11 @@ class Desk:
                 raise Problem("该会话已归档；恢复后才能继续发送。", 409)
             if "project" in data and data["project"] != chat["project"]:
                 raise Problem("已有对话不能更换项目，请在目标项目中新建对话。", 409)
+            if slash:
+                if "slash" not in self.features:
+                    raise Problem("当前 Claude Code 不支持工作台的原生命令，请更新 CLI。", 412)
+                if not chat["native"]:
+                    raise Problem("请先在此会话中完成一次 Claude Code 回复，再运行原生命令。", 409)
             effort = data.get("effort", chat["effort"])
             if not isinstance(effort, str) or effort not in ("auto", *self.efforts):
                 raise Problem("当前 CLI 不支持这种思考深度，请选「自动」或更新 CLI。")
@@ -230,14 +248,16 @@ class Desk:
                     "旧版对话没有记录供应商。请先在界面确认此对话允许使用当前连接。",
                     409,
                 )
-            prompt, quotes = prepare_references(self.store, text, prompt, data, route)
+            quotes = []
+            if not slash:
+                prompt, quotes = prepare_references(self.store, text, prompt, data, route)
             fork = None
             if not chat["native"] and chat.get("fork_native"):
                 if "fork" not in self.features:
                     raise Problem("当前 Claude Code 不支持原生分叉。请更新 CLI。", 412)
                 fork = (chat["fork_native"], chat["fork_anchor"])
             mid, native, resume = self.store.begin(
-                cid, text, names, model, effort, route, quotes
+                cid, text, names, model, effort, route, quotes, slash=slash
             )
             j = Job(cid, mid)
             self.jobs[j.id] = j
@@ -252,9 +272,10 @@ class Desk:
                 effort,
                 project=chat["project"] is not None,
                 fork=fork,
+                slash=slash,
             )
             threading.Thread(
-                target=self._run, args=(j, args, prompt, native, folder), daemon=True
+                target=self._run, args=(j, args, prompt, native, folder, slash), daemon=True
             ).start()
             return j.id
 
@@ -282,13 +303,14 @@ class Desk:
             j.stop("exit")
             j.done.wait(7)
 
-    def _run(self, j, args, prompt, native, folder):
+    def _run(self, j, args, prompt, native, folder, slash=None):
         proc = None
         out = Transcript()
         err = deque(maxlen=20)
         state = "error"
         note = "Claude Code 未能完成本轮。"
         goodnative = None
+        command_text = ""
         stderr_thread = None
         last_save = 0
         last_emit = 0
@@ -332,7 +354,7 @@ class Desk:
             stderr_thread = threading.Thread(target=stderr_read, daemon=True)
             stderr_thread.start()
             try:
-                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.write(cli_stdin(prompt, slash))
                 proc.stdin.close()
             except (OSError, ValueError):
                 pass
@@ -344,7 +366,7 @@ class Desk:
                 out.feed(ev)
                 t = time.monotonic()
                 if (
-                    not out.error
+                    not slash and not out.error
                     and t - last_emit >= 0.07
                     and (out.text != j.text or out.model != j.model)
                 ):
@@ -365,6 +387,12 @@ class Desk:
                     note = explain_error(diagnostics, code)
             elif out.sid != native:
                 note = "CLI 返回的会话编号不匹配，未绑定续聊。请新建对话。"
+            elif slash:
+                command_text, note = out.slash_result(slash)
+                if not note:
+                    # This is the same already-bound session. A synthetic
+                    # command response is not an assistant checkpoint.
+                    state = "done"
             elif not out.text.strip():
                 note = "CLI 未返回可显示的文字，没有自动重试。"
             else:
@@ -399,10 +427,15 @@ class Desk:
                         note += " 分叉尚未绑定，下一条消息仍以同一个原生位置为起点。"
                     elif "--session-id" in args:
                         note += " 尚未完成首轮，下一条消息会开启新的 CLI 上下文。"
-                txt = out.text if not out.error else ""
+                meta = out.metadata
+                if slash:
+                    txt = command_text if state == "done" else ""
+                    meta["slash"] = slash
+                else:
+                    txt = out.text if not out.error else ""
                 try:
                     self.store.save(j.chat, j.mid, txt, state, note, goodnative,
-                                    out.anchor if goodnative else None, out.metadata)
+                                    out.anchor if goodnative else None, meta)
                 finally:
                     j.publish(text=txt, state=state, note=note, model=out.model)
                     j.done.set()

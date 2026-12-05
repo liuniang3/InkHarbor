@@ -42,6 +42,8 @@
 !/tests/test_references.py
 !/tests/test_routes.py
 !/tests/test_sidebar.py
+!/tests/test_slash.py
+!/tests/test_slash_browser.py
 !/tests/test_updater.py
 !/ui/app.jsx
 !/ui/dsh/ChatView.module.css
@@ -55,6 +57,8 @@
 !/ui/dsh/SessionMenu.jsx
 !/ui/dsh/SessionRows.jsx
 !/ui/dsh/SidebarRoot.module.css
+!/ui/dsh/SlashMenu.jsx
+!/ui/dsh/SlashMenu.module.css
 !/ui/dsh/TrajectoryGroupHeader.module.css
 !/ui/dsh/TrajectoryTurnHeader.module.css
 !/ui/dsh/TurnNavigator.module.css

@@ -11,6 +11,13 @@ MODELS = {"default", "sonnet", "opus", "haiku"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 EXT = {".txt", ".md", ".csv", ".tsv", ".json", ".log"}
 MAX_FILES, MAX_FILE_BYTES, MAX_PROMPT = 4, 96 * 1024, 24000
+# These are the built-in commands verified with safe-mode, --print and a
+# structured user message. Never infer a safe allowlist from CLI init/skills.
+NATIVE_SLASH = {
+    "context": {"description": "查看当前会话的上下文占用", "hint": "可能向当前供应商请求 token 计数。"},
+    "compact": {"description": "压缩当前会话的上下文", "hint": "可选：在命令后写要保留的重点。压缩会调用当前供应商，不删除墨港历史。"},
+}
+_SLASH_TOKEN = re.compile(r"^/([a-zA-Z0-9_:-]+)(?=$|\s)")
 
 
 class Problem(Exception):
@@ -137,6 +144,7 @@ def cli_info(workspace, efforts=None, features=None):
                 "--include-partial-messages",
                 "--setting-sources",
                 "--strict-mcp-config",
+                "--disable-slash-commands",
             )
         ):
             return None, "此 Claude Code 版本缺少所需选项，请先更新官方 CLI。"
@@ -148,8 +156,11 @@ def cli_info(workspace, efforts=None, features=None):
                 )
         # The checkpoint switch is not listed in --help. Gate on the first
         # hermetically tested build as well as the public fork switch.
-        if features is not None and "--fork-session" in helptext and tuple(map(int, version.group(0).split("."))) >= (2, 1, 185):
-            features.add("fork")
+        if features is not None and tuple(map(int, version.group(0).split("."))) >= (2, 1, 185):
+            if "--fork-session" in helptext:
+                features.add("fork")
+            if all(flag in helptext for flag in ("--input-format", "stream-json", "--no-session-persistence")):
+                features.add("slash")
         return cmd, version.group(0)
     except (OSError, subprocess.SubprocessError):
         return None, "Claude Code 没有正常启动，请检查安装后重新检测。"
@@ -187,13 +198,48 @@ def user_turn(data):
         parts.append(f"\n\n--- 材料 {len(names)}：{name} ---\n{body}\n--- 材料结束 ---")
     if total > MAX_FILE_BYTES:
         raise Problem("所有材料合计不能超过 96 KiB。")
-    text = text.strip()
-    if not text:
+    trimmed = text.strip()
+    # A user-entered space before a slash is an explicit literal-text escape.
+    # The CLI uses that leading whitespace to bypass slash-command dispatch.
+    text = text.rstrip() if trimmed.startswith("/") and not text.startswith("/") else trimmed
+    if not trimmed:
         raise Problem("请先输入消息；附件不会单独发送。" if files else "请先输入消息。")
     return text, names, text + "".join(parts), model
 
 
-def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None):
+def parse_native_slash(text):
+    """Return (built-in command, canonical CLI input), or None for ordinary text."""
+    if text == "/" or re.match(r"^/\s", text):
+        raise Problem("请在斜杠菜单中选择命令。如需发送字面文本，请在 / 前加空格。")
+    match = _SLASH_TOKEN.match(text)
+    if not match:
+        return None
+    name = match[1].lower()
+    if name not in NATIVE_SLASH:
+        raise Problem("这不是墨港可提交给 Claude Code 的斜杠命令。发送字面文本时，请在 / 前加空格。")
+    if re.search(r"[\r\n\u2028\u2029]", text):
+        raise Problem("斜杠命令必须单独写在一行。发送字面文本时，请在 / 前加空格。")
+    argument = text[match.end():].strip()
+    if argument and name != "compact":
+        raise Problem(f"/{name} 不接受参数，请单独发送。")
+    return name, "/" + name + (" " + argument if argument else "")
+
+
+def cli_stdin(prompt, slash=None):
+    if slash is None:
+        return prompt.encode("utf-8")
+    # On resume, text input (or a JSON string content field) can be joined to
+    # pending local-command output before the CLI looks for the leading slash.
+    # A native text block keeps the new command separate even after /compact.
+    return (json.dumps({
+        "type": "user", "session_id": "", "parent_tool_use_id": None,
+        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+    }, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None):
+    if slash is not None and (slash not in NATIVE_SLASH or not resumed or fork):
+        raise Problem("原生斜杠命令必须使用已有的 CLI 会话。")
     # CLI --fork-session is paired with a fixed assistant UUID from its own
     # stdout. Never resume a branch from a moving source or fall back to text.
     source, anchor = fork if fork else (native_id, None)
@@ -203,7 +249,7 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--print",
             "--verbose",
             "--input-format",
-            "text",
+            "stream-json" if slash else "text",
             "--output-format",
             "stream-json",
             "--include-partial-messages",
@@ -213,7 +259,6 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--strict-mcp-config",
             "--mcp-config",
             '{"mcpServers":{}}',
-            "--disable-slash-commands",
             "--permission-mode",
             "dontAsk",
             "--tools",
@@ -221,6 +266,8 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--resume" if resumed or fork else "--session-id",
             source,
         ]
+        + (["--disable-slash-commands"] if slash is None else
+           ["--no-session-persistence"] if slash == "context" else [])
         + (["--fork-session", "--session-id", native_id, "--resume-session-at", anchor] if fork else [])
         + ([] if model == "default" else ["--model", model])
         + ([] if effort == "auto" else ["--effort", effort])
@@ -237,6 +284,8 @@ class Transcript:
         self.sid = None
         self.anchor = None
         self.tools = {}
+        self.native_commands = set()
+        self.manual_compact = False
 
     def feed(self, item):
         if not isinstance(item, dict):
@@ -246,6 +295,13 @@ class Transcript:
         msg = item.get("message") or {}
         if typ == "system" and item.get("subtype") == "init":
             self.model = str(item.get("model", ""))[:100]
+            available = item.get("slash_commands")
+            if isinstance(available, list):
+                self.native_commands.update(n for n in available if isinstance(n, str) and n in NATIVE_SLASH)
+        elif typ == "system" and item.get("subtype") == "compact_boundary":
+            meta = item.get("compact_metadata")
+            if isinstance(meta, dict) and meta.get("trigger") == "manual":
+                self.manual_compact = True
         elif typ == "stream_event":
             e = event.get("type")
             i = event.get("index", 0)
@@ -299,6 +355,24 @@ class Transcript:
                 )[:4000]
             elif not self.text and isinstance(item.get("result"), str):
                 self.parts["_"] = {0: item["result"]}
+
+    def slash_result(self, name):
+        """Interpret only confirmed CLI output, never a regular model reply."""
+        result = self.result or {}
+        value = result.get("result")
+        # A CLI can exit 0 with "Unknown command" or even send a normal prompt
+        # when dispatch fails. Never present that as a succeeded command.
+        if name not in self.native_commands or result.get("num_turns") != 0:
+            return "", "Claude Code 未确认执行此命令。没有自动重试。"
+        if name == "context" and isinstance(value, str) and value.startswith("## Context Usage\n"):
+            return value.rstrip(), ""
+        if name == "compact":
+            if self.manual_compact:
+                return "Claude Code 已压缩当前会话的上下文。墨港中的历史记录未删除。", ""
+            if "not enough messages to compact" in self.text.lower() or "no messages to compact" in self.text.lower():
+                return "", "当前上下文太短，Claude Code 没有压缩。继续对话后可再试。"
+            return "", "Claude Code 没有确认压缩完成。没有自动重试。"
+        return "", "Claude Code 没有返回上下文报告。没有自动重试。"
 
     @property
     def metadata(self):

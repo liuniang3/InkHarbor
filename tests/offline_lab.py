@@ -24,6 +24,7 @@ class Mock(BaseHTTPRequestHandler):
             self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}"
         )
         if "count_tokens" in self.path:
+            self.server.token_counts += 1
             return self.sendjson(200, {"input_tokens": 10})
         if not self.path.split("?")[0].endswith("/messages"):
             return self.sendjson(404, {"error": {"message": "not found"}})
@@ -104,6 +105,15 @@ class Mock(BaseHTTPRequestHandler):
                     "input": {"file_path": target},
                 }
                 txt = ""
+        elif "COMPACT_FOCUS_QA" in last and "Detailed description of error" in last:
+            self.server.calls[-1]["native_summary"] = True
+            txt = "<summary>COMPACT-SUMMARY-PINE-27</summary>"
+        elif "CHECK_COMPACT_RESUME" in last:
+            txt = "已接回压缩后的上下文。" if any("COMPACT-SUMMARY-PINE-27" in m for m in user[:-1]) else "未找到压缩摘要。"
+        elif "SLASH_LITERAL_QA" in last:
+            contents = messages[-1]["content"]
+            texts = [b.get("text", "") for b in contents if isinstance(b, dict)] if isinstance(contents, list) else [contents]
+            txt = "收到字面斜杠。" if " /compact SLASH_LITERAL_QA" in texts else "字面斜杠已改变。"
         elif "RECALL_MARKER" in last:
             txt = (
                 "记得：PINE-27。"
@@ -226,6 +236,7 @@ class Lab:
         self.proc = None
         self.mock = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
         self.mock.calls = []
+        self.mock.token_counts = 0
         self.mock.daemon_threads = True
         threading.Thread(target=self.mock.serve_forever, daemon=True).start()
         self.home = self.root / "isolated-home"
