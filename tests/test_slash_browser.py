@@ -153,3 +153,87 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             browser.close()
     finally:
         lab.close()
+
+
+def test_slash_completion_follows_caret_without_sending_or_replacing_text(tmp_path):
+    from offline_lab import INLINE_SLASH_DRAFT
+    from test_skills import fixture_skill
+
+    lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
+    try:
+        fixture_skill(lab.cfg, "cursor-skill-qa", "", "Synthetic cursor skill fixture")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge" if os.name == "nt" else "chromium", headless=True,
+                                         args=["--disable-background-networking", "--no-first-run"])
+            page = browser.new_page(locale="zh-CN")
+            page.goto(lab.origin + "/#key=" + lab.key)
+            box = page.get_by_role("textbox", name="消息", exact=True)
+            menu = page.get_by_role("listbox", name="斜杠命令", exact=True)
+            option = lambda name: menu.get_by_role("option", name=name, exact=False)
+            expect(box).to_be_enabled()
+
+            for before in ("正文 ", " ", "正文　", "正文\n"):
+                box.fill(before)
+                box.press("/")
+                expect(box).to_have_value(before + "/")
+                expect(option("/new")).to_be_visible()
+                box.press("Escape")
+                expect(menu).to_have_count(0)
+                expect(box).to_have_value(before + "/")
+
+            box.fill("多个段落")
+            box.press("Shift+Enter")
+            box.press("/")
+            box.press_sequentially("cursor-")
+            expect(option("/cursor-skill-qa")).to_be_visible(timeout=20000)
+            box.press("Tab")
+            expect(box).to_have_value("多个段落\n/cursor-skill-qa ")
+            expect(menu).to_have_count(0)
+            assert not lab.mock.calls and not lab.api("chats")["chats"]
+
+            # Use the current caret rather than the last slash in the draft.
+            mixed = "甲😀 /mo  /eff\n尾部"
+            box.fill(mixed)
+            box.evaluate("el => { const p = el.value.indexOf('/mo') + 3; el.setSelectionRange(p, p); }")
+            expect(option("/model")).to_be_visible()
+            box.press("Escape")
+            expect(menu).to_have_count(0)
+            box.press("End")
+            expect(option("/effort")).to_be_visible()
+            expect(option("/model")).to_have_count(0)
+            box.press("Shift+ArrowLeft")
+            expect(menu).to_have_count(0)
+            box.press("ArrowRight")
+            expect(option("/effort")).to_be_visible()
+            box.press("Enter")
+            expect(box).to_have_value("甲😀 /mo  /effort\n尾部")
+            expect(menu).to_have_count(0)
+            assert box.evaluate("el => el.selectionStart === el.value.indexOf('\\n') && el.selectionEnd === el.selectionStart")
+
+            for plain in ("路径 docs/", "https://example.invalid/docs", "C:/documents/report", "打开 /usr/local/bin", "//server/share"):
+                box.fill(plain)
+                expect(menu).to_have_count(0)
+                expect(box).to_have_value(plain)
+
+            # Insert ahead of existing text, even when it starts immediately
+            # with a path. Only the typed prefix left of the caret is replaced.
+            box.fill("保留前文 C:/tail/path\nINK_INLINE_SLASH_QA")
+            box.evaluate("el => { const p = el.value.indexOf('C:/'); el.setSelectionRange(p, p); }")
+            box.press("/")
+            expect(option("/skills")).to_be_visible()
+            box.press_sequentially("ski")
+            option("/skills").click()
+            expect(box).to_have_value(INLINE_SLASH_DRAFT)
+            expect(box).to_be_focused()
+            expect(menu).to_have_count(0)
+            assert not lab.mock.calls and not lab.api("chats")["chats"]
+            assert box.evaluate("el => el.selectionStart === el.value.indexOf('C:/')")
+
+            box.press("Enter")
+            expect(page.get_by_text("行内斜杠验收：正文原样收到。", exact=True)).to_be_visible(timeout=20000)
+            assert len(lab.mock.calls) == 1 and lab.mock.calls[0]["inline_slash_exact"]
+            cid = lab.api("chats")["chats"][0]["id"]
+            assert lab.api("chats/" + cid)["messages"][0]["text"] == INLINE_SLASH_DRAFT
+            browser.close()
+    finally:
+        lab.close()

@@ -1345,7 +1345,7 @@ function App() {
                 disabled={composerRestoring}
                 placeholder={composerRestoring ? "正在恢复会话…" : "输入消息，或键入 / 查看命令…"}
                 value={draft.text}
-                onChange={(e) => slash.change(e.target.value)}
+                onChange={(e) => slash.change(e.currentTarget)}
                 onPaste={pasteComposer}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isTrusted && !e.repeat && !e.isComposing && !e.altKey && ((e.ctrlKey || e.metaKey) && e.code === "KeyV" || e.shiftKey && e.key === "Insert")) {

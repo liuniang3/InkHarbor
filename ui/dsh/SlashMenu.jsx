@@ -1,11 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import css from "./SlashMenu.module.css";
 
 const listId = "composer-slash-list";
 const optionId = index => `${listId}-${index}`;
 const shortcut = (name, description, values) => ({ name, description, values, kind: "local" });
 const commandShape = /^\/([a-z0-9_:-]+)(?=$|\s)/i;
-const commandPrefix = /^\/([a-z0-9_:-]*)$/i;
+const commandPrefix = /(?:^|\s)\/([a-z0-9_:-]*)$/i;
 const lineBreak = /[\r\n\u2028\u2029]/;
 
 function readCommand(text, commands) {
@@ -23,13 +23,34 @@ function readCommand(text, commands) {
   return { name, args: line.slice(match[0].length).trim(), multiline: lineBreak.test(line), entry, indented };
 }
 
+// Completion is a caret operation, separate from interpreting a whole draft
+// as a command. The right-hand text is never part of the replacement range.
+function completionAt(text, caret, intent) {
+  if (!caret || caret.start !== caret.end) return null;
+  const end = caret.end;
+  const token = commandPrefix.exec(text.slice(0, end));
+  if (token) {
+    return { start: end - token[1].length - 1, end, term: token[1].toLowerCase(), kind: "command" };
+  }
+  if (end !== text.length) return null;
+  if (intent?.name === "" && text.trimEnd() === "/") {
+    return { start: 0, end, term: "", kind: "command" };
+  }
+  if (intent?.entry?.values && !intent.multiline && /^[a-z0-9-]*$/i.test(intent.args)) {
+    return { start: 0, end, term: intent.args.toLowerCase(), kind: "value" };
+  }
+  return null;
+}
+
 export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, nativeReady, models, efforts, onChange, notify,
                                skillRows, skillStatus, skillNote, refreshSkills }) {
   const [focused, focus] = useState(false);
   const [dismissed, dismiss] = useState(null);
   const [active, select] = useState(null);
   const [composing, setComposing] = useState(false);
-  const [skillsOnly, setSkillsOnly] = useState(false);
+  const [selection, setSelection] = useState(null);
+  const [skillsAt, setSkillsAt] = useState(null);
+  const pendingCaret = useRef(null);
   const ime = useRef(false);
   const commands = [
     ...nativeCommands.map(c => ({ ...c, kind: "native", acceptsArgs: c.name === "compact",
@@ -44,72 +65,132 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
       hint: row.argument ? `参数：${row.argument} · 由 Claude Code 原生加载 Skill。可换行输入。` : "由 Claude Code 原生加载 Skill；可在名称后空格或换行输入参数。" })),
   ];
   const intent = readCommand(text, commands);
-  const prefix = commandPrefix.exec(text);
+  const caret = selection?.key === draftKey && selection.value === text ? selection : null;
+  const place = completionAt(text, caret, intent);
+  const skillsOnly = skillsAt?.key === draftKey && skillsAt.start === place?.start;
+  const inline = !!place && place.start > 0;
   let rows = null;
-  if (prefix || (intent?.name === "" && text.trimEnd() === "/")) {
-    const term = (prefix?.[1] || "").toLowerCase();
-    rows = commands.filter(c => c.name.startsWith(term) && (!skillsOnly || c.kind === "skill")).map(c => ({
+  if (place?.kind === "command") {
+    rows = commands.filter(c => c.name.startsWith(place.term) && (!skillsOnly || c.kind === "skill")).map(c => ({
       label: `/${c.name}`, detail: c.description, kind: c.kind, blocked: c.blocked,
       value: `/${c.name}${c.values || c.acceptsArgs ? " " : ""}`, reveal: !!c.values,
       source: c.source,
       argument: c.kind === "skill" ? c.argument || "[参数]" : c.acceptsArgs ? "[保留重点]" : c.values ? "[选项]" : "",
     }));
-  } else if (intent?.entry?.values && !intent.multiline && /^[a-z0-9-]*$/i.test(intent.args)) {
-    rows = Object.entries(intent.entry.values).filter(([key]) => key.startsWith(intent.args.toLowerCase())).map(([key, name]) => ({
+  } else if (place?.kind === "value") {
+    rows = Object.entries(intent.entry.values).filter(([key]) => key.startsWith(place.term)).map(([key, name]) => ({
       label: key, detail: name, kind: "local", value: `/${intent.name} ${key}`,
     }));
   }
-  const open = enabled && focused && !composing && dismissed !== text && rows !== null;
-  const index = Math.min(active ?? 0, (rows?.length || 0) - 1);
-  useEffect(() => {
-    dismiss(null); select(null); ime.current = false; setComposing(false); setSkillsOnly(false);
+  const remember = useCallback(el => {
+    if (!el) return;
+    const { selectionStart: start, selectionEnd: end, value } = el;
+    setSelection(prev => prev?.key === draftKey && prev.value === value && prev.start === start && prev.end === end
+      ? prev : { key: draftKey, value, start, end });
   }, [draftKey]);
+  const samePlace = entry => entry?.key === draftKey && entry.text === text && entry.start === place?.start;
+  const open = enabled && focused && !composing && rows !== null && !samePlace(dismissed);
+  const manualIndex = samePlace(active) && active.end === place?.end ? active.index : null;
+  const index = Math.min(manualIndex ?? 0, (rows?.length || 0) - 1);
+  useEffect(() => {
+    dismiss(null); select(null); ime.current = false; setComposing(false); setSkillsAt(null);
+  }, [draftKey]);
+  useEffect(() => {
+    // React's onSelect does not catch every caret-only update in Chromium.
+    // Listen to both native targets, scoped to the focused composer.
+    const el = input.current;
+    if (!focused || !el) return;
+    const doc = el.ownerDocument;
+    const sync = () => { if (doc.activeElement === el) remember(el); };
+    el.addEventListener("select", sync);
+    el.addEventListener("selectionchange", sync);
+    doc.addEventListener("selectionchange", sync);
+    sync();
+    return () => {
+      el.removeEventListener("select", sync);
+      el.removeEventListener("selectionchange", sync);
+      doc.removeEventListener("selectionchange", sync);
+    };
+  }, [focused, input, remember]);
+  useLayoutEffect(() => {
+    // React updates the controlled value on commit. Setting selection before
+    // that update can clamp it to the previous, shorter draft.
+    const pending = pendingCaret.current;
+    if (!pending) return;
+    pendingCaret.current = null;
+    if (pending.key === draftKey && pending.value === text) {
+      input.current?.setSelectionRange(pending.start, pending.end);
+    }
+  }, [draftKey, input, text]);
   useEffect(() => {
     if (open && index >= 0) document.getElementById(optionId(index))?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [open, index]);
 
-  function change(value) {
-    if (!value.startsWith("/")) setSkillsOnly(false);
-    select(null); dismiss(null); onChange(value);
+  function change(el) {
+    pendingCaret.current = null;
+    select(null); dismiss(null); remember(el);
+    if (skillsAt?.key === draftKey && el.value[skillsAt.start] !== "/") setSkillsAt(null);
+    onChange(el.value);
   }
-  function fill(value, reveal = false) {
-    select(null); dismiss(reveal ? null : value); onChange(value);
-    input.current?.focus({ preventScroll: true });
-    input.current?.setSelectionRange(value.length, value.length);
+  function fill(value, reveal = false, cursor = value.length, start = 0) {
+    const target = { key: draftKey, value, start: cursor, end: cursor };
+    const el = input.current;
+    if (el && el.maxLength >= 0 && value.length > el.maxLength) {
+      notify("补全后将超出输入长度限制，当前草稿未改动。"); return;
+    }
+    el?.focus({ preventScroll: true });
+    if (el?.value === value) el.setSelectionRange(cursor, cursor);
+    else pendingCaret.current = target;
+    setSelection(target);
+    select(null); dismiss(reveal ? null : { key: draftKey, text: value, start }); onChange(value);
+  }
+  function highlight(index) {
+    select({ key: draftKey, text, start: place.start, end: place.end, index });
   }
   function choose(row) {
     if (row.blocked) { notify(row.blocked + "。"); return; }
-    fill(row.value, row.reveal);
+    const before = text.slice(0, place.start), after = text.slice(place.end);
+    let replacement = row.value;
+    if (/^\s/.test(after)) replacement = replacement.trimEnd();
+    else if (after && !replacement.endsWith(" ")) replacement += " ";
+    fill(before + replacement + after, row.reveal && !before && !after, before.length + replacement.length, place.start);
   }
   function show() {
-    if (text.trim() && (rows === null || intent?.multiline)) {
-      notify("命令菜单不会替换有内容的草稿。当前草稿未改动。");
-      input.current?.focus({ preventScroll: true });
+    const el = input.current;
+    const at = el ? { start: el.selectionStart, end: el.selectionEnd } : caret;
+    if (!text.trim()) {
+      const pos = at?.start ?? text.length;
+      setSkillsAt(null); fill(text.slice(0, pos) + "/" + text.slice(pos), true, pos + 1, pos);
       return;
     }
-    setSkillsOnly(false); fill(text.trim() ? text : "/", true);
+    if (!completionAt(text, at, intent)) {
+      notify("可在草稿开头、空格或换行后输入 /，当前草稿未改动。");
+    } else {
+      setSkillsAt(null); dismiss(null); select(null);
+    }
+    el?.focus({ preventScroll: true }); remember(el);
   }
-  function showSkills() { setSkillsOnly(true); fill("/", true); }
-  function showAll() { setSkillsOnly(false); fill("/", true); }
-  function filterSkills(only) { setSkillsOnly(only); select(null); }
+  function showSkills() { setSkillsAt({ key: draftKey, start: 0 }); fill("/", true); }
+  function showAll() { setSkillsAt(null); fill("/", true); }
+  function filterSkills(only) { setSkillsAt(only ? { key: draftKey, start: place.start } : null); select(null); }
   function keyDown(e) {
     // IME uses Enter, arrows and Escape to choose candidates, not to send.
     if (ime.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return true;
     if (!open) return false;
     if (e.key === "Escape") {
-      e.preventDefault(); e.stopPropagation(); dismiss(text); return true;
+      e.preventDefault(); e.stopPropagation(); dismiss({ key: draftKey, text, start: place.start }); return true;
     }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !rows.length) return false;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      select((index + (e.key === "ArrowUp" ? -1 : 1) + rows.length) % rows.length);
+      highlight((index + (e.key === "ArrowUp" ? -1 : 1) + rows.length) % rows.length);
       return true;
     }
     // Completion never sends a turn. When an exact command/argument was typed
     // without menu navigation, Enter acts like the normal send button.
-    const exact = !!intent?.entry && (prefix !== null || !intent.args ||
-      Object.hasOwn(intent.entry.values || {}, intent.args.toLowerCase()));
-    if ((e.key === "Tab" && !rows[index].blocked) || (e.key === "Enter" && (active !== null || !exact))) {
+    const exact = !!intent?.entry && !inline && place.end === text.length &&
+      (place.kind === "command" || !intent.args || Object.hasOwn(intent.entry.values || {}, intent.args.toLowerCase()));
+    if ((e.key === "Tab" && !rows[index].blocked) || (e.key === "Enter" && (manualIndex !== null || !exact))) {
       e.preventDefault(); choose(rows[index]); return true;
     }
     return false;
@@ -118,10 +199,11 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
   return {
     intent, open, listId, fill, show, showSkills, showAll, change, keyDown,
     textarea: {
-      onFocus: () => focus(true),
+      onFocus: e => { focus(true); remember(e.currentTarget); },
       onBlur: () => { focus(false); select(null); },
+      onSelect: e => { remember(e.currentTarget); },
       onCompositionStart: () => { ime.current = true; setComposing(true); },
-      onCompositionEnd: () => { ime.current = false; setComposing(false); },
+      onCompositionEnd: e => { ime.current = false; setComposing(false); remember(e.currentTarget); },
       "aria-controls": open ? listId : undefined,
       "aria-activedescendant": open && index >= 0 ? optionId(index) : undefined,
     },
@@ -136,14 +218,14 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
       <ul className={css.list} id={listId} role="listbox" aria-label="斜杠命令">
         {rows.map((row, i) => <li key={row.value} id={optionId(i)} role="option"
           aria-selected={i === index} aria-disabled={!!row.blocked || undefined} className={css.option}
-          onMouseDown={e => e.preventDefault()} onMouseMove={() => select(i)} onClick={() => choose(row)}>
+          onMouseDown={e => e.preventDefault()} onMouseMove={() => highlight(i)} onClick={() => choose(row)}>
           <div className={css.rowHead}><code>{row.label}</code>{row.argument && <small>{row.argument}</small>}
             <span className={css.kind}>{row.kind === "native" ? "Claude Code" : row.kind === "skill" ? ({personal:"个人 Skill", project:"项目 Skill", managed:"托管 Skill", bundled:"内置 Skill"}[row.source] || "Skill") : "工作台"}</span></div>
           <span className={css.description}>{row.detail}{row.blocked && ` · ${row.blocked}`}</span>
         </li>)}
       </ul>
-      {!rows.length && <div className={css.empty}>{skillsOnly && !text.slice(1).trim() ? "当前没有已加载的 Skills；可点击刷新。" : "无匹配项；按字面发送时，在 / 前加空格。"}</div>}
-      <div className={css.keys}>↑ ↓ 选择 · Tab 补全 · Esc 关闭</div>
+      {!rows.length && <div className={css.empty}>{skillsOnly && !place.term ? "当前没有已加载的 Skills；可点击刷新。" : inline ? "无匹配项；按 Esc 关闭，不改动草稿。" : "无匹配项；按字面发送时，在 / 前加空格。"}</div>}
+      <div className={css.keys}>↑ ↓ 选择 · Tab 补全 · Esc 关闭{inline && " · 仅补全，不会执行"}</div>
     </div> : null,
   };
 }

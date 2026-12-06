@@ -6,6 +6,7 @@ from urllib import request, error
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SKILL_MULTILINE_ARGUMENT = "ARG_VALUE_17 多行参数\n\n  保留这行的缩进。\n/clear 这一行是参数，不是第二条命令。"
+INLINE_SLASH_DRAFT = "保留前文 /skills C:/tail/path\nINK_INLINE_SLASH_QA"
 LITERAL_SKILL_DRAFT = "  /personal-skill-qa\nINK_LITERAL_SKILL_171\n\n  保留缩进与结尾。  \n"
 
 
@@ -157,6 +158,10 @@ class Mock(BaseHTTPRequestHandler):
             txt = "<summary>COMPACT-SUMMARY-PINE-27</summary>"
         elif "CHECK_COMPACT_RESUME" in last:
             txt = "已接回压缩后的上下文。" if any("COMPACT-SUMMARY-PINE-27" in m for m in user[:-1]) else "未找到压缩摘要。"
+        elif "INK_INLINE_SLASH_QA" in last:
+            texts = [b.get("text", "") for b in tail if isinstance(b, dict)] if isinstance(tail, list) else [tail]
+            self.server.calls[-1]["inline_slash_exact"] = INLINE_SLASH_DRAFT in texts
+            txt = "行内斜杠验收：正文原样收到。" if self.server.calls[-1]["inline_slash_exact"] else "行内斜杠验收：正文发生变化。"
         elif "INK_LITERAL_SKILL_171" in last:
             texts = [b.get("text", "") for b in tail if isinstance(b, dict)] if isinstance(tail, list) else [tail]
             self.server.calls[-1]["literal_skill_exact"] = LITERAL_SKILL_DRAFT in texts
