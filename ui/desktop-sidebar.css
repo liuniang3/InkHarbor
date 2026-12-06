@@ -1,0 +1,25 @@
+/* Project-first desktop sidebar. The original dsh session tree retains all actions. */
+.dshShell .inkSidebar { --side-selected: var(--dsw-alias-interactive-bg-hover, #e8e9ed); display: flex; flex-direction: column; gap: 0; }
+.dshShell .inkSidebar .brand { flex: none; min-height: 43px; padding: 5px 9px 10px; }
+.dshShell .inkSidebar .brand strong { display: flex; align-items: baseline; gap: 6px; }
+.inkPrimary { flex: none; display: grid; gap: 2px; padding: 2px 3px 11px; }
+.dshShell .inkPrimary :is(.newchat,.inkNavItem) { width: 100%; height: 32px; min-height: 32px; margin: 0; display: flex; align-items: center; gap: 9px; border: 0; border-radius: 7px; padding: 0 9px; font: inherit; font-size: 13px; text-align: left; color: var(--ink); background: transparent; }
+.dshShell .inkPrimary .newchat { font-weight: 600; }
+.dshShell .inkPrimary .newchat span { gap: 9px; }
+.dshShell .inkPrimary button:is(:hover,[aria-pressed=true]) { background: var(--side-selected); }
+.inkSidebar kbd { flex: none; margin-inline-start: auto; font: 10px/1.6 system-ui,sans-serif; color: var(--muted); white-space: nowrap; }
+.dshShell .inkSidebar .sideTools { border-top: 1px solid var(--line); padding-top: 6px; flex: none; }
+.dshShell .inkSidebar .dshToolbar { min-height: 28px; }
+.dshShell .inkSidebar .search { box-shadow: none; gap: 4px; height: 30px; margin-bottom: 8px; }
+.inkSidebar .search kbd { margin-right: 7px; }
+.dshShell .inkSidebar .dshHistory { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.dshShell .inkSidebar .sideSection h2 { font-size: 11px; font-weight: 600; letter-spacing: .04em; }
+.dshShell .inkSidebar .dshSessionRow:has([aria-current=true]) { background: var(--side-selected); border-radius: 7px; }
+.dshShell .inkSidebar .sidefoot { flex: none; border-top: 1px solid var(--line); padding-top: 6px; }
+.inkSidebar :is(.inkPrimary,.sidefoot) button:focus-visible { outline: 2px solid var(--dsw-focus-ring-color); outline-offset: -2px; }
+.desktopSettings { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.desktopSettings small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
+.desktopSettings input { width: 17px; height: 17px; flex: none; }
+.inkNotices { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+@media(max-height: 550px) { .inkPrimary { display: flex; flex-wrap: wrap; padding-bottom: 4px; gap: 1px; } .dshShell .inkPrimary .inkNavItem { width: auto; font-size: 12px; padding: 0 5px; } .inkSidebar .sidefoot > div { display:none; } }
+@media(min-width: 721px) { .dshRail .inkSidebar { display:none; } }

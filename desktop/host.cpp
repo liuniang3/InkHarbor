@@ -1,0 +1,512 @@
+// STA Win32 host. No scripting bridge, shell commands, remote UI or provider SDK.
+#include "shell.h"
+#include <WebView2.h>
+#include <wrl.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+#include <commdlg.h>
+#include <urlmon.h>
+#include <atomic>
+#include <deque>
+#include <algorithm>
+
+using namespace Microsoft::WRL;
+using namespace ink;
+using Notify = int(WINAPI *)(int);
+namespace {
+constexpr UINT actionMsg = WM_APP + 41, trayMsg = WM_APP + 42, failMsg = WM_APP + 43, saveMsg = WM_APP + 44;
+constexpr UINT startupTimer = 1, trayTimer = 2;
+constexpr PCWSTR title = L"墨港 InkHarbor";
+std::atomic<HWND> target{nullptr};
+std::atomic<unsigned> status{0}; // native handles never cross the HTTP API
+struct Text {
+    LPWSTR ptr = nullptr;
+    LPWSTR *operator&() { return &ptr; }
+    ~Text() { CoTaskMemFree(ptr); }
+    std::wstring str() const { return ptr ? ptr : L""; }
+};
+struct State {
+    HWND window = nullptr;
+    HICON icon = nullptr;
+    bool ownedIcon = false, tray = false, closeToTray = true, ready = false;
+    UINT taskbarCreated = 0;
+    int result = 0;
+    ShellSpec spec;
+    Notify notify = nullptr;
+    std::wstring origin, auth, profile;
+    std::deque<int> queue;
+    ComPtr<ICoreWebView2DownloadStartingEventArgs> save;
+    ComPtr<ICoreWebView2Deferral> saveDeferral;
+    ComPtr<ICoreWebView2Controller> ctl;
+    ComPtr<ICoreWebView2> view;
+} h;
+void show() {
+    ShowWindow(h.window, IsIconic(h.window) ? SW_RESTORE : SW_SHOW);
+    if (h.ctl)
+        h.ctl->put_IsVisible(TRUE);
+    if (!SetForegroundWindow(h.window)) {
+        FLASHWINFO info{sizeof(info), h.window, FLASHW_TRAY, 2, 0};
+        FlashWindowEx(&info);
+    }
+    if (h.ctl)
+        h.ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+void tray(bool add) {
+    NOTIFYICONDATAW d{};
+    d.cbSize = sizeof(d);
+    d.hWnd = h.window;
+    d.uID = 1;
+    d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+    d.hIcon = h.icon;
+    d.uCallbackMessage = trayMsg;
+    wcscpy_s(d.szTip, title);
+    h.tray = add && Shell_NotifyIconW(NIM_ADD, &d);
+    if (!add)
+        Shell_NotifyIconW(NIM_DELETE, &d);
+    if (h.tray) {
+        d.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &d);
+        status.fetch_or(1);
+        KillTimer(h.window, trayTimer);
+    } else {
+        status.fetch_and(~1u);
+        if (add) {
+            SetTimer(h.window, trayTimer, 5000, nullptr);
+            if (!IsWindowVisible(h.window))
+                show();
+        }
+    }
+}
+void action(int id) {
+    if (id == End) {
+        DestroyWindow(h.window);
+        return;
+    }
+    if (id == ToTray || id == ToExit) {
+        h.closeToTray = id == ToTray;
+        return;
+    }
+    if (id < Open || id > Quit)
+        return;
+    show();
+    if (id == Open)
+        return;
+    if (id == Quit && !h.ready) {
+        if (MessageBoxW(h.window, L"退出本机工作台？已有对话会保留。", title,
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES &&
+            !h.notify(TryExit))
+            MessageBoxW(h.window, L"请先停止正在生成的回答。", title, MB_OK | MB_ICONINFORMATION);
+    } else if (!h.ready) {
+        if (h.queue.size() < 32)
+            h.queue.push_back(id);
+    } else if (h.view)
+        h.view->PostWebMessageAsString(actionName(id));
+}
+void fit() {
+    if (h.ctl) {
+        RECT rc;
+        GetClientRect(h.window, &rc);
+        h.ctl->put_Bounds(rc);
+    }
+}
+void failed() {
+    if (h.window)
+        PostMessageW(h.window, failMsg, 0, 0);
+}
+bool external(const std::wstring &url) {
+    if (!(url.starts_with(L"https://") || url.starts_with(L"http://")) ||
+        url.find_first_of(L"\\\r\n\t") != std::wstring::npos)
+        return false;
+    // The operating system only receives a user-selected, canonical HTTP(S) URI.
+    ComPtr<IUri> uri;
+    if (FAILED(CreateUri(url.c_str(), Uri_CREATE_CANONICALIZE, 0, &uri)))
+        return false;
+    BSTR host = nullptr, user = nullptr;
+    uri->GetHost(&host);
+    uri->GetUserInfo(&user);
+    bool ok = host && *host && (!user || !*user) && _wcsicmp(host, L"127.0.0.1") &&
+              _wcsicmp(host, L"localhost") && _wcsicmp(host, L"[::1]");
+    SysFreeString(host);
+    SysFreeString(user);
+    return ok;
+}
+void saveMarkdown(ICoreWebView2DownloadStartingEventArgs *a) {
+    ComPtr<ICoreWebView2DownloadOperation> op;
+    Text uri, dest;
+    if (FAILED(a->get_DownloadOperation(&op)) || FAILED(op->get_Uri(&uri)) ||
+        !uri.str().starts_with(L"blob:" + h.origin + L"/"))
+        return;
+    a->get_ResultFilePath(&dest);
+    std::wstring name = dest.str();
+    name = name.substr(name.find_last_of(L"/\\") + 1);
+    if (name.size() < 3 || name.size() > 150 || _wcsicmp(name.c_str() + name.size() - 3, L".md"))
+        name = L"对话.md";
+    ComPtr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
+        return;
+    FILEOPENDIALOGOPTIONS opts{};
+    COMDLG_FILTERSPEC spec{L"Markdown (*.md)", L"*.md"};
+    if (FAILED(dialog->GetOptions(&opts)) ||
+        FAILED(dialog->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST |
+                                  FOS_NOCHANGEDIR)) ||
+        FAILED(dialog->SetFileTypes(1, &spec)) || FAILED(dialog->SetDefaultExtension(L"md")) ||
+        FAILED(dialog->SetFileName(name.c_str())))
+        return;
+    // Keep export history independent of unrelated system/project pickers. A previous
+    // removable or deleted project folder must not prevent the Save dialog from opening.
+    static const GUID exportDialogID{
+        0x3a1e2b08, 0xe41b, 0x43a1, {0xb6, 0x15, 0x08, 0x2e, 0x19, 0xb9, 0xf5, 0x21}};
+    dialog->SetClientGuid(exportDialogID);
+    dialog->SetTitle(L"导出会话为 Markdown");
+    ComPtr<IShellItem> item;
+    Text path;
+    if (SUCCEEDED(dialog->Show(h.window)) && SUCCEEDED(dialog->GetResult(&item)) &&
+        SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) &&
+        SUCCEEDED(a->put_ResultFilePath(path.ptr)))
+        a->put_Cancel(FALSE);
+}
+HRESULT configure(ICoreWebView2Controller *controller) {
+    if (!h.window)
+        return E_ABORT;
+    h.ctl = controller;
+    HRESULT hr = controller->get_CoreWebView2(&h.view);
+    if (FAILED(hr))
+        return hr;
+    auto v = h.view.Get();
+    ComPtr<ICoreWebView2Settings> prefs;
+    if (FAILED(hr = v->get_Settings(&prefs)))
+        return hr;
+    prefs->put_AreDevToolsEnabled(FALSE);
+    prefs->put_AreHostObjectsAllowed(FALSE);
+    prefs->put_IsStatusBarEnabled(FALSE);
+    prefs->put_AreDefaultContextMenusEnabled(FALSE);
+    prefs->put_AreDefaultScriptDialogsEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings3> p3;
+    if (SUCCEEDED(prefs.As(&p3)))
+        p3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+    EventRegistrationToken reg{};
+    if (FAILED(hr = v->add_NavigationStarting(
+                   Callback<ICoreWebView2NavigationStartingEventHandler>([](auto *, auto *a) -> HRESULT {
+                       Text url;
+                       a->get_Uri(&url);
+                       if (url.str() != h.origin + L"/")
+                           a->put_Cancel(TRUE);
+                       else {
+                           h.ready = false;
+                           status.fetch_and(~8u);
+                           SetTimer(h.window, startupTimer, 45000, nullptr);
+                       }
+                       return S_OK;
+                   }).Get(),
+                   &reg)))
+        return hr;
+    if (FAILED(hr = v->add_FrameNavigationStarting(
+                   Callback<ICoreWebView2NavigationStartingEventHandler>([](auto *, auto *a) -> HRESULT {
+                       return a->put_Cancel(TRUE);
+                   }).Get(),
+                   &reg)))
+        return hr;
+    if (FAILED(hr = v->add_NewWindowRequested(
+                   Callback<ICoreWebView2NewWindowRequestedEventHandler>([](auto *, auto *a) -> HRESULT {
+                       a->put_Handled(TRUE);
+                       BOOL gesture = FALSE;
+                       a->get_IsUserInitiated(&gesture);
+                       Text url;
+                       a->get_Uri(&url);
+                       if (gesture && external(url.str()))
+                           ShellExecuteW(h.window, L"open", url.ptr, nullptr, nullptr, SW_SHOWNORMAL);
+                       return S_OK;
+                   }).Get(),
+                   &reg)))
+        return hr;
+    if (FAILED(hr = v->AddWebResourceRequestedFilter((h.origin + L"/api/*").c_str(),
+                                                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)))
+        return hr;
+    if (FAILED(
+            hr = v->add_WebResourceRequested(
+                Callback<ICoreWebView2WebResourceRequestedEventHandler>([](auto *sender, auto *a) -> HRESULT {
+                    ComPtr<ICoreWebView2WebResourceRequest> req;
+                    ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+                    Text uri, source;
+                    if (SUCCEEDED(a->get_Request(&req)) && SUCCEEDED(req->get_Uri(&uri)) &&
+                        uri.str().starts_with(h.origin + L"/api/") &&
+                        SUCCEEDED(sender->get_Source(&source)) && source.str() == h.origin + L"/" &&
+                        SUCCEEDED(req->get_Headers(&headers)))
+                        headers->SetHeader(L"Authorization", h.auth.c_str());
+                    return S_OK;
+                }).Get(),
+                &reg)))
+        return hr;
+    if (FAILED(hr = v->add_WebMessageReceived(
+                   Callback<ICoreWebView2WebMessageReceivedEventHandler>([](auto *, auto *a) -> HRESULT {
+                       Text from, msg;
+                       a->get_Source(&from);
+                       if (from.str() != h.origin + L"/" || FAILED(a->TryGetWebMessageAsString(&msg)) ||
+                           msg.str() != L"ready")
+                           return S_OK;
+                       if (!h.ready) {
+                           h.ready = true;
+                           status.fetch_or(8);
+                           KillTimer(h.window, startupTimer);
+                           h.notify(Ready);
+                           auto queued = std::move(h.queue);
+                           h.queue.clear();
+                           for (auto id : queued)
+                               action(id);
+                       }
+                       return S_OK;
+                   }).Get(),
+                   &reg)))
+        return hr;
+    ComPtr<ICoreWebView2_4> v4;
+    if (FAILED(hr = h.view.As(&v4)))
+        return hr;
+    if (FAILED(hr = v4->add_DownloadStarting(
+                   Callback<ICoreWebView2DownloadStartingEventHandler>([](auto *, auto *a) -> HRESULT {
+                       a->put_Handled(TRUE);
+                       a->put_Cancel(TRUE);
+                       // Do not enter a modal file dialog on the WebView2 event stack.
+                       if (!h.save && SUCCEEDED(a->GetDeferral(&h.saveDeferral))) {
+                           h.save = a;
+                           PostMessageW(h.window, saveMsg, 0, 0);
+                       }
+                       return S_OK;
+                   }).Get(),
+                   &reg)))
+        return hr;
+    if (FAILED(hr = v->add_PermissionRequested(
+                   Callback<ICoreWebView2PermissionRequestedEventHandler>([](auto *, auto *a) -> HRESULT {
+                       COREWEBVIEW2_PERMISSION_KIND kind{};
+                       BOOL gesture = FALSE;
+                       Text u;
+                       a->get_PermissionKind(&kind);
+                       a->get_IsUserInitiated(&gesture);
+                       a->get_Uri(&u);
+                       return a->put_State(kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ && gesture &&
+                                                   u.str() == h.origin + L"/"
+                                               ? COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                                               : COREWEBVIEW2_PERMISSION_STATE_DENY);
+                   }).Get(),
+                   &reg)))
+        return hr;
+    v->add_ProcessFailed(
+        Callback<ICoreWebView2ProcessFailedEventHandler>([](auto *sender, auto *a) -> HRESULT {
+            COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+            a->get_ProcessFailedKind(&kind);
+            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                if (FAILED(sender->Reload()))
+                    failed();
+            } else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                failed();
+            return S_OK;
+        }).Get(),
+        &reg);
+    fit();
+    return v->Navigate((h.origin + L"/").c_str());
+}
+HRESULT startView() {
+    return CreateCoreWebView2EnvironmentWithOptions(
+        nullptr, h.profile.c_str(), nullptr,
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([](HRESULT hr,
+                                                                                auto *env) -> HRESULT {
+            if (!h.window)
+                return S_OK;
+            if (FAILED(hr) || !env) {
+                failed();
+                return S_OK;
+            }
+            hr = env->CreateCoreWebView2Controller(
+                h.window,
+                Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([](HRESULT res,
+                                                                                       auto *ctl) -> HRESULT {
+                    if (h.window && (FAILED(res) || !ctl || FAILED(configure(ctl))))
+                        failed();
+                    return S_OK;
+                }).Get());
+            if (FAILED(hr))
+                failed();
+            return S_OK;
+        }).Get());
+}
+LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (h.taskbarCreated && m == h.taskbarCreated) {
+        tray(true);
+        return 0;
+    }
+    switch (m) {
+    case WM_TIMER:
+        if (wp == startupTimer) {
+            KillTimer(w, startupTimer);
+            failed();
+        } else if (wp == trayTimer)
+            tray(true);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        UINT dpi = GetDpiForWindow(w);
+        auto a = reinterpret_cast<MINMAXINFO *>(lp);
+        a->ptMinTrackSize = {MulDiv(530, dpi, 96), MulDiv(410, dpi, 96)};
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        auto r = reinterpret_cast<RECT *>(lp);
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_SIZE:
+        fit();
+        if (h.ctl)
+            h.ctl->put_IsVisible(wp != SIZE_MINIMIZED && IsWindowVisible(w));
+        return 0;
+    case WM_MOVE:
+        if (h.ctl)
+            h.ctl->NotifyParentWindowPositionChanged();
+        return 0;
+    case WM_SETFOCUS:
+        if (h.ctl)
+            h.ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        return 0;
+    case WM_CLOSE:
+        if (h.closeToTray && h.tray) {
+            ShowWindow(w, SW_HIDE);
+            if (h.ctl)
+                h.ctl->put_IsVisible(FALSE);
+        } else
+            action(Quit);
+        return 0;
+    case actionMsg:
+        action(static_cast<int>(wp));
+        return 0;
+    case trayMsg: {
+        UINT event = LOWORD(lp);
+        if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONDBLCLK) {
+            show();
+            return 0;
+        }
+        if (event == WM_CONTEXTMENU) {
+            POINT p{static_cast<short>(LOWORD(wp)), static_cast<short>(HIWORD(wp))};
+            if (p.x == -1 && p.y == -1)
+                GetCursorPos(&p);
+            auto menu = trayMenu();
+            SetForegroundWindow(w);
+            int id =
+                TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, p.x, p.y, w, nullptr);
+            DestroyMenu(menu);
+            PostMessageW(w, WM_NULL, 0, 0);
+            if (id)
+                action(id);
+        }
+        return 0;
+    }
+    case saveMsg:
+        if (h.save) {
+            auto args = std::move(h.save);
+            auto deferral = std::move(h.saveDeferral);
+            saveMarkdown(args.Get());
+            deferral->Complete();
+        }
+        return 0;
+    case failMsg:
+        // A render failure must not silently kill an active CLI job.
+        if (!h.notify(TryExit)) {
+            show();
+            MessageBoxW(w, L"桌面视图中断，当前生成会继续。稍后请退出并重新打开。", title,
+                        MB_OK | MB_ICONWARNING);
+            h.ready = false;
+            return 0;
+        }
+        h.result = 2;
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        target.store(nullptr);
+        KillTimer(w, startupTimer);
+        KillTimer(w, trayTimer);
+        tray(false);
+        if (h.saveDeferral)
+            h.saveDeferral->Complete();
+        h.saveDeferral.Reset();
+        h.save.Reset();
+        if (h.ctl)
+            h.ctl->Close();
+        h.view.Reset();
+        h.ctl.Reset();
+        h.window = nullptr;
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(w, m, wp, lp);
+    }
+}
+} // namespace
+extern "C" __declspec(dllexport) unsigned WINAPI InkStatus() { return status.load(); }
+extern "C" __declspec(dllexport) BOOL WINAPI InkAction(int id) {
+    auto w = target.load();
+    return w && PostMessageW(w, actionMsg, id, 0);
+}
+extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, PCWSTR profile, PCWSTR exe,
+                                                   PCWSTR args, PCWSTR icon, PCWSTR id, PCWSTR shortcut,
+                                                   int closeToTray, Notify notify) {
+    if (FAILED(OleInitialize(nullptr)))
+        return 1;
+    h.spec = {exe, args, icon, id, shortcut};
+    h.notify = notify;
+    h.origin = origin;
+    h.profile = profile;
+    h.auth = L"Bearer " + std::wstring(token);
+    h.closeToTray = closeToTray != 0;
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetCurrentProcessExplicitAppUserModelID(id);
+    HINSTANCE mod = GetModuleHandleW(nullptr);
+    WNDCLASSEXW cls{sizeof(cls)};
+    cls.lpfnWndProc = proc;
+    cls.hInstance = mod;
+    cls.lpszClassName = L"InkHarbor.Desktop";
+    if (_wcsicmp(PathFindExtensionW(icon), L".ico") == 0)
+        h.icon = (HICON)LoadImageW(nullptr, icon, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    else
+        ExtractIconExW(icon, 0, &h.icon, nullptr, 1);
+    h.ownedIcon = h.icon != nullptr;
+    if (!h.icon)
+        h.icon = LoadIconW(nullptr, IDI_APPLICATION);
+    cls.hIcon = cls.hIconSm = h.icon;
+    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cls.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    RegisterClassExW(&cls);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    UINT dpi = GetDpiForSystem();
+    int width = std::min<LONG>(work.right - work.left, MulDiv(1180, dpi, 96)),
+        height = std::min<LONG>(work.bottom - work.top, MulDiv(815, dpi, 96));
+    HWND w = CreateWindowExW(WS_EX_APPWINDOW, cls.lpszClassName, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                             work.left + (work.right - work.left - width) / 2,
+                             work.top + (work.bottom - work.top - height) / 2, width, height, nullptr,
+                             nullptr, mod, nullptr);
+    if (w) {
+        h.window = w;
+        target.store(w);
+        h.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        auto registered = registerShell(w, h.spec);
+        status = (registered.shortcut ? 2 : 0) | (registered.tasks ? 4 : 0);
+        tray(true);
+        ShowWindow(w, SW_SHOWNORMAL);
+        UpdateWindow(w);
+        notify(Window);
+        SetTimer(w, startupTimer, 45000, nullptr);
+        if (FAILED(startView()))
+            failed();
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    } else
+        h.result = 1;
+    if (h.ownedIcon)
+        DestroyIcon(h.icon);
+    status = 0;
+    h.auth.clear();
+    OleUninitialize();
+    return h.result;
+}

@@ -1,5 +1,6 @@
 .gitattributes
 .gitignore
+DESKTOP.md
 DSH_SESSION_MATRIX.md
 PUBLISH_FILES.txt
 README.md
@@ -8,6 +9,11 @@ VERIFICATION.md
 app_version.py
 attachments.py
 cli_control.py
+desktop/brand.rc
+desktop/host.cpp
+desktop/shell.cpp
+desktop/shell.h
+desktop_host.py
 engine.py
 folders.py
 inkharbor.py
@@ -18,11 +24,14 @@ packaging/inkharbor.ico
 packaging/notices/CPython-and-bundled-libraries.txt
 packaging/notices/DeepSeek-Harness-MIT.txt
 packaging/notices/KaTeX-fonts-OFL.txt
+packaging/notices/Microsoft-WebView2-SDK-LICENSE.txt
+packaging/notices/Microsoft-WebView2-SDK-NOTICE.txt
 packaging/notices/PyInstaller-license-and-bootloader-exception.txt
 packaging/notices/npm-rehype-katex.txt
 references.py
 routes.py
 scripts/audit-release.py
+scripts/build-desktop.ps1
 scripts/build-windows.ps1
 scripts/build.mjs
 scripts/host_preflight.py
@@ -37,6 +46,7 @@ store.py
 tests/offline_lab.py
 tests/test_attachments.py
 tests/test_browser.py
+tests/test_desktop.py
 tests/test_dsh_browser.py
 tests/test_dsh_sessions.py
 tests/test_engine.py
@@ -57,6 +67,7 @@ tests/test_slash_browser.py
 tests/test_updater.py
 ui/app.jsx
 ui/attachments.js
+ui/desktop-sidebar.css
 ui/dsh/ChatView.module.css
 ui/dsh/Conversation.jsx
 ui/dsh/ConversationRoot.module.css

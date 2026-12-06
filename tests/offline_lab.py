@@ -412,7 +412,7 @@ class Lab:
             [str(self.exe)]
             if self.exe
             else [sys.executable, str(ROOT / "inkharbor.py")]
-        ) + ["--no-browser", "--data-dir", str(self.base_data)]
+        ) + [*getattr(self, "launch_flags", ("--no-browser",)), "--data-dir", str(self.base_data)]
         self.proc = subprocess.Popen(
             args,
             env=self.env,

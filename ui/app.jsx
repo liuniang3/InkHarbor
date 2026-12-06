@@ -60,6 +60,7 @@ import "./dsh/corner-shape.css";
 import "./dsh/scrollbar.css";
 import "./style.css";
 import "./dsh/adapter.css";
+import "./desktop-sidebar.css";
 const readSession = (key, fallback) => {
   try { return JSON.parse(sessionStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 };
@@ -72,15 +73,21 @@ if (hash.has("key")) {
 }
 const token = sessionStorage.getItem("inkharbor-access") || "";
 async function api(path, method = "GET", data, signal) {
-  const r = await fetch("/api/" + path, {
+  const request = () => fetch("/api/" + path, {
     method,
     headers: {
-      Authorization: "Bearer " + token,
+      ...(token ? { Authorization: "Bearer " + token } : {}),
       ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
     },
     body: data === undefined ? undefined : JSON.stringify(data),
     signal,
   });
+  let r;
+  try { r = await request(); } catch (e) {
+    if (method !== "GET" || signal?.aborted) throw e;
+    // Retry only an idempotent read on a transient loopback socket failure.
+    await new Promise(resolve => setTimeout(resolve, 200)); r = await request();
+  }
   let j;
   try {
     j = await r.json();
@@ -334,6 +341,10 @@ function App() {
     [checking, CK] = useState(false),
     [release, setRelease] = useState(null),
     [updateBusy, setUpdateBusy] = useState(""),
+    [desktopPrefs, setDesktopPrefs] = useState(null),
+    [desktopSaving, setDesktopSaving] = useState(false),
+    [noticeText, setNoticeText] = useState(""),
+    [updateFocus, setUpdateFocus] = useState(0),
     [updateNote, setUpdateNote] = useState(""),
     [updating, setUpdating] = useState(false),
     [rename, RN] = useState(""),
@@ -630,6 +641,33 @@ function App() {
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
   });
+  // Commands are an enum from the local native shell, never text for Claude.
+  const desktopHandler = useRef(null), updateSection = useRef(null);
+  desktopHandler.current = cmd => {
+    if (requestedApproval || picking || updating || ["fullAccess", "confirmUpdate"].includes(modal)) return;
+    if (cmd === "quit") { M("quit"); return; }
+    if (cmd === "settings" || cmd === "updates") { M("setup"); MB(false); if (cmd === "updates") setUpdateFocus(v => v + 1); return; }
+    if (busy.current) return;
+    if (cmd === "project") { openProjects(); return; }
+    if (cmd === "new") { M(""); newChatIn(thisProject?.listed === 0 ? null : project); return; }
+    if (cmd === "search") { M(""); setSideCollapsed(false); MB(matchMedia("(max-width: 720px)").matches); requestAnimationFrame(() => searchInput.current?.focus()); }
+  };
+  useEffect(() => {
+    const host = window.chrome?.webview;
+    if (!health?.desktop || !sidebar || !host) return;
+    const receive = e => desktopHandler.current(e.data);
+    host.addEventListener("message", receive); host.postMessage("ready");
+    return () => host.removeEventListener("message", receive);
+  }, [health?.desktop, !!sidebar]);
+  useEffect(() => { if (updateFocus && updateSection.current) {
+    updateSection.current.scrollIntoView({ block: "nearest" }); updateSection.current.querySelector("button")?.focus();
+  } }, [updateFocus]);
+  useEffect(() => {
+    if (!health?.desktop || modal !== "setup") return;
+    let alive = true;
+    api("desktop/preferences").then(p => { if (alive) setDesktopPrefs(p); }).catch(e => { if (alive) notify(e.message); });
+    return () => { alive = false; };
+  }, [health?.desktop, modal]);
   function focusComposerSoon(target = input) {
     const epoch = navEpoch.current;
     requestAnimationFrame(() => {
@@ -1140,7 +1178,7 @@ function App() {
           onClick={() => MB(false)}
         />
       )}
-      <aside className={cx("side", sidebarCss.root, mobile && "show")}>
+      <aside aria-label="工作台侧栏" className={cx("side inkSidebar", sidebarCss.root, mobile && "show")}>
         <div className="brand">
           <Mark />
           <div>
@@ -1148,6 +1186,7 @@ function App() {
             <small>本地 CLI 工作台</small>
           </div>
         </div>
+        <nav className="inkPrimary" aria-label="工作台导航">
         <button
           className={cx("newchat", sidebarCss.newSession)}
           disabled={posting || !sidebar}
@@ -1155,18 +1194,18 @@ function App() {
           onClick={() => newChatIn(thisProject?.listed === 0 ? null : project)}
         >
           <span>
-            <Plus size={18} />
+            <PenLine size={16} />
             新建对话
           </span>
-          <PenLine size={14} />
+          <kbd aria-hidden="true">Ctrl Alt N</kbd>
         </button>
+        <button className="inkNavItem" title="选择项目文件夹" aria-label="选择项目文件夹" onClick={openProjects} disabled={posting || !sidebar}><FolderPlus size={16}/>添加项目文件夹</button>
+        <button className="inkNavItem" aria-label="仅查看归档会话" aria-pressed={listView.archive === "only"} disabled={!sidebar} onClick={() => updateListView("archive", listView.archive === "only" ? "hide" : "only")}><Archive size={16}/>已归档</button>
+        </nav>
         <div className="sideTools">
           <div className={cx(toolbarCss.sectionHeader, "dshToolbar")}>
-            <span className={toolbarCss.sectionLabel}>会话</span>
+            <span className={toolbarCss.sectionLabel}>{listView.archive === "only" ? "归档会话" : "会话"}</span>
             <div className="sideCommands">
-            <button className="sideAddProject" title="选择项目文件夹" aria-label="选择项目文件夹" type="button" onClick={openProjects} disabled={posting || !sidebar}>
-              <FolderPlus size={16} aria-hidden="true" />
-            </button>
             <button className="sideAddProject sideOpenLink" title="打开墨港链接 · Alt+L" aria-label="打开墨港链接" type="button" onClick={openLinkDialog} disabled={posting || !sidebar}>
               <Link2 size={15} aria-hidden="true" />
             </button>
@@ -1184,6 +1223,7 @@ function App() {
               onChange={(e) => Q(e.target.value)}
               aria-label="搜索对话"
             />
+            {!query && <kbd aria-hidden="true">Ctrl K</kbd>}
             {query && <button type="button" className="searchClear" aria-label="清空搜索" onClick={() => { Q(""); searchInput.current?.focus(); }}><X size={13} /></button>}
           </div>
         </div>
@@ -1630,7 +1670,17 @@ function App() {
               ))}
             </select>
           </label>
-          <section className="updateBox" aria-label="软件更新">
+          {health?.desktop && <section className="desktopSettings" aria-label="桌面窗口">
+            <label className="checkrow"><span><b>关闭窗口时驻留通知区</b><small>最小化保留任务栏按钮；关窗驻留不会中断生成。</small></span>
+              <input type="checkbox" aria-label="关闭窗口时驻留通知区" checked={desktopPrefs?.closeToTray ?? true} disabled={!desktopPrefs || desktopSaving} onChange={async e => {
+                setDesktopSaving(true);
+                try { setDesktopPrefs(await api("desktop/preferences", "PATCH", {closeToTray:e.target.checked})); }
+                catch (err) { notify(err.message); } finally { setDesktopSaving(false); }
+              }}/></label>
+            <small>{desktopPrefs && !desktopPrefs.tray ? "通知区图标不可用，关闭窗口将改为询问退出。" : "单击通知区墨港图标恢复；右键可新建、搜索、设置或退出。"}</small>
+            <small>{desktopPrefs && !desktopPrefs.tasks ? "系统未启用任务栏快捷任务，仍可使用通知区菜单。" : "右键任务栏中的墨港图标可固定应用或使用快捷任务。"}</small>
+          </section>}
+          <section ref={updateSection} className="updateBox" aria-label="软件更新">
             <div className="updateRow"><div><b>软件更新</b><small>当前 v{health?.appVersion || "…"} · Windows 稳定版</small></div><button className="quiet" disabled={!!updateBusy} onClick={checkRelease}><RefreshCw size={14} className={updateBusy === "check" ? "spin" : ""}/>{updateBusy === "check" ? "正在检查" : "检查更新"}</button></div>
             <p>从公开的 GitHub 发布下载并验证签名，不需要 GitHub 登录、GitHub CLI 或模型 Key。网络不通时可手动下载便携包。</p>
             <p><a className="localnotice" href="https://github.com/liuniang3/InkHarbor/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
@@ -1677,18 +1727,16 @@ function App() {
           <details>
             <summary>支持的材料与隐私</summary>
             <p>
-              纯文本 TXT、MD、CSV、TSV、JSON、LOG；每次最多 4 份，合计 96
-              KiB。文件内容随你发送的消息进入 CLI。不要添加密钥或机密材料。
+              图片、PDF 和文件可拖入或粘贴；最多 4 份，单份 5 MiB、合计 12 MiB。附件仅在你输入并发送消息后随本轮进入 CLI。不要添加密钥或机密材料。
             </p>
             <p>
-              普通对话不开放文件工具；选择项目后仅开放 Claude Code
-              的读取与查找工具，不提供终端、修改文件或
-              MCP。历史保存在本机；删除工作台记录不会删除 Claude Code
+              默认只读：普通对话不开放文件工具，项目仅开放读取和查找。选择其他原生权限档位可能允许写入或执行命令，请核对输入框下方的权限设置。历史保存在本机；删除工作台记录不会删除 Claude Code
               自己的会话文件。工作台不保存供应商密钥，也不会替你切换账号。
             </p>
             <a
               className="localnotice"
               href="/notices.txt"
+              onClick={async e => { if (!health?.desktop) return; e.preventDefault(); try { const res = await fetch("/notices.txt"); if (!res.ok) throw Error(); setNoticeText(await res.text()); M("notices"); } catch { notify("无法读取本地许可证。"); } }}
               target="_blank"
               rel="noreferrer noopener"
             >
@@ -1763,10 +1811,11 @@ function App() {
           setSidebar(await api("sidebar"));
         })}>确认删除</button></div>
       </Modal>}
+      {modal === "notices" && <Modal title="开源组件与许可证" close={() => M("setup")}><pre className="inkNotices">{noticeText}</pre></Modal>}
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
-            这会关闭本机服务，保留对话。下次双击 InkHarbor 即可重新打开。
+            {health?.busy ? "有回答正在生成。请取消退出，回到会话停止生成后再退出；也可以将窗口留在通知区。" : "这会关闭本机服务，保留对话。下次双击 InkHarbor 即可重新打开。"}
           </p>
           <div className="modalactions">
             <button className="quiet" onClick={() => M("")}>
@@ -1774,6 +1823,7 @@ function App() {
             </button>
             <button
               className="primary"
+              disabled={!!health?.busy}
               onClick={() =>
                 action(async () => {
                   await api("quit", "POST", {});

@@ -1,0 +1,17 @@
+#pragma once
+#include <windows.h>
+#include <string>
+
+namespace ink {
+enum Action : int { Open = 1, New, Project, Search, Settings, Updates, Quit, End, ToTray, ToExit };
+enum Event : int { Window = 1, Ready, TryExit };
+struct ShellSpec {
+    std::wstring exe, args, icon, id, shortcut;
+};
+struct ShellStatus {
+    bool shortcut = false, tasks = false;
+};
+ShellStatus registerShell(HWND window, const ShellSpec &spec);
+const wchar_t *actionName(int id);
+HMENU trayMenu();
+} // namespace ink

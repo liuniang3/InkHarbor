@@ -1,0 +1,344 @@
+"""Exercise a real Win32 window/WebView2 on an isolated profile, no provider credentials."""
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError
+
+import pytest
+from offline_lab import Lab, ROOT
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows shell integration")
+
+
+def until(fn, seconds=18):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = fn()
+        if value:
+            return value
+        time.sleep(0.08)
+    raise AssertionError("Timed out waiting for desktop state")
+
+
+class DesktopLab(Lab):
+    launch_flags = ()
+
+    def start(self):
+        for folder in ("Desktop", "Documents", "Downloads"):
+            (self.home / folder).mkdir(parents=True, exist_ok=True)
+        # Let COM resolve its standard shell folders inside the disposable profile.
+        appdata = self.home / "AppData" / "Roaming"
+        self.env["APPDATA"] = str(appdata)
+        self.env["LOCALAPPDATA"] = str(self.home / "AppData" / "Local")
+        for sub in (
+            "Recent/CustomDestinations",
+            "Recent/AutomaticDestinations",
+            "Start Menu/Programs",
+        ):
+            (appdata / "Microsoft" / "Windows" / sub).mkdir(parents=True, exist_ok=True)
+        Path(self.env["LOCALAPPDATA"]).mkdir(parents=True, exist_ok=True)
+        super().start()
+
+    def second(self, action):
+        cmd = (
+            [str(self.exe)]
+            if self.exe
+            else [sys.executable, str(ROOT / "inkharbor.py")]
+        )
+        return subprocess.run(
+            [*cmd, "--data-dir", str(self.data), "--action", action],
+            env=self.env,
+            cwd=self.root,
+            timeout=25,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).returncode
+
+    def window(self):
+        import win32gui as g, win32process as proc
+
+        pid = json.loads((self.data / "instance.json").read_text())["pid"]
+
+        def find():
+            found = []
+            g.EnumWindows(
+                lambda w, _: (
+                    found.append(w)
+                    if g.GetClassName(w) == "InkHarbor.Desktop"
+                    and proc.GetWindowThreadProcessId(w)[1] == pid
+                    else None
+                ),
+                None,
+            )
+            return found[0] if found else None
+
+        return until(find)
+
+
+@pytest.fixture
+def desktop(tmp_path):
+    lab = DesktopLab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
+    try:
+        yield lab
+    finally:
+        lab.close()
+
+
+def control(app, kind, name, seconds=10):
+    el = app.child_window(title=name, control_type=kind)
+    return el.wait("exists visible", timeout=seconds)
+
+
+def tray_labels(w):
+    import win32gui as g, win32con as c, win32process
+
+    u = ctypes.windll.user32
+    # Ask the real window to perform the Explorer context-menu callback; inspect
+    # the actual native popup HWND and HMENU, then dismiss only that popup.
+    g.PostMessage(w, c.WM_APP + 42, (110 << 16) | 110, c.WM_CONTEXTMENU)
+    thread = win32process.GetWindowThreadProcessId(w)[0]
+
+    def popup():
+        found = []
+        g.EnumThreadWindows(
+            thread,
+            lambda h, _: found.append(h) if g.GetClassName(h) == "#32768" else None,
+            None,
+        )
+        return found[0] if found else None
+
+    m = until(popup)
+    handle = g.SendMessage(m, 0x01E1, 0, 0)  # MN_GETHMENU
+    labels = []
+    for i in range(g.GetMenuItemCount(handle)):
+        text = ctypes.create_unicode_buffer(100)
+        u.GetMenuStringW(ctypes.c_void_p(handle), i, text, len(text), c.MF_BYPOSITION)
+        if text.value:
+            labels.append(text.value)
+    g.PostMessage(m, c.WM_KEYDOWN, c.VK_ESCAPE, 0)
+    until(lambda: not g.IsWindow(m))
+    return labels
+
+
+def test_desktop_window_shell_and_real_session(desktop, tmp_path):
+    import win32gui as g, win32con as c, win32process
+    from win32com.shell import shell
+    from win32com.propsys import propsys, pscon
+    import pythoncom, psutil
+    from pywinauto import Desktop as UI
+
+    lab = desktop
+    w = lab.window()
+    app = UI(backend="uia").window(handle=w)
+    prefs = lambda: lab.api("desktop/preferences")
+    state = until(lambda: (s if (s := prefs())["ready"] else None))
+    assert all(state[k] for k in ("closeToTray", "tray", "shortcut", "tasks"))
+    assert (
+        g.IsWindowVisible(w) and g.GetWindowLong(w, c.GWL_EXSTYLE) & c.WS_EX_APPWINDOW
+    )
+    window_pid = win32process.GetWindowThreadProcessId(w)[1]
+    link = pythoncom.CoCreateInstance(
+        shell.CLSID_ShellLink,
+        None,
+        pythoncom.CLSCTX_INPROC_SERVER,
+        shell.IID_IShellLink,
+    )
+    link.QueryInterface(pythoncom.IID_IPersistFile).Load(
+        str(lab.data / "墨港 InkHarbor.lnk")
+    )
+    assert Path(link.GetPath(0)[0]).name.lower() == (
+        "inkharbor.exe" if lab.exe else "pythonw.exe"
+    )
+    assert str(lab.data) in link.GetArguments() and "#key=" not in link.GetArguments()
+    aid = (
+        link.QueryInterface(propsys.IID_IPropertyStore)
+        .GetValue(pscon.PKEY_AppUserModel_ID)
+        .GetValue()
+    )
+    assert aid.startswith("InkHarbor.Desktop.")
+    assert (
+        propsys.SHGetPropertyStoreForWindow(w, propsys.IID_IPropertyStore)
+        .GetValue(pscon.PKEY_AppUserModel_ID)
+        .GetValue()
+        == aid
+    )
+    indirect = (
+        propsys.SHGetPropertyStoreForWindow(w, propsys.IID_IPropertyStore)
+        .GetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource)
+        .GetValue()
+    )
+    pretty = ctypes.create_unicode_buffer(256)
+    assert (
+        ctypes.windll.shlwapi.SHLoadIndirectString(indirect, pretty, 256, None) == 0
+        and pretty.value == "墨港 InkHarbor"
+    )
+    taskfiles = list(
+        (lab.home / "AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations").glob(
+            "*.customDestinations-ms"
+        )
+    )
+    tasks = b"".join(f.read_bytes() for f in taskfiles)
+    for cmd in ("new", "project", "search", "settings", "updates"):
+        assert ("--action " + cmd).encode("utf-16le") in tasks
+    assert lab.key.encode("utf-16le") not in tasks
+    processes = [
+        psutil.Process(window_pid),
+        *psutil.Process(window_pid).children(recursive=True),
+    ]
+    assert any(p.name().lower() == "msedgewebview2.exe" for p in processes)
+    assert all(
+        lab.key not in " ".join(p.cmdline()) for p in processes if p.is_running()
+    )
+    assert tray_labels(w) == [
+        "打开墨港",
+        "新建对话",
+        "添加项目文件夹…",
+        "搜索会话",
+        "连接与设置",
+        "软件更新",
+        "退出墨港…",
+    ]
+    box = control(app, "Edit", "消息")
+    box.set_edit_text("未发送的桌面草稿")
+    g.PostMessage(w, c.WM_CLOSE, 0, 0)
+    until(lambda: not g.IsWindowVisible(w))
+    assert lab.api("health")["desktop"] and lab.second("open") == 0
+    until(lambda: g.IsWindowVisible(w))
+    assert lab.window() == w
+    assert control(app, "Edit", "消息").get_value() == "未发送的桌面草稿"
+    g.ShowWindow(w, c.SW_MINIMIZE)
+    until(lambda: g.IsIconic(w))
+    assert g.IsWindowVisible(w)
+    g.PostMessage(w, c.WM_APP + 42, 0, 0x400)  # NIN_SELECT
+    until(lambda: g.IsWindowVisible(w) and not g.IsIconic(w))
+    assert lab.second("updates") == 0
+    check = control(app, "Button", "检查更新")
+    until(check.has_keyboard_focus)
+    control(app, "CheckBox", "关闭窗口时驻留通知区").toggle()
+    until(lambda: not prefs()["closeToTray"])
+    control(app, "Button", "关闭弹窗").invoke()
+    g.PostMessage(w, c.WM_CLOSE, 0, 0)
+    control(app, "Button", "取消").invoke()
+    assert lab.second("search") == 0
+    search = control(app, "Edit", "搜索对话")
+    until(search.has_keyboard_focus)
+    assert lab.second("project") == 0
+    control(app, "Button", "关闭弹窗").invoke()
+    assert lab.second("new") == 0
+    box = control(app, "Edit", "消息")
+    until(box.has_keyboard_focus)
+    # UIA ValuePattern does not dispatch DOM input events on every runtime: use real keystrokes.
+    box.type_keys("^aPINE-27", with_spaces=True)
+    control(app, "Button", "发送").invoke()
+    control(app, "Text", "收到。这里是本机验收回复，不消耗线上额度。", 30)
+    until(lambda: not lab.api("health")["busy"])
+    app.child_window(title="停止", control_type="Button").wait_not(
+        "visible", timeout=10
+    )
+    control(app, "Edit", "消息").type_keys("RECALL_MARKER{ENTER}", with_spaces=True)
+    control(app, "Text", "记得：PINE-27。", 30)
+    assert lab.mock.calls[-1]["prior_marker"]
+    with pytest.raises(HTTPError) as err:
+        lab.api("desktop/activate", "POST", {"action": "not-a-command"})
+    assert err.value.code == 400
+    with pytest.raises(HTTPError) as err:
+        lab.api("desktop/preferences", "PATCH", {"closeToTray": "true"})
+    assert err.value.code == 400
+    g.PostMessage(w, c.WM_CLOSE, 0, 0)
+    control(app, "Button", "确认退出").invoke()
+    assert lab.proc.wait(timeout=20) == 0 and not (lab.data / "instance.json").exists()
+    lab.start()
+    until(lambda: prefs()["ready"])
+    assert prefs()["closeToTray"] is False and len(lab.api("chats")["chats"]) == 1
+
+
+def file_dialog(lab, title=None):
+    import win32gui as g, win32process
+    import psutil
+    from pywinauto import Desktop as UI
+
+    def find():
+        p = psutil.Process(lab.proc.pid)
+        pids = {p.pid, *(q.pid for q in p.children(recursive=True))}
+        found = []
+        g.EnumWindows(
+            lambda w, _: (
+                found.append(w)
+                if g.IsWindowVisible(w)
+                and g.GetClassName(w) == "#32770"
+                and win32process.GetWindowThreadProcessId(w)[1] in pids
+                and (not title or g.GetWindowText(w) == title)
+                else None
+            ),
+            None,
+        )
+        if found:
+            return UI(backend="win32").window(handle=found[0])
+
+    return until(find)
+
+
+def complete_file_dialog(dialog, path):
+    import win32gui, win32con
+
+    from pywinauto import Desktop as UI
+
+    if win32gui.GetWindowText(dialog.handle) == "导出会话为 Markdown":
+        root = UI(backend="uia").window(handle=dialog.handle)
+        edit = root.child_window(auto_id="FileNameControlHost",control_type="ComboBox").child_window(control_type="Edit")
+    else:
+        edit = dialog.child_window(class_name="ComboBox",control_id=1148).child_window(class_name="Edit")
+    edit.set_edit_text(str(path))
+    win32gui.PostMessage(dialog.handle, win32con.WM_COMMAND, 1, 0)
+
+
+def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
+    import threading
+    import win32gui as g, win32con as c
+    from pywinauto import Desktop as UI
+    from concurrent.futures import ThreadPoolExecutor
+
+    lab = desktop
+    w = lab.window()
+    app = UI(backend="uia").window(handle=w)
+    until(lambda: lab.api("desktop/preferences")["ready"])
+    sample = tmp_path / "桌面附件.txt"
+    sample.write_text("南山样本", "utf8")
+    with ThreadPoolExecutor(1) as workers:
+        invoke = workers.submit(control(app, "Button", "添加材料").invoke)
+        complete_file_dialog(file_dialog(lab), sample)
+        invoke.result(timeout=8)
+        control(app, "Button", "移除 桌面附件.txt")
+        control(app, "Edit", "消息").type_keys("FILE_MARKER")
+        control(app, "Button", "发送").invoke()
+        control(app, "Text", "材料摘要：南山样本。", 30)
+        control(app, "Button", "对话选项").click_input()
+        export = control(app, "MenuItem", "导出 Markdown")
+        invoke = workers.submit(export.click_input)
+        out = tmp_path / "导出 样本.md"
+        complete_file_dialog(file_dialog(lab, "导出会话为 Markdown"), out)
+        invoke.result(timeout=8)
+        until(
+            lambda: out.is_file()
+            and "材料摘要：南山样本。" in out.read_text("utf-8-sig")
+        )
+    gate = lab.mock.markdown_continue = threading.Event()
+    try:
+        control(app, "Edit", "消息").type_keys("MARKDOWN_STREAM_QA")
+        control(app, "Button", "发送").invoke()
+        until(lambda: lab.api("health")["busy"])
+        g.PostMessage(w, c.WM_CLOSE, 0, 0)
+        until(lambda: not g.IsWindowVisible(w))
+        with pytest.raises(HTTPError) as blocked:
+            lab.api("quit", "POST", {})
+        assert blocked.value.code == 409 and lab.api("health")["busy"]
+        gate.set()
+        until(lambda: not lab.api("health")["busy"], 30)
+        assert not g.IsWindowVisible(w) and lab.second("open") == 0
+        control(app, "Text", "排版完成。", 20)
+    finally:
+        gate.set()

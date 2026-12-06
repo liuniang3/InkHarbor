@@ -96,6 +96,8 @@ def asset_audit(d):
     actual_web = {n.replace("\\", "/") for n in car.toc if n.startswith(("web\\", "web/"))}
     if actual_web != expected_web:
         fail("Packed web assets differ from the publication allowlist.")
+    if "InkHarborNative.dll" not in car.toc or not car.extract("InkHarborNative.dll").startswith(b"MZ"):
+        fail("Signed executable is missing the native desktop host.")
     for name in car.toc:
         if name == "PYZ.pyz":
             continue

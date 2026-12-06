@@ -52,3 +52,7 @@
 - 参考 [DSH Web 的 MarkdownText](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/client/ui-primitives/src/client/markdown/MarkdownText.tsx)：生成中不排版公式，结束后使用带数学扩展的语法；借用其 MIT 的反斜杠分隔符及单行展示公式 tokenizer。墨港保留 `react-markdown`、GFM、原始 HTML 和图片过滤、已核实文件动作、内部链接，不移植 DSH 自有的增量 AST renderer，也不改 CLI 输入或历史内容。
 - `tests/test_markdown_browser.py` 在源码版和 Windows EXE 验证 Markdown、行内和块级公式、公式围栏、MathML、转义、金额和普通代码、无效及未闭合表达式、窄屏滚动、无 CDN 请求、刷新历史、内部定位和原文复制/导出；另用隔离的原版 Claude Code 和 loopback SSE 验证流式快照转入公式排版。
 - KaTeX 禁用信任命令，所有公式字体都只由本机提供。构建白名单核对字体路径并带上 SIL OFL 字体许可，打包和发布审计拒绝多余的 Web 文件。测试不使用真实供应商或 Key。
+
+## v1.8.0 桌面窗口
+
+见 [桌面说明](DESKTOP.md)。Windows 测试检查真实 WebView2 窗口、任务栏窗口与快捷方式 AppID 一致、Relaunch 资源可解析、实际 Jump List 内容、原生托盘菜单、已有进程激活和草稿不丢、持久化关窗策略；通过已安装的原版 CLI 对本机夹具执行发送/续聊及附件，验证有生成时保护退出、隐藏窗口后生成完成，原生另存为的 Markdown 与回复一致。桌面化不替换 DSH 会话与公式回归。

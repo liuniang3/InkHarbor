@@ -1,5 +1,5 @@
 # Build on 64-bit Windows with Python 3.12+ and PyInstaller 6.x installed.
-param([string]$Python='python', [string]$OutputDirectory=(Join-Path $PSScriptRoot '..\dist'), [string]$BuildDirectory=(Join-Path $PSScriptRoot '..\.build'))
+param([string]$Python='python', [string]$SdkPackage, [string]$OutputDirectory=(Join-Path $PSScriptRoot '..\dist'), [string]$BuildDirectory=(Join-Path $PSScriptRoot '..\.build'))
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $dist=[IO.Path]::GetFullPath($OutputDirectory);$work=[IO.Path]::GetFullPath($BuildDirectory)
@@ -10,6 +10,8 @@ try {
   if (!$actualWeb -or (Compare-Object $expectedWeb $actualWeb -CaseSensitive)) {
     throw 'Packaged web assets differ from PUBLISH_FILES.txt. Build in a clean tree.'
   }
-  & $Python -m PyInstaller --noconfirm --onefile --windowed --name InkHarbor --icon (Join-Path $root 'packaging/inkharbor.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work inkharbor.py
+  $native=Join-Path $work "native"
+  & (Join-Path $PSScriptRoot "build-desktop.ps1") -OutputDirectory $native -SdkPackage $SdkPackage
+  & $Python -m PyInstaller --noupx --resource "$(Join-Path $native 'InkHarborNative.dll'),6,7,0" --add-binary "$(Join-Path $native 'InkHarborNative.dll');." --noconfirm --onefile --windowed --name InkHarbor --icon (Join-Path $root 'packaging/inkharbor.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work inkharbor.py
   if($LASTEXITCODE -ne 0){throw 'Windows package failed'}
 } finally {Pop-Location}

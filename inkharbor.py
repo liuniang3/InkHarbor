@@ -1,10 +1,11 @@
-"""InkHarbor windowless local launcher + authenticated loopback web server."""
+"""InkHarbor desktop launcher + authenticated loopback web server."""
 
-import argparse, errno, hmac, json, mimetypes, os, re, secrets, sys, threading, time, webbrowser
+import argparse, errno, hmac, json, mimetypes, os, re, secrets, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from engine import Problem, WIN, open_switch
+from desktop_host import ACTIONS, Desktop, activate_existing
 from service import Desk
 from attachments import MAX_TURN_BODY
 from update_install import Updater, acknowledge, finish_update, status_file
@@ -17,6 +18,7 @@ KATEX_FONT = re.compile(r"/fonts/KaTeX_[A-Za-z0-9]+-[A-Za-z]+\.woff2")
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+    request_queue_size = 64  # The initial view fetches layout, preferences and health concurrently.
 
     def handle_error(self, request, client_address):
         pass  # Never dump a prompt, key, or token to a log.
@@ -102,8 +104,17 @@ class Handler(BaseHTTPRequestHandler):
             d = self.server.desk
             if p == "/api/health" and method == "GET":
                 return self.reply(
-                    200, {**d.health(), "lastUpdate": status_file(d.root)}
+                    200, {**d.health(), "lastUpdate": status_file(d.root), "desktop": bool(getattr(self.server, "desktop", None))}
                 )
+            if p in ("/api/desktop/activate", "/api/desktop/preferences"):
+                desktop = getattr(self.server, "desktop", None)
+                if not desktop:
+                    raise Problem("当前实例没有桌面窗口。", 409)
+                if p.endswith("/activate") and method == "POST":
+                    desktop.activate(self.body())
+                    return self.reply(202, {"ok": True})
+                if p.endswith("/preferences") and method in ("GET", "PATCH"):
+                    return self.reply(200, desktop.settings(self.body() if method == "PATCH" else None))
             if p == "/api/updates/check" and method == "POST":
                 if self.body():
                     raise Problem("不接受自定义更新地址。")
@@ -302,10 +313,6 @@ def instance_lock(root):
     return f
 
 
-def url(info):
-    return f"http://127.0.0.1:{int(info['port'])}/#key={info['key']}"
-
-
 def default_data_root():
     base = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share")
     new, old = base / "InkHarbor", base / "PingDesk"
@@ -327,6 +334,7 @@ def native_notice(message, *, error=False):
 def main():
     parser = argparse.ArgumentParser(description="InkHarbor 本机 Claude 工作台")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--action", choices=ACTIONS, default="open", help="打开已有窗口或执行桌面快捷操作")
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--finish-update", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--update-receipt", help=argparse.SUPPRESS)
@@ -359,8 +367,9 @@ def main():
                     "请先在旧工作台中点击「连接与设置 → 退出工作台」，再打开墨港。已有历史不会改变。"
                 )
             return 1
-        if not args.no_browser:
-            webbrowser.open(url(info))
+        if not args.no_browser and WIN and not activate_existing(info, args.action):
+            native_notice("已有工作台没有可唤醒的桌面窗口。请先在旧版或无窗口实例中退出，再重新打开。")
+            return 1
         return
     try:
         marker.unlink(missing_ok=True)
@@ -370,15 +379,23 @@ def main():
         server.updater = Updater(root, launch_args)
         server.token = secrets.token_urlsafe(36)
         server.touched = time.monotonic()
-        info = {"port": server.server_port, "key": server.token, "app": "InkHarbor"}
+        desktop = None
+        if not args.no_browser:
+            if not WIN:
+                raise RuntimeError("桌面窗口需要 Windows；无窗口服务请使用 --no-browser。")
+            try:
+                desktop = Desktop(d, default_data_root().resolve(), args.action)
+            except OSError:
+                d.shutdown(); server.server_close(); d.store.db.close()
+                native_notice("无法加载桌面组件。便携版请重新下载；源码版请先运行 scripts/build-desktop.ps1。", error=True)
+                return 1
+        server.desktop = desktop
+        info = {"desktop": bool(desktop), "pid": os.getpid(), "port": server.server_port, "key": server.token, "app": "InkHarbor"}
         temp = root / "instance.tmp"
         temp.write_text(json.dumps(info), "ascii")
         if not WIN:
             os.chmod(temp, 0o600)
         temp.replace(marker)
-        acknowledge(args.update_receipt)
-        if not args.no_browser:
-            webbrowser.open(url(info))
 
         def idle():
             while not d.closing:
@@ -393,8 +410,25 @@ def main():
                 server.shutdown()
                 return
 
-        threading.Thread(target=idle, daemon=True).start()
         try:
+            if desktop:
+                def serve():
+                    try:
+                        server.serve_forever(0.15)
+                    finally:
+                        desktop.post(8)
+                http = threading.Thread(target=serve, name="InkHarbor-loopback", daemon=True)
+                http.start()
+                try:
+                    result = desktop.run(server, lambda: acknowledge(args.update_receipt))
+                finally:
+                    server.shutdown()
+                    http.join()
+                if result and not args.update_receipt:
+                    native_notice("桌面视图未能启动。请安装或修复 Microsoft Edge WebView2 Evergreen x64 运行时，并检查本机数据目录可写。不会自动打开浏览器。", error=True)
+                return result
+            acknowledge(args.update_receipt)
+            threading.Thread(target=idle, daemon=True).start()
             server.serve_forever(0.2)
         finally:
             d.shutdown()
