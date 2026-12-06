@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request, error
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+SKILL_MULTILINE_ARGUMENT = "ARG_VALUE_17 多行参数\n\n  保留这行的缩进。\n/clear 这一行是参数，不是第二条命令。"
+LITERAL_SKILL_DRAFT = "  /personal-skill-qa\nINK_LITERAL_SKILL_171\n\n  保留缩进与结尾。  \n"
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -76,11 +78,25 @@ class Mock(BaseHTTPRequestHandler):
             )
         project_tool = None
         marker = next((m for m in reversed(user) if "NATIVE_READ_TARGET=" in m), None)
-        tail = messages[-1]["content"] if messages else []
+        tail = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), [])
         permission_result = next((b for b in tail if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(tail, list) else None
         prior_input = user[-2] if permission_result and len(user) >= 2 else ""
         approval_marker = last if "PERMISSION_QA_" in last else prior_input if "PERMISSION_QA_" in prior_input else None
-        if approval_marker:
+        if "OUTPUT_SHELL_QA" in last or "OUTPUT_SHELL_QA" in prior_input:
+            if permission_result:
+                txt = "已生成 [工作成果](<qa artifact.txt>)；旧文件 [不打开](./preexisting.txt)。"
+            else:
+                project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Bash",
+                                "input": {"command": "printf 'output fixture' > './qa artifact.txt'"}}
+                txt = ""
+        elif "ATTACH_WIRE_QA" in last:
+            blocks = tail if isinstance(tail, list) else [{"type": "text", "text": tail}]
+            self.server.calls[-1]["attachment_types"] = [b["source"]["media_type"] for b in blocks if b.get("type") in ("image", "document")]
+            self.server.calls[-1]["attachment_text_exact"] = any(b.get("text") == "  ATTACH_WIRE_QA\n" for b in blocks)
+            self.server.calls[-1]["attachment_native_read"] = any("NATIVE-ONLY-ATTACH-FIXTURE" in b.get("text", "") for b in blocks)
+            self.server.calls[-1]["attachment_app_instruction"] = any("--- 材料" in b.get("text", "") for b in blocks)
+            txt = "已收到原生附件验收请求。"
+        elif approval_marker:
             import re
 
             target = re.search(r"PERMISSION_QA_(WRITE|READ|BASH)=([A-Za-z0-9_.-]+)", approval_marker)
@@ -101,7 +117,7 @@ class Mock(BaseHTTPRequestHandler):
             import re
 
             target = re.search(r"NATIVE_READ_TARGET=([A-Za-z0-9_.-]+)", marker)[1]
-            turn = messages[-1].get("content", []) if messages else []
+            turn = tail
             result = (
                 next(
                     (
@@ -129,17 +145,24 @@ class Mock(BaseHTTPRequestHandler):
         elif "INK_NATIVE_SKILL_QA" in last:
             self.server.calls[-1]["native_skill_expanded"] = "SKILL_BODY_QA" in last and "<command-name>" in last
             self.server.calls[-1]["skill_argument"] = "ARG_VALUE_17" in last
+            self.server.calls[-1]["skill_multiline_argument"] = any(
+                isinstance(b, dict) and SKILL_MULTILINE_ARGUMENT in b.get("text", "")
+                for b in tail
+            ) if isinstance(tail, list) else False
             self.server.calls[-1]["skill_shell_disabled"] = "shell command execution disabled" in last.lower()
             self.server.calls[-1]["unrelated_project_prompt"] = "UNRELATED_PROJECT_QA" in json.dumps(data, ensure_ascii=False)
             txt = "原生技能验收：" + ("已加载技能。" if self.server.calls[-1]["native_skill_expanded"] else "未加载技能。")
-        elif "COMPACT_FOCUS_QA" in last and "Detailed description of error" in last:
+        elif "Detailed description of error" in last:
             self.server.calls[-1]["native_summary"] = True
             txt = "<summary>COMPACT-SUMMARY-PINE-27</summary>"
         elif "CHECK_COMPACT_RESUME" in last:
             txt = "已接回压缩后的上下文。" if any("COMPACT-SUMMARY-PINE-27" in m for m in user[:-1]) else "未找到压缩摘要。"
+        elif "INK_LITERAL_SKILL_171" in last:
+            texts = [b.get("text", "") for b in tail if isinstance(b, dict)] if isinstance(tail, list) else [tail]
+            self.server.calls[-1]["literal_skill_exact"] = LITERAL_SKILL_DRAFT in texts
+            txt = "字面 Skill 验收：仅按原文发送。" if self.server.calls[-1]["literal_skill_exact"] else "字面正文发生变化。"
         elif "SLASH_LITERAL_QA" in last:
-            contents = messages[-1]["content"]
-            texts = [b.get("text", "") for b in contents if isinstance(b, dict)] if isinstance(contents, list) else [contents]
+            texts = [b.get("text", "") for b in tail if isinstance(b, dict)] if isinstance(tail, list) else [tail]
             txt = "收到字面斜杠。" if " /compact SLASH_LITERAL_QA" in texts else "字面斜杠已改变。"
         elif "RECALL_MARKER" in last:
             txt = (

@@ -280,8 +280,8 @@ def test_manual_copy_slow_navigation_and_pending_attachment(tmp_path):
                 }
                 return nativeFetch(...args);
               };
-              const read = File.prototype.arrayBuffer; File.prototype.arrayBuffer = async function() {
-                await new Promise(r => window.finishRead = r); return read.call(this);
+              const read = FileReader.prototype.readAsDataURL; FileReader.prototype.readAsDataURL = function(file) {
+                window.finishRead = () => read.call(this, file);
               };"""
             )
             pg.goto(lab.origin + "/#key=" + lab.key)
@@ -308,7 +308,7 @@ def test_manual_copy_slow_navigation_and_pending_attachment(tmp_path):
             expect(button("返回引用处")).to_have_count(0)
             button("普通笔记").click()
             expect(msg).to_have_value(link)
-            pg.get_by_label("选择文本材料").set_input_files(
+            pg.get_by_label("选择图片或文件").set_input_files(
                 {
                     "name": "资料.md",
                     "mimeType": "text/plain",

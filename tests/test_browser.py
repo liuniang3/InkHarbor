@@ -78,7 +78,7 @@ def test_browser_workflows(tmp_path):
             pg.get_by_role("textbox", name="搜索对话").fill("别的词")
             expect(pg.get_by_text("没有匹配的对话")).to_be_visible()
             pg.get_by_role("textbox", name="搜索对话").fill("")
-            pg.get_by_label("选择文本材料").set_input_files(
+            pg.get_by_label("选择图片或文件").set_input_files(
                 {
                     "name": "资料.md",
                     "mimeType": "text/markdown",

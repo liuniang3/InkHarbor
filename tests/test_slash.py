@@ -101,15 +101,23 @@ def test_native_context_compaction_resume_and_literal_wire(lab):
     # Resume immediately after a persisted slash command: CLI text stdin can
     # otherwise combine pending local-command output with the next slash.
     assert send("/context")["state"] == "done"
+    assert "已接回压缩后的上下文" in send("CHECK_COMPACT_RESUME")["text"]
     for _ in range(2):
+        calls = len(lab.mock.calls)
         short = send("/compact")
-        assert short["state"] == "error" and "上下文太短" in short["note"]
-    assert len(lab.mock.calls) == before + 1
+        # The minimum compactable context is a native CLI decision, and changed
+        # across releases. Either require the refusal or a genuine native summary.
+        if short["state"] == "done":
+            assert "已压缩当前会话" in short["text"]
+            assert len(lab.mock.calls) == calls + 1 and lab.mock.calls[-1]["native_summary"]
+        else:
+            assert short["state"] == "error" and "上下文太短" in short["note"]
+            assert len(lab.mock.calls) == calls
     after = lab.api(chat)["messages"]
     assert after[:len(original)] == original and lab.api(chat + "/identity") == identity
     for row in after[len(original) + 1::2]:
-        assert row["meta"]["slash"] in {"context", "compact"} and not row["canFork"]
-    assert "已接回压缩后的上下文" in send("CHECK_COMPACT_RESUME")["text"]
+        if "slash" in row["meta"]:
+            assert row["meta"]["slash"] in {"context", "compact"} and not row["canFork"]
     assert "收到字面斜杠" in send(" /compact SLASH_LITERAL_QA")["text"]
     assert send("/usr/share/example.md\n这是一条普通消息")["state"] == "done"
 

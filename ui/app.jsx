@@ -19,6 +19,8 @@ import {
   Download,
   Feather,
   FileText,
+  Image as ImageIcon,
+  ClipboardPaste,
   FolderOpen,
   FolderPlus,
   Layers,
@@ -45,6 +47,8 @@ import {
 import { WorkspaceSidebar, sidebarKey, DEFAULT_VIEW } from "./sidebar.jsx";
 import { captureMenu, PopupMenu, sessionMenu, projectMenu, viewMenu } from "./dsh/SessionMenu.jsx";
 import { SessionTabs, Transcript, SessionDetails } from "./dsh/Conversation.jsx";
+import { accessOptions, accessName } from "./permissions.js";
+import { attachmentLimitLabel, clipboardFiles, isImage, MAX_TOTAL, readFiles } from "./attachments.js";
 import { useSlashMenu } from "./dsh/SlashMenu.jsx";
 import sidebarCss from "./dsh/SidebarRoot.module.css";
 import headerCss from "./dsh/HeaderLeadingControls.module.css";
@@ -123,7 +127,6 @@ const effortNames = {
   xhigh: "超高",
   max: "最高",
 };
-const accessNames = { read: "只读", manual: "手动审批", full: "完全访问" };
 const modelNames = {
   default: "跟随 CLI",
   sonnet: "Sonnet",
@@ -311,7 +314,7 @@ function App() {
     [picking, PK] = useState(false),
     [cid, C] = useState(null),
     [detail, D] = useState(null),
-    [drafts, W] = useState(() => readSession("inkharbor-drafts", {})),
+    [drafts, W] = useState(() => Object.fromEntries(Object.entries(readSession("inkharbor-drafts", {})).map(([key, row]) => [key, { ...row, files: [] }]))),
     [skillCatalogs, setSkillCatalogs] = useState({}),
     [accessSelections, setAccessSelections] = useState({}),
     [fullRequest, setFullRequest] = useState(null),
@@ -340,6 +343,7 @@ function App() {
   const selected = useRef(null),
     navEpoch = useRef(0),
     fileReads = useRef(new Set()),
+    pasteFallback = useRef(null),
     sidebarWrites = useRef(new Set()),
     tref = useRef(null),
     searchInput = useRef(null),
@@ -349,6 +353,7 @@ function App() {
     busy = useRef(false),
     skillRequests = useRef(new Map()),
     approvalPosting = useRef(null),
+    pendingLegacySend = useRef(null),
     mounted = useRef(true);
   const thisProject = projects.find((p) => p.id === project) || (detail?.workspace?.id === project ? detail.workspace : null),
     projectName = thisProject?.name || "普通对话";
@@ -362,7 +367,7 @@ function App() {
   const chosenAccess = accessSelections[dk];
   // Never persist a permission escalation in drafts or across a browser reload.
   const access = health?.permissionModes?.includes(chosenAccess?.mode) &&
-    (chosenAccess.mode !== "full" || chosenAccess.route === health?.routeId) ? chosenAccess.mode : "read";
+    (chosenAccess.mode === "read" || chosenAccess.route === health?.routeId) ? chosenAccess.mode : "read";
   const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
   const skillCatalogue = skillCatalogs[skillKey];
   const requestedApproval = approvalBatch?.items?.[0];
@@ -421,7 +426,10 @@ function App() {
   useEffect(() => {
     if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.ready && health.skillsAvailable) fetchSkills();
   }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.ready, health?.skillsAvailable]);
-  const commandHint = slash.intent?.entry?.hint;
+  const indentedSkill = !!slash.intent?.indented;
+  const commandHint = indentedSkill
+    ? `/${slash.intent.name} 前有空白。请选择「执行 Skill」或「按原文发送」。`
+    : slash.intent?.entry?.hint;
   const patch = (obj, key = dk) =>
     W((old) => ({
       ...old,
@@ -585,7 +593,10 @@ function App() {
   useEffect(() => { saveSession("inkharbor-dsh-views", panelState); }, [panelState]);
   useEffect(() => { saveSession("inkharbor-dsh-rail", sideCollapsed); }, [sideCollapsed]);
   useEffect(() => { saveSession("inkharbor-dsh-width", sideWidth); }, [sideWidth]);
-  useEffect(() => { saveSession("inkharbor-drafts", drafts); }, [drafts]);
+  useEffect(() => {
+    // Never write selected file contents into browser session storage.
+    saveSession("inkharbor-drafts", Object.fromEntries(Object.entries(drafts).map(([key, { files, ...row }]) => [key, row])));
+  }, [drafts]);
   useEffect(() => {
     if (!term) { setMatched(null); return; }
     const controller = new AbortController();
@@ -692,18 +703,27 @@ function App() {
     patch({ quotes: { ...draft.quotes, [preview.uri]: { start, end, route: health.routeId } } });
     setPreview(null); M("");
   }
+  async function outputAction(chat, mid, file, action) {
+    try { await api(`chats/${chat}/messages/${mid}/outputs/${file.id}/${action}`, "POST", {}); }
+    catch (e) { notify(e.message); }
+  }
+  function outputContext(e, chat, mid, file) {
+    setPopup(captureMenu(e, file.id, "output", "输出文件选项", [
+      ["在文件资源管理器中显示", FolderOpen, () => outputAction(chat, mid, file, "reveal")],
+    ]));
+  }
   function chooseAccess(mode) {
     if (composerRestoring || busy.current || active || otherBusy || !health?.permissionModes?.includes(mode)) return;
-    if (mode === "full") {
+    if (mode === "bypassPermissions") {
       if (!health?.ready) { M("setup"); return; }
       setFullRequest({ key: dk, route: health.routeId }); M("fullAccess");
     } else {
-      setAccessSelections(old => ({ ...old, [dk]: { mode } }));
+      setAccessSelections(old => ({ ...old, [dk]: { mode, route: health?.routeId } }));
     }
   }
   function confirmAccess() {
     if (fullRequest?.key === dk && fullRequest.route === health?.routeId && health?.ready && !active && !otherBusy) {
-      setAccessSelections(old => ({ ...old, [dk]: { mode: "full", route: fullRequest.route } }));
+      setAccessSelections(old => ({ ...old, [dk]: { mode: "bypassPermissions", route: fullRequest.route } }));
     } else notify("会话或 CLI 连接已变化，请重新确认权限。");
     setFullRequest(null); M("");
   }
@@ -721,7 +741,7 @@ function App() {
       approvalPosting.current = null; setApprovalBusy("");
     }
   }
-  async function send(confirmedRoute = null) {
+  async function send(confirmedRoute = null, slashDelivery = null) {
     if (composerRestoring || busy.current || detail?.archived) return;
     if (active || otherBusy) { notify("当前仍有任务在运行，草稿已保留；完成或停止后再发送。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
@@ -729,12 +749,17 @@ function App() {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
       return;
     }
+    if (indentedSkill && !slashDelivery) {
+      notify("斜杠前有空白：请选择「执行 Skill」或「按原文发送」。"); return;
+    }
+    if (!indentedSkill && slashDelivery) return;
+    const literal = slashDelivery === "literal";
     let skill = null, nativeCommand = false;
-    if (slash.intent) {
+    if (slash.intent && !literal) {
       const { name, args, multiline } = slash.intent;
       let entry = slash.intent.entry;
       if (!name) { slash.show(); return; }
-      if (!entry && !multiline && health?.ready && health.skillsAvailable) {
+      if (!entry && health?.ready && health.skillsAvailable) {
         const text = draft.text, epoch = navEpoch.current;
         busy.current = true; P(true);
         try {
@@ -744,8 +769,12 @@ function App() {
           if (row) entry = { ...row, acceptsArgs: true, kind: "skill" };
         } finally { busy.current = false; P(false); }
       }
-      if (!entry) { notify("此命令未适配或 Skill 未加载。若要按普通文本发送，请在 / 前加空格。"); return; }
-      if (multiline) { notify("斜杠命令必须单独写在一行。若要发送字面文本，请在 / 前加空格。"); return; }
+      if (!entry) {
+        notify(indentedSkill ? "当前 Claude Code 未加载此 Skill。检查安装或刷新列表；也可选择「按原文发送」。" :
+          "此命令未适配或 Skill 未加载。若要按普通文本发送，请在 / 前加空格后选择按原文发送。");
+        return;
+      }
+      if (multiline && entry.kind !== "skill") { notify("此命令必须单独写在一行。若要发送字面文本，请在 / 前加空格。"); return; }
       if (args && !entry.acceptsArgs && !entry.values) { notify(`/${name} 不接受参数，请单独运行。`); return; }
       if (entry.kind === "local") {
         if (name === "help" || name === "skills" || name === "reload-skills") {
@@ -777,7 +806,10 @@ function App() {
       M("setup");
       return;
     }
-    if (detail?.needsRouteConfirmation && confirmedRoute !== health.routeId) { M("legacyRoute"); return; }
+    if (detail?.needsRouteConfirmation && confirmedRoute !== health.routeId) {
+      pendingLegacySend.current = { key: dk, text: draft.text, route: health.routeId, delivery: slashDelivery };
+      M("legacyRoute"); return;
+    }
     const quotes = Object.entries(draft.quotes);
     if (quotes.some(([, q]) => q.route !== health.routeId)) {
       notify("接收引用的 CLI 连接已变化，请取消附文，再重新预览并确认。"); return;
@@ -793,10 +825,10 @@ function App() {
       model: draft.model,
       effort: draft.effort,
       access: nativeCommand ? "read" : access,
-      ...(!nativeCommand && access === "full" ? { confirmFullAccess: true } : {}),
+      ...(!nativeCommand && access === "bypassPermissions" ? { confirmFullAccess: true } : {}),
       ...(skill ? { skill } : {}),
       project,
-      files: draft.files,
+      files: draft.files.map(({ name, data }) => ({ name, data })),
       ...(quotes.length ? { quotedReferences: quotes.map(([uri, q]) => ({ uri, start: q.start, end: q.end })), referenceRoute: quotes[0][1].route } : {}),
       expectedRoute: health.routeId,
       ...(detail?.needsRouteConfirmation ? {confirmLegacyRoute: confirmedRoute} : {}),
@@ -836,6 +868,15 @@ function App() {
       P(false);
     }
   }
+  function confirmLegacySend() {
+    const saved = pendingLegacySend.current;
+    pendingLegacySend.current = null;
+    M("");
+    if (!saved || saved.key !== dk || saved.text !== draft.text || saved.route !== health?.routeId) {
+      notify("草稿、会话或 CLI 连接已变化。请重新确认后发送。"); return;
+    }
+    send(saved.route, saved.delivery);
+  }
   function jumpToActive() {
     const row = list.find((c) => c.id === health?.busy);
     if (row) pick(row.id, row.project || null);
@@ -857,49 +898,48 @@ function App() {
       ST(false);
     }
   }
-  async function addFiles(items) {
+  async function addFiles(items, fromClipboard = false, indicateEmpty = false) {
     const key = dk;
-    if (composerRestoring || !items?.length || fileReads.current.has(key) || busy.current || active) return;
+    if (composerRestoring || (!fromClipboard && !items?.length) || fileReads.current.has(key) || busy.current || active) return;
     fileReads.current.add(key); setReadingKeys(new Set(fileReads.current));
     try {
-      const next = [...draft.files];
-      for (const f of Array.from(items || [])) {
-        if (next.length >= 4) throw Error("一次最多添加 4 份材料。");
-        if (
-          !/\.(txt|md|json|csv|tsv|log)$/i.test(f.name) ||
-          f.size > 98304 ||
-          f.name.length > 180
-        )
-          throw Error(
-            "请选择 96 KiB 以内的 TXT、MD、CSV、TSV、JSON 或 LOG 文本。",
-          );
-        const b = new Uint8Array(await f.arrayBuffer());
-        let enc =
-          b[0] === 255 && b[1] === 254
-            ? "utf-16le"
-            : b[0] === 254 && b[1] === 255
-              ? "utf-16be"
-              : "utf-8";
-        let text;
-        try {
-          text = new TextDecoder(enc, { fatal: true }).decode(b);
-        } catch {
-          throw Error("无法读取编码，请另存为 UTF-8 文本。");
-        }
-        if (text.includes("\0")) throw Error("不能添加二进制文件。");
-        next.push({ name: f.name, text });
-      }
-      if (
-        next.reduce((n, f) => n + new TextEncoder().encode(f.text).length, 0) >
-        98304
-      )
-        throw Error("材料合计不能超过 96 KiB。");
-      patch({ files: next }, key);
+      const remaining = MAX_TOTAL - draft.files.reduce((n, f) => n + f.size, 0);
+      const next = fromClipboard
+        ? (await api("attachments/paste", "POST", { count: draft.files.length, remaining })).files
+        : await readFiles(Array.from(items), draft.files.length, remaining);
+      if (next.length) patch({ files: [...draft.files, ...next] }, key);
+      else if (indicateEmpty) notify("剪贴板中没有本机文件。截图可直接在输入框按 Ctrl+V。");
     } catch (e) {
       notify(e.message);
+    } finally {
+      fileReads.current.delete(key); setReadingKeys(new Set(fileReads.current));
+      if (attach.current) attach.current.value = "";
     }
-    fileReads.current.delete(key); setReadingKeys(new Set(fileReads.current));
-    if (attach.current) attach.current.value = "";
+  }
+  function cancelPasteFallback() {
+    clearTimeout(pasteFallback.current);
+    pasteFallback.current = null;
+  }
+  function filePasteFallback() {
+    if (!health?.fileClipboard) return;
+    cancelPasteFallback();
+    const epoch = navEpoch.current;
+    pasteFallback.current = setTimeout(() => {
+      pasteFallback.current = null;
+      if (mounted.current && epoch === navEpoch.current && document.hasFocus() && document.activeElement === input.current) {
+        addFiles(null, true);
+      }
+    }, 80);
+  }
+  function pasteComposer(e) {
+    const picked = clipboardFiles(e);
+    const types = e.clipboardData?.types || [];
+    if (picked.length) {
+      cancelPasteFallback(); e.preventDefault(); addFiles(picked);
+    } else if (Array.from(types).some(t => t.startsWith("text/") || t === "application/rtf")) {
+      // Ordinary clipboard paste belongs entirely to the textarea/browser.
+      cancelPasteFallback();
+    } else if (e.nativeEvent.isTrusted) filePasteFallback();
   }
   async function checkRelease() {
     setUpdateBusy("check"); setUpdateNote(""); setRelease(null);
@@ -1227,7 +1267,7 @@ function App() {
             </div>
           ) : cid && detail ? (
             <Transcript key={cid} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} Mark={Mark}
-              jump={jump} onLocated={locate} view={sessionView} setView={setView} onFork={forkAt} allowFork={!!health?.fork} />
+              jump={jump} onLocated={locate} view={sessionView} setView={setView} onFork={forkAt} allowFork={!!health?.fork} onOutput={outputAction} onOutputMenu={outputContext} />
           ) : (
             <Welcome
               health={health}
@@ -1244,14 +1284,21 @@ function App() {
             <div
               className={cx("composer", inputCss.card, drag && "drag")}
               onDragOver={(e) => {
+                if (!Array.from(e.dataTransfer.types).includes("Files")) return;
                 e.preventDefault();
-                DR(true);
+                e.dataTransfer.dropEffect = active ? "none" : "copy";
+                DR(!active);
               }}
               onDragLeave={() => DR(false)}
               onDrop={(e) => {
+                if (!Array.from(e.dataTransfer.types).includes("Files")) return;
                 e.preventDefault();
                 DR(false);
-                if (!active) addFiles(e.dataTransfer.files);
+                if (!active) {
+                  if (Array.from(e.dataTransfer.items || []).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+                    notify("请拖入单个文件，不支持文件夹。");
+                  } else addFiles(e.dataTransfer.files);
+                }
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
@@ -1267,8 +1314,8 @@ function App() {
                 <div className="chips">
                   {draft.files.map((f, i) => (
                     <span key={i}>
-                      <FileText size={13} />
-                      {f.name}
+                      {isImage(f) ? <ImageIcon size={13} /> : <FileText size={13} />}
+                      <b title={f.name}>{f.name}</b>
                       <button
                         disabled={readingFiles} aria-label={"移除 " + f.name}
                         onClick={() =>
@@ -1284,7 +1331,8 @@ function App() {
                 </div>
               )}
               {draft.files.length > 0 && <p className="attachmentHint" id="attachment-hint">
-                {slash.intent ? "材料不会随命令发送；运行原生命令前请先移除材料。" :
+                {indentedSkill ? "执行 Skill 前请移除材料；按原文发送时会附上材料。" :
+                  slash.intent ? "材料不会随命令发送；运行原生命令前请先移除材料。" :
                   draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
               </p>}
               <textarea
@@ -1298,7 +1346,11 @@ function App() {
                 placeholder={composerRestoring ? "正在恢复会话…" : "输入消息，或键入 / 查看命令…"}
                 value={draft.text}
                 onChange={(e) => slash.change(e.target.value)}
+                onPaste={pasteComposer}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isTrusted && !e.repeat && !e.isComposing && !e.altKey && ((e.ctrlKey || e.metaKey) && e.code === "KeyV" || e.shiftKey && e.key === "Insert")) {
+                    filePasteFallback();
+                  }
                   if (slash.keyDown(e)) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -1306,7 +1358,11 @@ function App() {
                   }
                 }}
               />
-              {commandHint && <p className="attachmentHint" id="slash-command-hint">{commandHint}</p>}
+              {commandHint && <div className="attachmentHint slashHint" id="slash-command-hint">
+                <span>{commandHint}</span>
+                {indentedSkill && <button type="button" className="slashLiteral" disabled={!canEditSlash}
+                  onClick={() => send(null, "literal")}>按原文发送</button>}
+              </div>}
               <div className="composetools">
                 <div className="toolsleft">
                   <input
@@ -1314,19 +1370,21 @@ function App() {
                     multiple
                     hidden
                     ref={attach}
-                    accept=".txt,.md,.csv,.tsv,.json,.log"
                     onChange={(e) => addFiles(e.target.files)}
-                    aria-label="选择文本材料"
+                    aria-label="选择图片或文件"
                   />
                   <button
                     className="attach"
                     onClick={() => attach.current?.click()}
                     disabled={composerRestoring || !!active || posting || readingFiles}
-                    title="支持文本材料，每次最多 4 份，合计 96 KiB"
+                    title={"可选择、拖入或粘贴图片和文件；" + attachmentLimitLabel}
                   >
                     <Paperclip size={16} />
                     <span>{readingFiles ? "读取材料中…" : "添加材料"}</span>
                   </button>
+                  {health?.fileClipboard && <button className="attach pasteFiles" type="button" aria-label="粘贴剪贴板中的文件"
+                    title="粘贴从文件资源管理器复制的本机文件" disabled={composerRestoring || !!active || posting || readingFiles}
+                    onClick={() => addFiles(null, true, true)}><ClipboardPaste size={16} /></button>}
                   <i />
                   <label className="modelpick">
                     <span className="modeldot" />
@@ -1365,13 +1423,16 @@ function App() {
                     <ChevronDown size={13} />
                   </label>
                   <i className="accessDivider" />
-                  <label className={cx("modelpick", "accesspick", (active ? detail?.activeAccess : access) === "full" && "fullAccessPick")}
-                    title="工具权限：只读、逐次手动审批、完全访问（跳过一般工具授权）">
+                  <label className={cx("modelpick", "accesspick", (active ? detail?.activeAccess : access) === "bypassPermissions" && "fullAccessPick")}
+                    title={accessOptions[access]?.[1] || "遵循当前 Claude Code CLI 的原生权限模式。"}>
                     <ShieldCheck size={15}/>
                     <select aria-label="工具权限" value={active ? detail?.activeAccess || "read" : access} onChange={e => chooseAccess(e.target.value)}
                       disabled={composerRestoring || !!active || posting || !!otherBusy || !!requestedApproval}>
-                      {Object.entries(accessNames).filter(([key]) => key === "read" || health?.permissionModes?.includes(key)).map(([key, name]) =>
-                        <option key={key} value={key}>{name}</option>)}
+                      <optgroup label="墨港附加限制"><option value="read" title={accessOptions.read[1]}>只读</option></optgroup>
+                      {!!Object.keys(health?.nativePermissionModes || {}).length && <optgroup label="Claude Code 原生权限">
+                        {Object.entries(health.nativePermissionModes).map(([key, native]) =>
+                          <option key={key} value={key} title={accessOptions[key]?.[1]}>{accessName(key)}{accessOptions[key] ? ` · ${native}` : ""}</option>)}
+                      </optgroup>}
                     </select>
                     <ChevronDown size={13}/>
                   </label>
@@ -1394,15 +1455,15 @@ function App() {
                       !draft.text.trim()
                     }
                     className="send"
-                    onClick={() => send()}
-                    aria-label={slash.intent?.entry ? "执行命令" : "发送"}
+                    onClick={() => send(null, indentedSkill ? "skill" : null)}
+                    aria-label={indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                   >
                     {posting ? (
                       <LoaderCircle className="spin" size={16} />
                     ) : (
                       <ArrowUp size={18} />
                     )}
-                    {slash.intent?.entry ? "执行" : "发送"}
+                    {indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
                   </button>
                 )}
               </div>
@@ -1427,7 +1488,7 @@ function App() {
             </div>
           </div>}
         </div>
-        {detailsMode && detail && <SessionDetails key={cid} detail={detail} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
+        {detailsMode && detail && <SessionDetails key={cid} detail={detail} onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
           close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />}
         </div>
       </main>
@@ -1646,7 +1707,7 @@ function App() {
           </div>
         </Modal>
       )}
-      {modal === "legacyRoute" && <Modal title="用当前连接继续旧对话？" close={() => M("")}><p className="desc">旧版没有记录此对话的供应商。继续会让「{health?.route}」接收原对话上下文。不想分享原历史，可以取消后新建对话。</p><div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="primary" onClick={() => { M(""); send(health.routeId); }}>确认连接并发送</button></div></Modal>}
+      {modal === "legacyRoute" && <Modal title="用当前连接继续旧对话？" close={() => M("")}><p className="desc">旧版没有记录此对话的供应商。继续会让「{health?.route}」接收原对话上下文。不想分享原历史，可以取消后新建对话。</p><div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="primary" onClick={confirmLegacySend}>确认连接并发送</button></div></Modal>}
       {modal === "confirmUpdate" && release && (
         <Modal title="安装并重启工作台？" close={() => { if (!updateBusy) M("setup"); }}>
           <p className="desc">从 v{health?.appVersion} 升级到 v{release.latest}。工作台会校验签名和文件，再替换本目录的程序。项目、已保存的对话和设置会保留；未发送草稿不会恢复。请先退出其他运行中的墨港实例。</p>

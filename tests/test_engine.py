@@ -160,8 +160,8 @@ def test_web_access_boundaries(lab):
         {"text": "a", "model": "--bad"},
         {"text": "x" * (24001)},
         {"text": "x", "files": [{"name": "../note.md", "text": "a"}]},
-        {"text": "x", "files": [{"name": "bad.exe", "text": "abc"}]},
-        {"text": "x", "files": [{"name": "n.txt", "text": "x" * 98305}]},
+        {"text": "x", "files": [{"name": "CON.txt", "text": "abc"}]},
+        {"text": "x", "files": [{"name": "n.txt", "text": "x" * (5 * 1024 * 1024 + 1)}]},
         {"files": [{"name": "a.md", "text": "\0"}]},
         {"files": [{}] * 5},
     ],
@@ -181,10 +181,10 @@ def test_attachments_require_user_text(message):
 
 def test_native_attachment_stdin_has_no_inserted_instruction():
     body = "  只提取第二项。\n"
-    assert user_turn({"text": body})[2] == "只提取第二项。"
+    assert user_turn({"text": body})[0] == user_turn({"text": body})[2] == body
     assert user_turn(
         {"text": body, "files": [{"name": "笔记.txt", "text": "附件内容"}]}
-    )[2] == ("只提取第二项。\n\n--- 材料 1：笔记.txt ---\n附件内容\n--- 材料结束 ---")
+    )[2] == body
 
 
 def test_native_arguments_and_separation():

@@ -8,10 +8,12 @@
 !/RELEASING.md
 !/VERIFICATION.md
 !/app_version.py
+!/attachments.py
 !/cli_control.py
 !/engine.py
 !/folders.py
 !/inkharbor.py
+!/output_files.py
 !/package-lock.json
 !/package.json
 !/packaging/inkharbor.ico
@@ -33,11 +35,13 @@
 !/skills_catalog.py
 !/store.py
 !/tests/offline_lab.py
+!/tests/test_attachments.py
 !/tests/test_browser.py
 !/tests/test_dsh_browser.py
 !/tests/test_dsh_sessions.py
 !/tests/test_engine.py
 !/tests/test_native_picker.py
+!/tests/test_output_files.py
 !/tests/test_permissions.py
 !/tests/test_project_browser.py
 !/tests/test_projects.py
@@ -51,9 +55,11 @@
 !/tests/test_slash_browser.py
 !/tests/test_updater.py
 !/ui/app.jsx
+!/ui/attachments.js
 !/ui/dsh/ChatView.module.css
 !/ui/dsh/Conversation.jsx
 !/ui/dsh/ConversationRoot.module.css
+!/ui/dsh/FileAction.jsx
 !/ui/dsh/HeaderLeadingControls.module.css
 !/ui/dsh/HeroShell.module.css
 !/ui/dsh/InputBar.module.css
@@ -72,6 +78,7 @@
 !/ui/dsh/corner-shape.css
 !/ui/dsh/design-platform.css
 !/ui/dsh/scrollbar.css
+!/ui/permissions.js
 !/ui/references.jsx
 !/ui/sidebar.jsx
 !/ui/style.css

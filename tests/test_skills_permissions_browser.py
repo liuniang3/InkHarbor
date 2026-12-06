@@ -4,7 +4,7 @@ import subprocess
 
 from playwright.sync_api import expect, sync_playwright
 
-from offline_lab import Lab
+from offline_lab import Lab, LITERAL_SKILL_DRAFT, SKILL_MULTILINE_ARGUMENT
 from test_skills import fixture_skill
 
 
@@ -61,11 +61,11 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             expect(access).to_have_value("read")
             expect(access).to_be_enabled(timeout=18000)
             expect(page.locator(".projectCrumb")).to_have_text(project.name)
-            box.fill("/personal-skill-qa ARG_VALUE_17")
+            box.fill("/personal-skill-qa\n" + SKILL_MULTILINE_ARGUMENT)
             box.press("Enter")
             expect(page.get_by_text("Claude Code · /personal-skill-qa", exact=True)).to_be_visible(timeout=24000)
             expect(page.get_by_role("button", name="停止", exact=True)).to_have_count(0, timeout=18000)
-            assert lab.mock.calls[-1]["native_skill_expanded"]
+            assert lab.mock.calls[-1]["native_skill_expanded"] and lab.mock.calls[-1]["skill_multiline_argument"]
             assert [chat["id"] for chat in lab.api("chats")["chats"]] == [row["id"]]
 
             access.select_option("manual")
@@ -98,20 +98,52 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             expect(access).to_be_enabled()
             assert (project / "approved.txt").is_file()
 
-            access.select_option("full")
+            access.select_option("bypassPermissions")
             confirm = page.get_by_role("dialog", name="启用完全访问权限？", exact=True)
             expect(confirm).to_be_visible()
             confirm.get_by_role("button", name="取消", exact=True).click()
             expect(access).to_have_value("manual")
-            access.select_option("full")
+            access.select_option("bypassPermissions")
             confirm.get_by_role("button", name="确认完全访问", exact=True).click()
-            expect(access).to_have_value("full")
+            expect(access).to_have_value("bypassPermissions")
             box.fill("PERMISSION_QA_WRITE=full.txt")
             box.press("Enter")
             expect(page.get_by_text("权限验收：CLI 已执行。", exact=True)).to_have_count(2, timeout=20000)
             expect(access).to_be_enabled()
             assert (project / "full.txt").is_file()
             expect(dialog).to_have_count(0)
+
+            # A pasted command with the screenshot's two leading spaces must
+            # not be sent as ordinary chat (or executed without a choice).
+            before = len(lab.mock.calls)
+            pasted = "  /project-skill-qa\n" + SKILL_MULTILINE_ARGUMENT + "  \n"
+            box.fill(pasted)
+            run_skill = page.get_by_role("button", name="执行 Skill", exact=True)
+            plain = page.get_by_role("button", name="按原文发送", exact=True)
+            expect(plain).to_be_visible()
+            box.press("Enter")
+            expect(page.locator(".toast")).to_contain_text("请选择「执行 Skill」或「按原文发送」")
+            expect(box).to_have_value(pasted)
+            assert len(lab.mock.calls) == before
+            run_skill.click()
+            expect(page.get_by_text("Claude Code · /project-skill-qa", exact=True)).to_have_count(2, timeout=24000)
+            expect(access).to_be_enabled(timeout=18000)
+            assert len(lab.mock.calls) == before + 1 and lab.mock.calls[-1]["skill_multiline_argument"]
+            assert lab.api("chats/" + row["id"])["messages"][-1]["meta"]["access"] == "bypassPermissions"
+
+            box.fill("  /missing-skill-qa\n不要自动发送")
+            run_skill.click()
+            expect(page.locator(".toast")).to_contain_text("未加载此 Skill")
+            expect(box).to_have_value("  /missing-skill-qa\n不要自动发送")
+            assert len(lab.mock.calls) == before + 1
+
+            box.fill(LITERAL_SKILL_DRAFT)
+            plain.click()
+            expect(page.get_by_text("字面 Skill 验收：仅按原文发送。", exact=True)).to_be_visible(timeout=20000)
+            expect(access).to_be_enabled(timeout=18000)
+            assert lab.mock.calls[-1]["literal_skill_exact"] and not lab.mock.calls[-1].get("native_skill_expanded")
+            assert lab.api("chats/" + row["id"])["messages"][-2]["text"] == LITERAL_SKILL_DRAFT
+
             page.get_by_role("button", name="新建对话", exact=True).click()
             expect(access).to_have_value("read")
             expect(box).to_have_value("")

@@ -34,7 +34,7 @@ def test_no_implicit_resolution_or_native_address(source):
         def reference(self, *args):
             pytest.fail("bare reference resolved")
 
-    text, _, prompt, _ = user_turn(
+    text, attachments, prompt, _ = user_turn(
         {
             "text": f"参见（{link}）。[副本]({link})",
             "files": [{"name": "a.txt", "text": link}],
@@ -43,9 +43,12 @@ def test_no_implicit_resolution_or_native_address(source):
     sent, receipts = prepare_references(NoReads(), text, prompt, {}, "route-a")
     assert (
         link not in sent
-        and sent.count("〔本机引用 1，未附原文〕") == 3
+        and sent.count("〔本机引用 1，未附原文〕") == 2
         and not receipts
     )
+    # An explicitly selected file remains byte-for-byte content, not part of
+    # composer-link processing; its literal text still cannot resolve a chat.
+    assert attachments[0].data == link.encode('utf-8')
     for bad in (
         "bad" + link,
         "https://example.invalid/" + link,

@@ -3,8 +3,9 @@
 import json, os, re, subprocess, threading, time
 from collections import deque
 from app_version import VERSION
+from attachments import AttachmentError, MAX_FILES, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments
 from cli_control import (
-    ACCESS_MODES, APPROVAL_SECONDS, CONTROL_ID, approval_preview, init_payload,
+    APPROVAL_SECONDS, CONTROL_ID, approval_preview, init_payload, canonical_access, confirmed_mode,
     initialize, permission_reply, send_json,
 )
 from engine import (
@@ -27,6 +28,7 @@ from folders import local_folder, choose_folder
 from skills_catalog import skill_profile, native_skill_entries
 from store import Store, uid
 from references import prepare_references
+from output_files import OPEN_TYPES, OutputTracker, checked_file, reveal_file, snapshot as file_snapshot
 
 
 class Job:
@@ -118,7 +120,7 @@ class Job:
             if any(item[1] == request_id for item in self.pending.values()):
                 return
             if (preview is not None and self.accepting and not self.stop_reason
-                    and self.access != "read" and len(self.pending) < 6):
+                    and self.access not in ("read", "dontAsk") and len(self.pending) < 6):
                 key = uid()
                 timer = threading.Timer(APPROVAL_SECONDS, self.expire, args=(key,))
                 timer.daemon = True
@@ -171,16 +173,17 @@ class Desk:
         self.jobs = {}
         self.active = None
         self.closing = False
-        self.efforts, self.features = [], set()
+        self.efforts, self.features, self.permissions = [], set(), {}
         self.folder_lock = threading.Lock()
-        self.cmd, self.version = cli_info(self.workspace, self.efforts, self.features)
+        self.clipboard_lock = threading.Lock()
+        self.cmd, self.version = cli_info(self.workspace, self.efforts, self.features, self.permissions)
 
     def health(self, refresh=False):
         if refresh:
-            efforts, features = [], set()
-            cmd, version = cli_info(self.workspace, efforts, features)
+            efforts, features, permissions = [], set(), {}
+            cmd, version = cli_info(self.workspace, efforts, features, permissions)
             with self.lock:
-                self.cmd, self.version, self.efforts, self.features = cmd, version, efforts, features
+                self.cmd, self.version, self.efforts, self.features, self.permissions = cmd, version, efforts, features, permissions
         route = self.guard.check()
         return {
             **route,
@@ -191,7 +194,9 @@ class Desk:
             "appVersion": VERSION,
             "efforts": list(self.efforts),
             "fork": "fork" in self.features,
-            "permissionModes": list(ACCESS_MODES if "permission" in self.features else ("read",)),
+            "permissionModes": ["read", *self.permissions],
+            "nativePermissionModes": dict(self.permissions),
+            "fileClipboard": WIN,
             "skillsAvailable": "skills" in self.features,
             "activeRun": self.active.id if self.active and self.active.state == "running" else None,
             "slashCommands": [
@@ -204,6 +209,19 @@ class Desk:
                 else None
             ),
         }
+
+    def paste_files(self, data):
+        count, remaining = data.get("count"), data.get("remaining")
+        if set(data) != {"count", "remaining"} or type(count) is not int or not 0 <= count <= MAX_FILES or type(remaining) is not int or not 0 <= remaining <= MAX_TOTAL_BYTES:
+            raise Problem("附件请求无效。")
+        if not self.clipboard_lock.acquire(False):
+            raise Problem("正在读取剪贴板。", 409)
+        try:
+            return {"files": clipboard_attachments(MAX_FILES - count, remaining)}
+        except AttachmentError as exc:
+            raise Problem(str(exc)) from None
+        finally:
+            self.clipboard_lock.release()
 
     def prefs(self, data):
         if not data or set(data) - {"defaultEffort", "lastProject"}:
@@ -237,6 +255,25 @@ class Desk:
             os.startfile(str(folder), "explore")
         except OSError:
             raise Problem("Windows 未能打开项目文件夹。", 409)
+
+    def open_output(self, cid, mid, oid, action):
+        if not WIN:
+            raise Problem("此操作需要 Windows。", 409)
+        relative = self.store.output(cid, mid, oid)
+        _, folder = self.context(cid)
+        checked = checked_file(folder, relative)
+        if not checked:
+            raise Problem("文件已移动、删除或不再位于当前项目的安全路径中。", 404)
+        path, _ = checked
+        if action == "open" and path.suffix.lower() not in OPEN_TYPES:
+            raise Problem("此文件类型不直接打开；请右键在文件资源管理器中显示。", 403)
+        try:
+            if action == "open":
+                os.startfile(str(path), "open")
+            else:
+                reveal_file(path)
+        except OSError:
+            raise Problem("Windows 未能完成操作，可能未安装此文件类型的默认应用。", 409) from None
 
     def fork(self, cid, data):
         if set(data) - {"message"} or ("message" in data and not (
@@ -331,12 +368,12 @@ class Desk:
             return {"skills": list(rows.values()), "note": profile.note}
 
     def submit(self, cid, data):
-        text, names, prompt, model = user_turn(data)
+        text, files, prompt, model = user_turn(data)
+        names = [item.name for item in files]
         access = data.get("access", "read")
-        if not isinstance(access, str) or access not in ACCESS_MODES:
+        if not isinstance(access, str):
             raise Problem("工具权限选项无效。")
-        if access == "full" and data.get("confirmFullAccess") is not True:
-            raise Problem("请先明确确认启用完全访问权限。", 409)
+        access = canonical_access(access)
         skill = data.get("skill")
         invocation = parse_native_slash(text, skill)
         slash = invocation[0] if invocation and skill is None else None
@@ -362,8 +399,10 @@ class Desk:
             effort = data.get("effort", chat["effort"])
             if not isinstance(effort, str) or effort not in ("auto", *self.efforts):
                 raise Problem("当前 CLI 不支持这种思考深度，请选「自动」或更新 CLI。")
-            if access != "read" and "permission" not in self.features:
-                raise Problem("当前 Claude Code 不支持此权限模式，请更新 CLI。", 412)
+            if not slash and access != "read" and access not in self.permissions:
+                raise Problem("当前 Claude Code 不支持此权限模式，请重新检测 CLI。", 412)
+            if not slash and access == "bypassPermissions" and data.get("confirmFullAccess") is not True:
+                raise Problem("请先明确确认启用完全访问权限。", 409)
             h = self.health()
             if not h["ready"]:
                 raise Problem(h["note"] if h["cli"] else h["version"], 412)
@@ -401,10 +440,18 @@ class Desk:
                 if "fork" not in self.features:
                     raise Problem("当前 Claude Code 不支持原生分叉。请更新 CLI。", 412)
                 fork = (chat["fork_native"], chat["fork_anchor"])
-            mid, native, resume = self.store.begin(
-                cid, text, names, model, effort, route, quotes, slash=slash,
-                skill=skill, access="read" if slash else access
-            )
+            try:
+                staged = StagedAttachments(self.root, files)
+            except AttachmentError as exc:
+                raise Problem(str(exc)) from None
+            try:
+                mid, native, resume = self.store.begin(
+                    cid, text, names, model, effort, route, quotes, slash=slash,
+                    skill=skill, access="read" if slash else access
+                )
+            except Exception:
+                staged.close()
+                raise
             j = Job(cid, mid, "read" if slash else access, route)
             self.jobs[j.id] = j
             self.active = j
@@ -419,10 +466,11 @@ class Desk:
                 project=chat["project"] is not None,
                 fork=fork,
                 slash=slash,
-                access=j.access, profile=profile,
+                access=j.access, native_access=self.permissions[j.access] if j.access != "read" else "dontAsk", profile=profile,
+                attachments=bool(files), attachment_dir=staged.folder,
             )
             threading.Thread(
-                target=self._run, args=(j, args, prompt, native, folder, slash, skill, profile), daemon=True
+                target=self._run, args=(j, args, prompt, native, folder, slash, skill, profile, staged), daemon=True
             ).start()
             return j.id
 
@@ -457,7 +505,7 @@ class Desk:
             j.stop("exit")
             j.done.wait(7)
 
-    def _run(self, j, args, prompt, native, folder, slash=None, skill=None, profile=None):
+    def _run(self, j, args, prompt, native, folder, slash=None, skill=None, profile=None, staged=None):
         proc = None
         out = Transcript(j.access)
         err = deque(maxlen=20)
@@ -470,6 +518,9 @@ class Desk:
         last_emit = 0
         duplex = j.access != "read" or skill is not None
         initialized = False
+        tracker = OutputTracker(folder, WIN and j.access not in ("read", "plan"))
+        outputs = []
+        blocks = staged.blocks if staged else ()
 
         def run_metadata():
             meta = out.metadata
@@ -479,6 +530,8 @@ class Desk:
                 meta["skill"] = skill
             if j.access != "read":
                 meta["access"] = j.access
+            if outputs:
+                meta["outputs"] = outputs
             return meta
 
         def poll_deadline():
@@ -494,7 +547,9 @@ class Desk:
 
         try:
             # Explicit args, prompt over UTF-8 stdin; no shells, model SDKs or HTTP relays.
-            child_env = cli_env(profile)
+            child_env = cli_env(profile, access=j.access)
+            if tracker.can_write:
+                tracker.baseline = file_snapshot(folder)
             proc = subprocess.Popen(
                 args,
                 cwd=folder,
@@ -517,7 +572,7 @@ class Desk:
                 j.write(initialize())
             else:
                 try:
-                    proc.stdin.write(cli_stdin(prompt, slash))
+                    proc.stdin.write(cli_stdin(prompt, slash, blocks))
                     proc.stdin.close()
                 except (OSError, ValueError):
                     pass
@@ -533,10 +588,12 @@ class Desk:
                     if init is not None and not initialized:
                         if not init or j.stop_reason:
                             raise Problem("无法初始化 Claude Code 的原生工具授权通道。")
+                        if "current_permission_mode" in init and not confirmed_mode(j.access, init["current_permission_mode"]):
+                            raise Problem("Claude Code 未启用所选权限模式，未发送消息。请切换档位或检查 CLI 策略。")
                         if skill and skill not in native_skill_entries(init, profile):
                             raise Problem("CLI 未确认加载此 Skill，没有发送本轮消息。请刷新列表。")
                         with j.input_lock:
-                            proc.stdin.write(cli_stdin(prompt, True))
+                            proc.stdin.write(cli_stdin(prompt, True, blocks))
                             proc.stdin.flush()
                         initialized = True
                         continue
@@ -545,9 +602,9 @@ class Desk:
                         continue
                 out.feed(ev)
                 if duplex and ev.get("type") == "system" and ev.get("subtype") == "init":
-                    expected = {"read": ("dontAsk",), "manual": ("default", "manual"), "full": ("bypassPermissions",)}[j.access]
-                    if out.permission_mode not in expected or skill and skill not in out.invokable_names:
+                    if not confirmed_mode(j.access, out.permission_mode) or skill and skill not in out.invokable_names:
                         raise Problem("CLI 未确认当前权限或 Skill，已停止本轮。没有自动重试。")
+                tracker.feed(ev)
                 if duplex and ev.get("type") == "result":
                     j.retire()
                     j.close_input()
@@ -589,6 +646,7 @@ class Desk:
                 state = "done"
                 note = ""
                 goodnative = native
+                outputs = tracker.finish(out.text) if tracker.can_write else []
                 if skill and out.forked_skill:
                     out.anchor = None  # Child output is not a main-session assistant checkpoint.
                     if j.access == "manual":
@@ -610,10 +668,13 @@ class Desk:
                         s.close()
                     except (OSError, AttributeError):
                         pass
+            if staged:
+                staged.close()
             with self.lock:
                 if j.stop_reason:
                     state = "stopped"
                     goodnative = None
+                    outputs = []
                     note = {
                         "user": "已停止。本轮可能只保存了部分回答。",
                         "archive": "已停止并归档，不会自动重发。",

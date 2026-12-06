@@ -4,15 +4,15 @@ import json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, uuid
 from collections import OrderedDict
 from pathlib import Path
 from routes import RouteGuard, route_status
-from cli_control import ACCESS_MODES, EXTRA_PROMPTS, MANUAL_DETACHED, TOOL_NAME
+from attachments import AttachmentError, decode_attachments
+from cli_control import EXTRA_PROMPTS, MANUAL_DETACHED, TOOL_NAME, discover_permissions, confirmed_mode
 from skills_catalog import SKILL_NAME, RESERVED
 
 WIN = os.name == "nt"
 HIDDEN = subprocess.CREATE_NO_WINDOW if WIN else 0
 MODELS = {"default", "sonnet", "opus", "haiku"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-EXT = {".txt", ".md", ".csv", ".tsv", ".json", ".log"}
-MAX_FILES, MAX_FILE_BYTES, MAX_PROMPT = 4, 96 * 1024, 24000
+MAX_PROMPT = 24000
 # These are the built-in commands verified with safe-mode, --print and a
 # structured user message. Never infer a safe allowlist from CLI init/skills.
 NATIVE_SLASH = {
@@ -112,11 +112,13 @@ def open_switch():
         raise Problem("Windows 未能启动 CC Switch，请从开始菜单打开。")
 
 
-def cli_info(workspace, efforts=None, features=None):
+def cli_info(workspace, efforts=None, features=None, permissions=None):
     if efforts is not None:
         efforts.clear()
     if features is not None:
         features.clear()
+    if permissions is not None:
+        permissions.clear()
     cmd = official_cli()
     if not cmd:
         return None, "未找到 Claude Code；请先安装官方 CLI。"
@@ -145,6 +147,7 @@ def cli_info(workspace, efforts=None, features=None):
                 "--tools",
                 "--include-partial-messages",
                 "--setting-sources",
+                "--settings",
                 "--strict-mcp-config",
                 "--disable-slash-commands",
             )
@@ -163,10 +166,10 @@ def cli_info(workspace, efforts=None, features=None):
                 features.add("fork")
             if all(flag in helptext for flag in ("--input-format", "stream-json", "--no-session-persistence")):
                 features.add("slash")
-            if all(flag in helptext for flag in ("--settings", "--permission-mode", "dontAsk", "bypassPermissions", "stream-json")):
-                features.add("permission")
             if all(flag in helptext for flag in ("--input-format", "stream-json", "--settings", "--no-session-persistence")):
                 features.add("skills")
+        if permissions is not None and all(flag in helptext for flag in ("--permission-prompt-tool", "--input-format", "stream-json")):
+            permissions.update(discover_permissions(helptext))
         return cmd, version.group(0)
     except (OSError, subprocess.SubprocessError):
         return None, "Claude Code 没有正常启动，请检查安装后重新检测。"
@@ -180,93 +183,84 @@ def user_turn(data):
         raise Problem("模型选项无效。")
     if not isinstance(text, str) or len(text) > MAX_PROMPT or "\x00" in text:
         raise Problem("输入须为不超过 24,000 字符的文本。")
-    if not isinstance(files, list) or len(files) > MAX_FILES:
-        raise Problem("一次最多添加 4 份文本材料。")
-    total = 0
-    names = []
-    parts = []
-    for f in files:
-        if not isinstance(f, dict):
-            raise Problem("材料格式无效。")
-        name = f.get("name")
-        body = f.get("text")
-        if (
-            not isinstance(name, str)
-            or not 1 <= len(name) <= 180
-            or re.search(r"[\\/:\x00-\x1f]", name)
-            or Path(name).suffix.lower() not in EXT
-        ):
-            raise Problem("仅接受 TXT、MD、CSV、TSV、JSON 或 LOG 文本。")
-        if not isinstance(body, str) or "\x00" in body:
-            raise Problem("文件不是可读文本。")
-        total += len(body.encode("utf-8"))
-        names.append(name)
-        parts.append(f"\n\n--- 材料 {len(names)}：{name} ---\n{body}\n--- 材料结束 ---")
-    if total > MAX_FILE_BYTES:
-        raise Problem("所有材料合计不能超过 96 KiB。")
-    trimmed = text.strip()
-    # A user-entered space before a slash is an explicit literal-text escape.
-    # The CLI uses that leading whitespace to bypass slash-command dispatch.
-    text = text.rstrip() if trimmed.startswith("/") and not text.startswith("/") else trimmed
-    if not trimmed:
-        raise Problem("请先输入消息；附件不会单独发送。" if files else "请先输入消息。")
-    return text, names, text + "".join(parts), model
+    try:
+        attachments = decode_attachments(files)
+        text.encode("utf-8")
+    except AttachmentError as exc:
+        raise Problem(str(exc)) from None
+    except UnicodeError:
+        raise Problem("输入文本编码无效。") from None
+    # Reject an empty/whitespace-only turn without changing ordinary text.
+    if not text.strip():
+        raise Problem("请先输入消息；附件不会单独发送。" if attachments else "请先输入消息。")
+    return text, attachments, text, model
 
 
 def parse_native_slash(text, skill=None):
-    """Return (built-in command, canonical CLI input), or None for ordinary text."""
+    """Recognize only supported native commands and explicitly selected Skills."""
     if skill is not None and (not isinstance(skill, str) or not SKILL_NAME.fullmatch(skill) or skill in RESERVED):
         raise Problem("Skill 名称无效。")
-    if text == "/" or re.match(r"^/\s", text):
+    # A plain message retains leading whitespace as the literal escape. An
+    # explicit Skill choice may remove indentation *before* the command name;
+    # everything after the name goes to Claude as one native argument block.
+    line = text.lstrip(" \t\r\n\u00a0\u3000") if skill is not None else text.rstrip()
+    if line == "/" or re.match(r"^/\s", line):
         raise Problem("请在斜杠菜单中选择命令。如需发送字面文本，请在 / 前加空格。")
-    match = _SLASH_TOKEN.match(text)
+    match = _SLASH_TOKEN.match(line)
     if not match:
         if skill is not None:
             raise Problem("Skill 与本轮输入不匹配。")
         return None
     name = match[1].lower()
-    if skill is not None and name != skill:
-        raise Problem("Skill 与本轮输入不匹配。")
-    if skill is None and name not in NATIVE_SLASH:
+    if skill is not None:
+        if name != skill:
+            raise Problem("Skill 与本轮输入不匹配。")
+        return name, "/" + name + line[match.end():]
+    if name not in NATIVE_SLASH:
         raise Problem("这不是墨港可提交给 Claude Code 的斜杠命令。发送字面文本时，请在 / 前加空格。")
-    if re.search(r"[\r\n\u2028\u2029]", text):
-        raise Problem("斜杠命令必须单独写在一行。发送字面文本时，请在 / 前加空格。")
-    argument = text[match.end():].strip()
-    if argument and skill is None and name != "compact":
+    if re.search(r"[\r\n\u2028\u2029]", line):
+        raise Problem("此命令必须单独写在一行。发送字面文本时，请在 / 前加空格。")
+    argument = line[match.end():].strip()
+    if argument and name != "compact":
         raise Problem(f"/{name} 不接受参数，请单独发送。")
     return name, "/" + name + (" " + argument if argument else "")
 
 
-def cli_stdin(prompt, slash=None):
-    if slash is None:
+def cli_stdin(prompt, slash=None, blocks=()):
+    if slash is None and not blocks:
         return prompt.encode("utf-8")
     # On resume, text input (or a JSON string content field) can be joined to
     # pending local-command output before the CLI looks for the leading slash.
     # A native text block keeps the new command separate even after /compact.
     return (json.dumps({
         "type": "user", "session_id": "", "parent_tool_use_id": None,
-        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+        "message": {"role": "user", "content": [{"type": "text", "text": prompt}, *blocks]},
     }, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def cli_env(profile=None):
+def cli_env(profile=None, *, access="read"):
     env = {**os.environ, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
            "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_RETRY_WATCHDOG": "0",
            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN": "0"}
     if profile:
         env.update(profile.settings.get("env", {}))
+    if access == "read":
+        env["ENABLE_TOOL_SEARCH"] = "false"
     return env
 
 
-def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="read", profile=None):
-    if access not in ACCESS_MODES or (slash and (access != "read" or profile)):
+def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="read", native_access="dontAsk", profile=None, attachments=False, attachment_dir=None):
+    if not confirmed_mode(access, native_access) or (slash and (access != "read" or profile or attachments)):
         raise Problem("工具权限选项无效。")
     interactive = access != "read"
     settings = dict(profile.settings) if profile else {}
-    if access == "manual":
-        settings["permissions"] = {"ask": ["*"]}
-        settings["sandbox"] = {"autoAllowBashIfSandboxed": False}
-    blocked = (*EXTRA_PROMPTS, *MANUAL_DETACHED) if access == "manual" else EXTRA_PROMPTS if interactive else ()
+    if access == "read" and not slash:
+        # New Claude Code versions hub deferred tool definitions across resumed
+        # turns. With search off the provider sees only this turn's tool list.
+        settings["env"] = {**settings.get("env", {}), "ENABLE_TOOL_SEARCH": "false"}
+    blocked = EXTRA_PROMPTS if interactive else ()
+    if interactive and access not in ("dontAsk", "bypassPermissions"):
+        blocked += MANUAL_DETACHED
     if profile:
         # User selected one native slash skill; don't let the model dispatch
         # additional installed skills through a tool in the same turn.
@@ -282,7 +276,7 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--print",
             "--verbose",
             "--input-format",
-            "stream-json" if slash or interactive or profile else "text",
+            "stream-json" if slash or interactive or profile or attachments else "text",
             "--output-format",
             "stream-json",
             "--include-partial-messages",
@@ -293,13 +287,14 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--mcp-config",
             '{"mcpServers":{}}',
             "--permission-mode",
-            {"read": "dontAsk", "manual": "default", "full": "bypassPermissions"}[access],
+            native_access,
             "--tools",
             "default" if interactive else "Read,Glob,Grep" if project else "",
             "--resume" if resumed or fork else "--session-id",
             source,
         ]
         + (["--permission-prompt-tool", "stdio"] if interactive else [])
+        + (["--add-dir", str(attachment_dir)] if attachment_dir else [])
         + (["--disallowedTools", ",".join(blocked)] if blocked else [])
         + (["--settings", json.dumps(settings, ensure_ascii=False, separators=(",", ":"))] if settings else [])
         + (["--disable-slash-commands"] if slash is None and not profile else
@@ -461,6 +456,10 @@ class Transcript:
 
 def explain_error(s, code=None):
     s = s.lower()
+    if ("bypasspermissions" in s or "--dangerously-skip-permissions" in s) and any(
+        marker in s for marker in ("cannot", "not allowed", "disabled", "not permitted", "sudo", "root")
+    ):
+        return "Claude Code 未允许完全访问。请切到「手动审批」重试；工作台不会自动重发。"
     if any(
         x in s
         for x in (
@@ -498,6 +497,8 @@ def explain_error(s, code=None):
         "not found" in s or "not support" in s or "unavailable" in s or "404" in s
     ):
         return "当前订阅可能不支持这个模型，请切回「跟随 CLI」重试。"
+    if any(x in s for x in ("invalid_request", "bad request", "api error: 400", "status code 400")):
+        return "服务商拒绝了本轮请求。请检查当前模型与工具权限是否受供应商支持；工作台不会自动重发。"
     if any(
         x in s
         for x in (

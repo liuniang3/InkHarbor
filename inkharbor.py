@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from engine import Problem, WIN, open_switch
 from service import Desk
+from attachments import MAX_TURN_BODY
 from update_install import Updater, acknowledge, finish_update, status_file
 
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "web"
@@ -61,14 +62,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def body(self):
+    def body(self, max_size=800_000):
         if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
             raise Problem("仅接受 JSON。", 415)
         try:
             n = int(self.headers.get("Content-Length", "-1"))
         except ValueError:
             n = -1
-        if not 0 <= n <= 800_000:
+        if not 0 <= n <= max_size:
             raise Problem("请求太大或长度不正确。", 413)
         try:
             d = json.loads(self.rfile.read(n))
@@ -120,6 +121,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.body()
                 open_switch()
                 return self.reply(200, {"ok": True})
+            if p == "/api/attachments/paste" and method == "POST":
+                return self.reply(200, d.paste_files(self.body()))
             if p == "/api/check" and method == "POST":
                 self.body()
                 return self.reply(200, d.health(refresh=True))
@@ -200,9 +203,15 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID, p)
             if m and method == "GET":
                 return self.reply(200, d.store.reference(m[1], m[2]))
+            m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID + "/outputs/" + UUID + "/(open|reveal)", p)
+            if m and method == "POST":
+                if self.body():
+                    raise Problem("只接受已验证的输出文件编号，不接受自定义文件路径。")
+                d.open_output(*m.groups())
+                return self.reply(200, {"ok": True})
             m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
             if m and method == "POST":
-                return self.reply(202, {"run": d.submit(m[1], self.body())})
+                return self.reply(202, {"run": d.submit(m[1], self.body(MAX_TURN_BODY))})
             m = re.fullmatch("/api/runs/" + UUID + "/approval/" + UUID, p)
             if m and method == "POST":
                 body = self.body()

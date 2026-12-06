@@ -86,7 +86,7 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             expect(page.get_by_text("可选：在命令后写要保留的重点。", exact=False)).to_be_visible()
             assert len(lab.mock.calls) == sent
 
-            page.get_by_label("选择文本材料").set_input_files(
+            page.get_by_label("选择图片或文件").set_input_files(
                 {"name": "草稿.txt", "mimeType": "text/plain", "buffer": "不应附上原生命令".encode()})
             expect(page.get_by_role("button", name="移除 草稿.txt")).to_be_visible()
             page.get_by_role("button", name="执行命令", exact=True).click()

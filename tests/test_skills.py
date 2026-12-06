@@ -5,8 +5,8 @@ from urllib.error import HTTPError
 
 import pytest
 
-from engine import Problem, parse_native_slash
-from offline_lab import Lab
+from engine import Problem, cli_stdin, parse_native_slash, user_turn
+from offline_lab import Lab, SKILL_MULTILINE_ARGUMENT
 from skills_catalog import SkillProfile, native_skill_entries
 
 
@@ -46,9 +46,52 @@ def test_native_catalog_projection_filters_commands_and_account_data():
     ]}, SkillProfile("user", {}))
     assert set(rows) == {"simplify", "user-fixture"} and rows["user-fixture"]["source"] == "personal"
     assert "account" not in rows
-    for text, name in [("/clear", "clear"), ("/abc", "xyz"), ("/abc\n/clear", "abc"), ("plain", "foo")]:
+    for text, name in [("/clear", "clear"), ("/abc", "xyz"), ("  /abc\n/clear", "xyz"), ("plain", "foo")]:
         with pytest.raises(Problem):
             parse_native_slash(text, name)
+
+
+@pytest.mark.parametrize("indent", ["", "  ", "\t\n\u3000", "\u00a0"])
+def test_multiline_skill_stdin_one_message_preserves_arguments(indent):
+    args = "\n" + SKILL_MULTILINE_ARGUMENT + "  \n"
+    text = indent + "/MultiLine-qa" + args
+    saved, _, prompt, _ = user_turn({"text": text})
+    assert saved == prompt == text
+    name, invocation = parse_native_slash(prompt, "multiline-qa")
+    assert name == "multiline-qa" and invocation == "/multiline-qa" + args
+    wire = cli_stdin(invocation, True)
+    assert len(wire.splitlines()) == 1
+    assert json.loads(wire)["message"]["content"] == [{"type": "text", "text": invocation}]
+    if indent:
+        assert parse_native_slash(prompt) is None
+
+
+def test_indented_multiline_skill_is_native_first_turn_with_full_access(desk):
+    lab, project, _, _, _, cid = desk
+    name = "multiline-skill-qa"
+    fixture_skill(project / ".claude", name, "disable-model-invocation: true\n")
+    route = lab.api("health")["routeId"]
+    path = f"chats/{cid}"
+    text = "  /" + name + "\n" + SKILL_MULTILINE_ARGUMENT + "  \n"
+    before = len(lab.mock.calls)
+    with pytest.raises(HTTPError) as missing:
+        lab.api(path + "/turn", "POST", {"text": "  /not-installed-qa\n不应发送。",
+                                         "skill": "not-installed-qa", "expectedRoute": route})
+    assert missing.value.code == 409 and len(lab.mock.calls) == before
+    assert not lab.api(path)["messages"]
+    run = lab.api(path + "/turn", "POST", {"text": text, "skill": name, "expectedRoute": route,
+                     "access": "bypassPermissions", "confirmFullAccess": True})["run"]
+    snap, frames = lab.finish(run)
+    assert snap["state"] == "done" and "已加载技能" in snap["text"] and snap["access"] == "bypassPermissions"
+    assert all(not f["approvals"] for f in frames) and len(lab.mock.calls) == before + 1
+    wire = lab.mock.calls[-1]
+    assert wire["native_skill_expanded"] and wire["skill_multiline_argument"]
+    messages = lab.api(path)["messages"]
+    assert messages[0]["text"] == text and messages[1]["meta"]["skill"] == name
+    identity = lab.api(path + "/identity")
+    assert identity["native"]
+    assert lab.finish(lab.turn(cid, "Continue this same session."))[0]["state"] == "done"
+    assert lab.api(path + "/identity") == identity
 
 
 def test_personal_project_legacy_discover_run_and_refresh_without_other_configuration(desk):
@@ -117,8 +160,8 @@ def test_skill_permission_profile_and_forked_native_result(desk):
 
     lab, project, _, pid, _, cid = desk
     root = project / ".claude"
-    fixture_skill(root, "permission-skill-qa", "allowed-tools: Write\n", "INK_NATIVE_SKILL_QA SKILL_BODY_QA $ARGUMENTS")
-    fixture_skill(root, "forked-skill-qa", "context: fork\nallowed-tools: Write\n", "INK_NATIVE_SKILL_QA SKILL_BODY_QA $ARGUMENTS")
+    fixture_skill(root, "permission-skill-qa", "", "INK_NATIVE_SKILL_QA SKILL_BODY_QA $ARGUMENTS")
+    fixture_skill(root, "forked-skill-qa", "context: fork\n", "INK_NATIVE_SKILL_QA SKILL_BODY_QA $ARGUMENTS")
     route = lab.api("health")["routeId"]
 
     def submit(name, access, target, chat=cid):

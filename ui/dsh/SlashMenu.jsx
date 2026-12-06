@@ -9,14 +9,18 @@ const commandPrefix = /^\/([a-z0-9_:-]*)$/i;
 const lineBreak = /[\r\n\u2028\u2029]/;
 
 function readCommand(text, commands) {
-  // Keep leading whitespace: users can explicitly send a slash as text.
-  const line = text.trimEnd();
-  if (line === "/" || /^\/\s/.test(line)) return { name: "" };
+  const raw = text.trimEnd();
+  const line = raw.replace(/^[ \t\r\n\u00a0\u3000]+/, "");
+  const indented = line !== raw;
+  if (line === "/" || /^\/\s/.test(line)) return indented ? null : { name: "" };
   const match = commandShape.exec(line);
   if (!match) return null;
   const name = match[1].toLowerCase();
-  return { name, args: line.slice(match[0].length).trim(), multiline: lineBreak.test(line),
-    entry: commands.find(c => c.name === name) };
+  const entry = commands.find(c => c.name === name);
+  // For indented Skills, including ones whose catalogue is still loading, the
+  // composer asks for intent. Keep the legacy literal escape for other commands.
+  if (indented && (entry?.kind === "native" || entry?.kind === "local")) return null;
+  return { name, args: line.slice(match[0].length).trim(), multiline: lineBreak.test(line), entry, indented };
 }
 
 export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, nativeReady, models, efforts, onChange, notify,
@@ -37,7 +41,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
     shortcut("skills", "查看 Claude Code 的本机 Skills"),
     shortcut("reload-skills", "重新发现已安装和当前项目的 Skills"),
     ...(skillRows || []).map(row => ({ ...row, kind: "skill", acceptsArgs: true,
-      hint: row.argument ? `参数：${row.argument} · 由 Claude Code 原生加载 Skill。` : "由 Claude Code 原生加载 Skill，可在名称后输入任务参数。" })),
+      hint: row.argument ? `参数：${row.argument} · 由 Claude Code 原生加载 Skill。可换行输入。` : "由 Claude Code 原生加载 Skill；可在名称后空格或换行输入参数。" })),
   ];
   const intent = readCommand(text, commands);
   const prefix = commandPrefix.exec(text);
@@ -79,7 +83,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
   }
   function show() {
     if (text.trim() && (rows === null || intent?.multiline)) {
-      notify("斜杠命令需单独输入。当前草稿未改动。");
+      notify("命令菜单不会替换有内容的草稿。当前草稿未改动。");
       input.current?.focus({ preventScroll: true });
       return;
     }

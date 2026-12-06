@@ -361,6 +361,16 @@ class Store:
                 r["messages"].append(d)
             return r
 
+    def output(self, cid, mid, oid):
+        with self.lock:
+            row = self.db.execute("select meta from messages where chat=? and id=? and role='assistant' and state='done'",
+                                  (cid, mid)).fetchone()
+            if row:
+                for entry in json.loads(row["meta"]).get("outputs", []):
+                    if entry.get("id") == oid:
+                        return entry["relative"]
+        raise Problem("找不到这个输出文件。", 404)
+
     def reference(self, cid, mid):
         with self.lock:
             r = self.db.execute(

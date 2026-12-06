@@ -8,6 +8,8 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Archive, ArrowDown, ChevronDown, ChevronUp, Copy, FileText, FolderOpen, GitFork, Link2, Paperclip, Scan, X } from "lucide-react";
 import { parseRef, refParts, refUrlTransform, remarkInternalLinks, RefButton, uriFor } from "../references.jsx";
+import { FileAction, outputAt } from "./FileAction.jsx";
+import { accessName } from "../permissions.js";
 import shell from "./ConversationRoot.module.css";
 import chatCss from "./ChatView.module.css";
 import rail from "./TurnNavigator.module.css";
@@ -56,7 +58,7 @@ function TurnNavigator({ turns, selected, go }) {
     </div>}
   </div></div>;
 }
-export function Transcript({ detail, anchor, jump, onLocated, notify, view, setView, titles, onCopyRef, onOpenRef, onFork, allowFork, Mark }) {
+export function Transcript({ detail, anchor, jump, onLocated, notify, view, setView, titles, onCopyRef, onOpenRef, onFork, allowFork, Mark, onOutput, onOutputMenu }) {
   const turns = useMemo(() => splitTurns(detail.messages), [detail.messages]);
   const [selection, setSelection] = useState(null), [follow, setFollow] = useState(true);
   const elements = useRef(new Map()), stream = useRef(null), tail = useRef(true);
@@ -100,20 +102,28 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
           {detail.fork_source && <button className="dshForkBack" type="button" onClick={() => onOpenRef({ cid: detail.fork_source })}><GitFork size={14}/> 打开来源会话</button>}
           {detail.messages.map(m => {
             const text = m.text || "", user = m.role === "user", focused = anchor?.mid === m.id;
+            const outputs = m.meta?.outputs || [];
+            const findOutput = href => outputAt(outputs, href, detail.workspace?.path);
+            const outputButton = (file, children) => <FileAction key={file.id} file={file}
+              open={() => onOutput(detail.id, m.id, file, "open")}
+              context={e => onOutputMenu(e, detail.id, m.id, file)}>{children}</FileAction>;
             const refButton = (reference, label, key) => <RefButton key={key} reference={reference} title={titles.get(reference.cid)} open={() => onOpenRef(reference, m.id)}>{label}</RefButton>;
             return <article className={cx("msg", user ? "fromUser" : "fromClaude", focused && "refTarget")} key={m.id}
               data-message-id={m.id} tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
               <div className="msgAuthor">{user ? <span className="person">你</span> : <Mark small />}<b>{user ? "你" : (m.meta?.slash || m.meta?.skill) ? `Claude Code · /${m.meta.slash || m.meta.skill}` : "Claude"}</b>
-                {!user && <span className="microlabel">{m.meta?.access === "manual" ? "手动审批" : m.meta?.access === "full" ? "完全访问" : "CLAUDE CODE"}</span>}
+                {!user && <span className="microlabel">{m.meta?.access && m.meta.access !== "read" ? accessName(m.meta.access) : "CLAUDE CODE"}</span>}
                 {focused && <span className="targetTag"><Link2 size={12}/> 已定位</span>}
                 <time title={labelDate(m.created)}>{labelDate(m.created)}</time>
               </div>
               {!!m.meta?.tools?.length && <details className="dshProcess"><summary>CLI 工具 · {m.meta.tools.length} 次</summary><ul>{m.meta.tools.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
               {user ? <div className="userbody">{refParts(text).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div> :
-                <div className="md"><Markdown remarkPlugins={[remarkGfm, remarkInternalLinks]} skipHtml urlTransform={refUrlTransform} components={{ ...mdComponents, a: props => {
+                <div className="md"><Markdown remarkPlugins={[remarkGfm, remarkInternalLinks]} skipHtml urlTransform={(url, key) => key === "href" && findOutput(url) ? url : refUrlTransform(url, key)} components={{ ...mdComponents, a: props => {
                   const reference = parseRef(props.href);
-                  return reference ? refButton(reference, props.children === props.href ? null : props.children) : mdComponents.a(props);
+                  if (reference) return refButton(reference, props.children === props.href ? null : props.children);
+                  const output = findOutput(props.href);
+                  return output ? outputButton(output, props.children) : mdComponents.a(props);
                 } }}>{text}</Markdown></div>}
+              {!!outputs.length && <div className="dshOutputFiles" aria-label="生成文件">{outputs.map(file => outputButton(file))}</div>}
               {!!m.files?.length && <div className="inlinefiles">{m.files.map((n, i) => <span key={i}><Paperclip size={12}/>{n}</span>)}</div>}
               {!user && m.state === "running" && <span className="typing"><span />{text ? "正在生成" : "正在等待 CLI 回复"}</span>}
               {m.note && <div className={cx("notebox", m.state === "error" && "warn")}>{m.note}</div>}
@@ -166,10 +176,13 @@ function Trajectory({ turns, open, allowFork, onFork }) {
     {!displayed.length && <p className="loading">没有符合筛选的回合。</p>}
   </section>;
 }
-export function SessionDetails({ detail, full, setFull, close, copy, show, archive, go }) {
+export function SessionDetails({ detail, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu }) {
   const [tab, setTab] = useState("details");
   const rows = detail.messages.filter(m => m.role === "assistant");
-  const files = detail.messages.flatMap(m => (m.files || []).map((name, i) => ({ name, key: m.id+":"+i, mid: m.id })));
+  const files = detail.messages.flatMap(m => [
+    ...(m.files || []).map((name, i) => ({ name, key: m.id+":"+i, mid: m.id })),
+    ...(m.meta?.outputs || []).map(file => ({ file, key: m.id+":"+file.id, mid: m.id })),
+  ]);
   const measure = field => rows.some(r => Number.isInteger(r.meta?.[field])) ? rows.reduce((v, r) => v + (r.meta?.[field] || 0), 0) : null;
   return <aside className={cx("dshDetails", full && "dshDetailsFull")} aria-label="会话详情面板">
     <div className="dshDetailsHead"><b>会话详情</b><button type="button" className="icon" aria-pressed={full} aria-label={full ? "退出全屏详情" : "全屏查看详情"} onClick={() => setFull(!full)}><Scan size={17}/></button><button type="button" className="icon" aria-label="关闭会话详情" onClick={close}><X size={17}/></button></div>
@@ -182,6 +195,7 @@ export function SessionDetails({ detail, full, setFull, close, copy, show, archi
       <div className="dshDetailsActions"><button className="copy" type="button" onClick={copy}><Link2 size={14}/> 复制会话链接</button>
         {detail.project && <button type="button" className="copy" onClick={() => show(detail.project)}><FolderOpen size={14}/> 在资源管理器中打开</button>}
         {detail.archived && <button type="button" className="copy" onClick={archive}><Archive size={14}/> 恢复会话</button>}</div>
-    </div> : <ul className="dshDetailFiles">{files.map(f => <li key={f.key}><button type="button" className="copy" onClick={() => go(f.mid)}><FileText size={15}/>{f.name}</button></li>)}{!files.length && <li className="desc">本会话没有附件。</li>}</ul>}
+    </div> : <ul className="dshDetailFiles">{files.map(f => <li key={f.key}>{f.file ? <FileAction file={f.file} open={() => onOutput(detail.id, f.mid, f.file, "open")}
+      context={e => onOutputMenu(e, detail.id, f.mid, f.file)} /> : <button type="button" className="copy" onClick={() => go(f.mid)}><FileText size={15}/>{f.name}</button>}</li>)}{!files.length && <li className="desc">本会话没有附件。</li>}</ul>}
   </aside>;
 }

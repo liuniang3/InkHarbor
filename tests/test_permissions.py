@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from urllib.error import HTTPError
 
 import pytest
@@ -34,13 +35,15 @@ def await_approval(lab, rid):
 
 def test_native_permissions_manual_deny_allow_then_full_and_readonly(desk):
     lab, project, cid = desk
-    # Existing CLI allow rules cannot silently approve manual-mode requests.
+    # Native manual mode prompts when no matching allow rule exists.
     cfg = lab.cfg / "settings.json"
     config = json.loads(cfg.read_text("utf-8"))
-    config["permissions"] = {"allow": ["Read", "Write", "Bash"]}
+    config["permissions"] = {"ask": ["Read", "Bash"]}
+    config["env"]["ENABLE_TOOL_SEARCH"] = "true"
     cfg.write_text(json.dumps(config), "utf-8")
     settings = lab.api("health")
-    assert settings["permissionModes"] == ["read", "manual", "full"]
+    assert settings["permissionModes"] == ["read", *settings["nativePermissionModes"]]
+    assert {"manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"} <= set(settings["nativePermissionModes"])
     turn = f"chats/{cid}/turn"
 
     def submit(text, access, **more):
@@ -70,7 +73,7 @@ def test_native_permissions_manual_deny_allow_then_full_and_readonly(desk):
     (project / "read.txt").write_text("test existing", "utf-8")
     rid = submit("PERMISSION_QA_READ=read.txt", "manual")
     approval = await_approval(lab, rid)
-    assert approval["tool"] == "Read"  # CLI's '*' ask rule also covers normally auto-approved reads.
+    assert approval["tool"] == "Read"  # Explicit native 'ask' rule covers otherwise auto-approved reads.
     lab.api(f"runs/{rid}/approval/{approval['id']}", "POST", {"decision": "deny"})
     assert "CLI 未执行" in lab.finish(rid)[0]["text"]
     rid = submit("PERMISSION_QA_BASH=echo", "manual")
@@ -80,16 +83,16 @@ def test_native_permissions_manual_deny_allow_then_full_and_readonly(desk):
     assert "CLI 未执行" in lab.finish(rid)[0]["text"]
 
     with pytest.raises(HTTPError) as denied:
-        submit("PERMISSION_QA_WRITE=unconfirmed.txt", "full")
+        submit("PERMISSION_QA_WRITE=unconfirmed.txt", "bypassPermissions")
     assert denied.value.code == 409 and not (project / "unconfirmed.txt").exists()
-    rid = submit("PERMISSION_QA_WRITE=full.txt", "full", confirmFullAccess=True)
+    rid = submit("PERMISSION_QA_WRITE=full.txt", "bypassPermissions", confirmFullAccess=True)
     s, frames = lab.finish(rid)
-    assert s["state"] == "done" and s["access"] == "full" and all(not f["approvals"] for f in frames)
+    assert s["state"] == "done" and s["access"] == "bypassPermissions" and all(not f["approvals"] for f in frames)
     assert (project / "full.txt").read_text("utf-8") == "permission test marker\n"
     rid = lab.turn(cid, "PERMISSION_QA_WRITE=readonly.txt")
     s, _ = lab.finish(rid)
-    assert s["access"] == "read" and not (project / "readonly.txt").exists()
-    assert not any(tool == "Write" for tool in lab.mock.calls[-1]["tools"])
+    assert s["state"] == "done" and s["access"] == "read" and not (project / "readonly.txt").exists()
+    assert len(lab.mock.calls) > 0 and set(lab.mock.calls[-1]["tools"]) <= {"Read", "Glob", "Grep"}
 
 
 def test_stopping_retires_pending_approval(desk):
@@ -141,3 +144,59 @@ def test_expired_approval_is_denied_not_reused():
     frame = json.loads(sink.getvalue())
     assert frame["response"]["response"]["behavior"] == "deny" and frame["response"]["response"]["interrupt"] is True
     assert not job.snapshot()["approvals"]
+
+
+def test_cli_help_supports_current_and_legacy_manual_alias():
+    from cli_control import confirmed_mode, discover_permissions
+
+    current = '''  --permission-mode <mode>     Permission mode
+                         (choices: "acceptEdits", "auto",
+                         "bypassPermissions", "manual", "dontAsk", "plan")
+    --setting-sources <sources>  Other choices (user, project, local)
+'''
+    legacy = current.replace('"manual"', '"default"')
+    assert discover_permissions(current) == {mode: mode for mode in
+        ['manual', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']}
+    assert discover_permissions(legacy)['manual'] == 'default'
+    assert discover_permissions(current.replace('"plan"', '"futureMode"'))['futureMode'] == 'futureMode'
+    assert confirmed_mode('manual', 'default') and confirmed_mode('read', 'dontAsk')
+    assert not confirmed_mode('plan', 'default') and not confirmed_mode('auto', None)
+
+
+def test_native_accept_edits_plan_dont_ask_and_auto(desk):
+    lab, project, _ = desk
+    settings = lab.api('health')
+    pid = lab.api('projects', 'POST', {'path': str(project)})['project']['id']
+
+    def submit(mode, text, success):
+        cid = lab.api('chats', 'POST', {'project': pid})['id']
+        path = f'chats/{cid}'
+        rid = lab.api(path + '/turn', 'POST', {'text': text, 'access': mode, 'expectedRoute': settings['routeId']})['run']
+        rev = -1
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            frame = lab.api(f'runs/{rid}?after={rev}')
+            rev = frame['rev']
+            if frame['approvals']:
+                assert mode == 'plan' and not success
+                for req in frame['approvals']:
+                    lab.api(f'runs/{rid}/approval/{req["id"]}', 'POST', {'decision': 'deny'})
+            if frame['state'] != 'running':
+                break
+        assert frame['state'] == 'done', frame
+        assert frame['access'] == mode and lab.api(path)['messages'][-1]['meta']['access'] == mode
+        if text.startswith('PERMISSION_QA_WRITE='):
+            assert (project / text.split('=', 1)[1]).exists() is success
+            assert ('CLI 已执行' if success else 'CLI 未执行') in frame['text']
+
+    submit('acceptEdits', 'PERMISSION_QA_WRITE=accepted-edit.txt', True)
+    submit('plan', 'PERMISSION_QA_WRITE=plan-must-not-write.txt', False)
+    submit('dontAsk', 'PERMISSION_QA_WRITE=dont-ask-denied.txt', False)
+    path = lab.cfg / 'settings.json'
+    config = json.loads(path.read_text('utf-8'))
+    config['permissions'] = {'allow': ['Write']}
+    path.write_text(json.dumps(config), 'utf-8')
+    submit('dontAsk', 'PERMISSION_QA_WRITE=dont-ask-rule-allows.txt', True)
+    submit('manual', 'PERMISSION_QA_WRITE=manual-native-rule-allows.txt', True)
+    if 'auto' in settings['nativePermissionModes']:
+        submit('auto', 'Simple offline automatic-mode connection check', True)

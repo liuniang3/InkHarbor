@@ -212,3 +212,20 @@ body {
   .dshShell .toolsleft .accesspick select { max-width: 90px; }
   .dshShell .composetools > .send { flex: 0 0 auto; }
 }
+
+.dshShell .slashHint { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 9px; }
+.dshShell .slashLiteral { font: inherit; color: var(--green); text-decoration: underline; text-underline-offset: 2px; padding: 2px 4px; }
+.dshShell .slashLiteral:disabled { opacity: .55; }
+
+/* DSH local-file affordance: both Markdown file links and output chips share native actions. */
+.dshOutputFiles { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.dshOutputCard, .dshOutputLink { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; color: inherit; cursor: pointer; min-width: 0; }
+.dshOutputCard svg, .dshOutputLink svg, .chips > span > svg, .chips > span > button { flex: none; }
+.dshOutputCard span, .dshOutputLink span, .chips > span > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: inherit; }
+.dshOutputCard { background: var(--surface, #f6f6f6); border: 1px solid var(--line, #d7dbe1); padding: 5px 9px; border-radius: 6px; }
+.dshOutputCard:hover { border-color: currentColor; }
+.dshOutputLink { background: none; border: 0; padding: 0; font: inherit; text-decoration: underline; vertical-align: baseline; }
+.dshOutputLink:focus-visible, .dshOutputCard:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.chips > span { max-width: 100%; min-width: 0; }
+.pasteFiles { padding-inline: 6px; }
+.accesspick select { max-width: 9rem; text-overflow: ellipsis; }
