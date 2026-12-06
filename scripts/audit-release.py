@@ -89,6 +89,13 @@ def asset_audit(d):
     z = car.open_embedded_archive("PYZ.pyz")
     for mod in z.toc:
         scan("PYZ:" + mod, z.extract(mod, raw=True) or b"")
+    expected_web = {
+        n for n in (root / "PUBLISH_FILES.txt").read_text("utf-8-sig").splitlines()
+        if n.startswith("web/")
+    }
+    actual_web = {n.replace("\\", "/") for n in car.toc if n.startswith(("web\\", "web/"))}
+    if actual_web != expected_web:
+        fail("Packed web assets differ from the publication allowlist.")
     for name in car.toc:
         if name == "PYZ.pyz":
             continue

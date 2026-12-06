@@ -3,9 +3,12 @@
  * ChatView flow/width, TurnNavigator ladder/preview and sticky Trajectory turns.
  * The only data source is InkHarbor's projection of Claude Code stream-json.
  */
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
+import { remarkReplyMath } from "./mathCompatibility.ts";
 import { Archive, ArrowDown, ChevronDown, ChevronUp, Copy, FileText, FolderOpen, GitFork, Link2, Paperclip, Scan, X } from "lucide-react";
 import { parseRef, refParts, refUrlTransform, remarkInternalLinks, RefButton, uriFor } from "../references.jsx";
 import { FileAction, outputAt } from "./FileAction.jsx";
@@ -22,10 +25,31 @@ const labelDate = stamp => stamp ? new Date(stamp).toLocaleString("zh-CN", { hou
 const integer = n => Number.isInteger(n) ? n.toLocaleString("zh-CN") : "—";
 const duration = n => Number.isInteger(n) ? `${(n / 1000).toFixed(1)} 秒` : "—";
 const stateLabel = { running: "进行中", done: "完成", error: "失败", stopped: "已停止" };
+const ReplyLinks = createContext(null);
+const EMPTY_OUTPUTS = [];
+const streamPlugins = [remarkGfm, remarkInternalLinks];
+const settledPlugins = [remarkGfm, remarkReplyMath, remarkInternalLinks];
+const mathRender = [[rehypeKatex, { trust: false, maxExpand: 500, maxSize: 32 }]];
+function ReplyLink({ href, children }) {
+  const { findOutput, refButton, outputButton } = useContext(ReplyLinks);
+  const reference = parseRef(href);
+  if (reference) return refButton(reference, children === href ? null : children);
+  const output = findOutput(href);
+  if (output) return outputButton(output, children);
+  return /^https?:\/\//i.test(href || "") ? <a href={href} target="_blank" rel="noreferrer noopener">{children}</a> : <span>{children}</span>;
+}
 const mdComponents = {
   img: ({ alt }) => <span className="imagelabel">[图片：{alt || "未自动加载"}]</span>,
-  a: ({ href, children }) => /^https?:\/\//i.test(href || "") ? <a href={href} target="_blank" rel="noreferrer noopener">{children}</a> : <span>{children}</span>,
+  a: ReplyLink,
 };
+// Like DSH, defer TeX layout until the reply settles. Link actions read current
+// context separately so unrelated updates don't reparse settled replies.
+const ReplyMarkdown = memo(function ReplyMarkdown({ text, streaming, outputs, workspace }) {
+  return <div className="md"><Markdown remarkPlugins={streaming ? streamPlugins : settledPlugins}
+    rehypePlugins={streaming ? undefined : mathRender} skipHtml
+    urlTransform={(url, key) => key === "href" && outputAt(outputs, url, workspace) ? url : refUrlTransform(url, key)}
+    components={mdComponents}>{text}</Markdown></div>;
+});
 export function SessionTabs({ view, setView }) {
   const tabs = [["chat", "对话"], ["trajectory", "轨迹"]];
   return <div className={cx(shell.tabs, "dshViewTabs") }><div className={shell.viewTabs} role="tablist" aria-label="会话视图">
@@ -102,7 +126,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
           {detail.fork_source && <button className="dshForkBack" type="button" onClick={() => onOpenRef({ cid: detail.fork_source })}><GitFork size={14}/> 打开来源会话</button>}
           {detail.messages.map(m => {
             const text = m.text || "", user = m.role === "user", focused = anchor?.mid === m.id;
-            const outputs = m.meta?.outputs || [];
+            const outputs = m.meta?.outputs || EMPTY_OUTPUTS;
             const findOutput = href => outputAt(outputs, href, detail.workspace?.path);
             const outputButton = (file, children) => <FileAction key={file.id} file={file}
               open={() => onOutput(detail.id, m.id, file, "open")}
@@ -117,12 +141,9 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               </div>
               {!!m.meta?.tools?.length && <details className="dshProcess"><summary>CLI 工具 · {m.meta.tools.length} 次</summary><ul>{m.meta.tools.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
               {user ? <div className="userbody">{refParts(text).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div> :
-                <div className="md"><Markdown remarkPlugins={[remarkGfm, remarkInternalLinks]} skipHtml urlTransform={(url, key) => key === "href" && findOutput(url) ? url : refUrlTransform(url, key)} components={{ ...mdComponents, a: props => {
-                  const reference = parseRef(props.href);
-                  if (reference) return refButton(reference, props.children === props.href ? null : props.children);
-                  const output = findOutput(props.href);
-                  return output ? outputButton(output, props.children) : mdComponents.a(props);
-                } }}>{text}</Markdown></div>}
+                <ReplyLinks.Provider value={{ findOutput, refButton, outputButton }}>
+                  <ReplyMarkdown text={text} streaming={m.state === "running"} outputs={outputs} workspace={detail.workspace?.path} />
+                </ReplyLinks.Provider>}
               {!!outputs.length && <div className="dshOutputFiles" aria-label="生成文件">{outputs.map(file => outputButton(file))}</div>}
               {!!m.files?.length && <div className="inlinefiles">{m.files.map((n, i) => <span key={i}><Paperclip size={12}/>{n}</span>)}</div>}
               {!user && m.state === "running" && <span className="typing"><span />{text ? "正在生成" : "正在等待 CLI 回复"}</span>}

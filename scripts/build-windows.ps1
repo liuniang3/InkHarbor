@@ -5,7 +5,11 @@ $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $dist=[IO.Path]::GetFullPath($OutputDirectory);$work=[IO.Path]::GetFullPath($BuildDirectory)
 Push-Location $root
 try {
-  foreach($file in @('web/app.js','web/app.css','web/notices.txt')){if(!(Test-Path $file)){throw 'Run npm ci and npm run build first.'}}
+  $expectedWeb = @(Get-Content -LiteralPath 'PUBLISH_FILES.txt' | Where-Object { $_.StartsWith('web/') })
+  $actualWeb = @(Get-ChildItem -LiteralPath 'web' -Force -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') })
+  if (!$actualWeb -or (Compare-Object $expectedWeb $actualWeb -CaseSensitive)) {
+    throw 'Packaged web assets differ from PUBLISH_FILES.txt. Build in a clean tree.'
+  }
   & $Python -m PyInstaller --noconfirm --onefile --windowed --name InkHarbor --icon (Join-Path $root 'packaging/inkharbor.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work inkharbor.py
   if($LASTEXITCODE -ne 0){throw 'Windows package failed'}
 } finally {Pop-Location}

@@ -4,6 +4,19 @@ import path from "node:path";
 const { metafile } = await build({
   entryPoints: ["ui/app.jsx"],
   outfile: "web/app.js",
+  assetNames: "fonts/[name]",
+  loader: { ".woff2": "file" },
+  plugins: [{
+    name: "katex-woff2",
+    setup(builder) {
+      // The supported browsers need only WOFF2. Serve the unmodified fonts
+      // from the packaged app; no data URLs, CDN or changes to font-src.
+      builder.onLoad({ filter: /[\\/]katex[\\/]dist[\\/]katex\.min\.css$/ }, ({ path }) => ({
+        loader: "css",
+        contents: fs.readFileSync(path, "utf8").replace(/,\s*url\([^()]+\.(?:woff|ttf)\)\s*format\("(?:woff|truetype)"\)/g, ""),
+      }));
+    },
+  }],
   bundle: true,
   minify: true,
   metafile: true,
@@ -14,6 +27,12 @@ const { metafile } = await build({
   legalComments: "eof",
   logLevel: "info",
 });
+const expectedFonts = fs.readFileSync("PUBLISH_FILES.txt", "utf8").split(/\r?\n/)
+  .filter((p) => p.startsWith("web/fonts/")).sort();
+const builtFonts = Object.keys(metafile.outputs).filter((p) => p.startsWith("web/fonts/")).sort();
+if (!builtFonts.length || JSON.stringify(builtFonts) !== JSON.stringify(expectedFonts)) {
+  throw new Error("Built fonts differ from the publication allowlist");
+}
 const packages = new Set();
 for (const key of new Set(
   Object.values(metafile.outputs).flatMap((o) =>

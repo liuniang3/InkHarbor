@@ -8,6 +8,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SKILL_MULTILINE_ARGUMENT = "ARG_VALUE_17 多行参数\n\n  保留这行的缩进。\n/clear 这一行是参数，不是第二条命令。"
 INLINE_SLASH_DRAFT = "保留前文 /skills C:/tail/path\nINK_INLINE_SLASH_QA"
 LITERAL_SKILL_DRAFT = "  /personal-skill-qa\nINK_LITERAL_SKILL_171\n\n  保留缩进与结尾。  \n"
+MARKDOWN_STREAM_PREFIX = "## 流式预览\n\n完整行内公式 $x^2$。\n\n$$\n\\frac{1"
+MARKDOWN_STREAM_END = "}{2}\n$$\n\n排版完成。"
+MARKDOWN_STREAM_PROMPT = "MARKDOWN_STREAM_QA"
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -184,6 +187,8 @@ class Mock(BaseHTTPRequestHandler):
                 txt = "引用验收：只有定位标记。"
         elif "FILE_MARKER" in last:
             txt = "材料摘要：南山样本。" if "南山样本" in last else "未收到材料。"
+        elif MARKDOWN_STREAM_PROMPT in last:
+            txt = MARKDOWN_STREAM_PREFIX + MARKDOWN_STREAM_END
         elif "SLOW_REQUEST" in last:
             txt = "正在逐步生成这一段较长的示例内容。" * 10
         else:
@@ -260,13 +265,23 @@ class Mock(BaseHTTPRequestHandler):
                     index=0,
                     content_block={"type": "text", "text": ""},
                 )
-                for i in range(0, len(txt), 3):
-                    emit(
-                        "content_block_delta",
-                        index=0,
-                        delta={"type": "text_delta", "text": txt[i : i + 3]},
-                    )
-                    time.sleep(0.33 if "SLOW_REQUEST" in last else 0.10)
+                if MARKDOWN_STREAM_PROMPT in last:
+                    # Exercise the service's real snapshot throttle, not one burst
+                    # that might be coalesced with the CLI initialize event.
+                    for i in range(0, len(MARKDOWN_STREAM_PREFIX), 9):
+                        emit("content_block_delta", index=0, delta={"type": "text_delta", "text": MARKDOWN_STREAM_PREFIX[i : i + 9]})
+                        time.sleep(0.15)
+                    if gate := getattr(self.server, "markdown_continue", None):
+                        gate.wait(45)
+                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": MARKDOWN_STREAM_END})
+                else:
+                    for i in range(0, len(txt), 3):
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={"type": "text_delta", "text": txt[i : i + 3]},
+                        )
+                        time.sleep(0.33 if "SLOW_REQUEST" in last else 0.10)
             emit("content_block_stop", index=0)
             emit(
                 "message_delta",

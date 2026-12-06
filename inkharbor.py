@@ -11,6 +11,7 @@ from update_install import Updater, acknowledge, finish_update, status_file
 
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "web"
 UUID = r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+KATEX_FONT = re.compile(r"/fonts/KaTeX_[A-Za-z0-9]+-[A-Za-z]+\.woff2")
 
 
 class Server(ThreadingHTTPServer):
@@ -259,6 +260,10 @@ class Handler(BaseHTTPRequestHandler):
                 ".txt": "text/plain",
             }[f.suffix]
             return self.reply(200, f.read_bytes(), mime + "; charset=utf-8")
+        if method == "GET" and KATEX_FONT.fullmatch(p):
+            f = ASSETS / p[1:]
+            if f.is_file():
+                return self.reply(200, f.read_bytes(), "font/woff2")
         raise Problem("未找到页面。", 404)
 
     def handle_method(self):
