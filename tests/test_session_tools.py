@@ -268,7 +268,7 @@ def test_exact_project_discovery_archive_delete_and_refresh(lab):
 
 def native_turn(lab, folder):
     sid = str(uuid.uuid4())
-    args = cli_args(official_cli(), sid, False, "default", project=True)
+    args = [*official_cli(), "--print", "--session-id", sid]
     p = subprocess.run(
         args, cwd=folder, env=lab.env, input=b"PINE-27", capture_output=True, timeout=30
     )
@@ -419,8 +419,12 @@ def test_attach_existing_background_without_stopping_worker(lab):
                 and x.get("kind") == "background"
                 and x.get("status") == "idle"
             ]
+            # CLI can report idle before its first JSONL flush. Wait for the
+            # record so this checks discovery rather than writer timing.
             if matches:
-                break
+                logs = list(long_path(lab.cfg / "projects").glob("*/" + matches[0]["sessionId"] + ".jsonl"))
+                if logs and records(logs[0], folder):
+                    break
             time.sleep(0.25)
         else:
             pytest.fail("fixture background session not ready")

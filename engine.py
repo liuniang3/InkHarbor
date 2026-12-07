@@ -4,14 +4,13 @@ import json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, uuid
 from collections import OrderedDict
 from pathlib import Path
 from routes import RouteGuard, route_status
-from metrics import Meter
+from metrics import Meter, model_id
 from attachments import AttachmentError, decode_attachments
-from cli_control import EXTRA_PROMPTS, MANUAL_DETACHED, TOOL_NAME, discover_permissions, confirmed_mode
+from cli_control import TOOL_NAME, discover_permissions, confirmed_mode
 from skills_catalog import SKILL_NAME, RESERVED
 
 WIN = os.name == "nt"
 HIDDEN = subprocess.CREATE_NO_WINDOW if WIN else 0
-MODELS = {"default", "sonnet", "opus", "haiku"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_PROMPT = 24000
 # These are the built-in commands verified with safe-mode, --print and a
@@ -142,14 +141,10 @@ def cli_info(workspace, efforts=None, features=None, permissions=None):
         if not version or any(
             f not in helptext
             for f in (
-                "--safe-mode",
                 "--session-id",
                 "--resume",
-                "--tools",
                 "--include-partial-messages",
-                "--setting-sources",
                 "--settings",
-                "--strict-mcp-config",
                 "--disable-slash-commands",
             )
         ):
@@ -180,7 +175,7 @@ def user_turn(data):
     text = data.get("text", "")
     files = data.get("files", [])
     model = data.get("model", "default")
-    if not isinstance(model, str) or model not in MODELS:
+    if not model_id(model):
         raise Problem("模型选项无效。")
     if not isinstance(text, str) or len(text) > MAX_PROMPT or "\x00" in text:
         raise Problem("输入须为不超过 24,000 字符的文本。")
@@ -239,33 +234,16 @@ def cli_stdin(prompt, slash=None, blocks=()):
     }, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def cli_env(profile=None, *, access="read"):
-    env = {**os.environ, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-           "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_RETRY_WATCHDOG": "0",
-           "CLAUDE_CODE_RESUME_INTERRUPTED_TURN": "0"}
-    if profile:
-        env.update(profile.settings.get("env", {}))
-    if access == "read":
-        env["ENABLE_TOOL_SEARCH"] = "false"
-    return env
+def cli_env():
+    # No tool-search, plugin, MCP, hook, memory or filesystem policy overrides.
+    return {**os.environ, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_RETRY_WATCHDOG": "0",
+            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN": "0"}
 
 
-def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="read", native_access="dontAsk", profile=None, attachments=False, attachment_dir=None):
-    if not confirmed_mode(access, native_access) or (slash and (access != "read" or profile or attachments)):
+def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="manual", native_access="manual", literal_slash=False, attachment_dir=None):
+    if not confirmed_mode(access, native_access):
         raise Problem("工具权限选项无效。")
-    interactive = access != "read"
-    settings = dict(profile.settings) if profile else {}
-    if access == "read" and not slash:
-        # New Claude Code versions hub deferred tool definitions across resumed
-        # turns. With search off the provider sees only this turn's tool list.
-        settings["env"] = {**settings.get("env", {}), "ENABLE_TOOL_SEARCH": "false"}
-    blocked = EXTRA_PROMPTS if interactive else ()
-    if interactive and access not in ("dontAsk", "bypassPermissions"):
-        blocked += MANUAL_DETACHED
-    if profile:
-        # User selected one native slash skill; don't let the model dispatch
-        # additional installed skills through a tool in the same turn.
-        blocked += ("Skill",)
     if slash is not None and (slash not in NATIVE_SLASH or not resumed or fork):
         raise Problem("原生斜杠命令必须使用已有的 CLI 会话。")
     # CLI --fork-session is paired with a fixed assistant UUID from its own
@@ -277,29 +255,15 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--print",
             "--verbose",
             "--input-format",
-            "stream-json" if slash or interactive or profile or attachments else "text",
-            "--output-format",
-            "stream-json",
-            "--include-partial-messages",
-            *([] if profile and profile.local else ["--safe-mode"]),
-            "--setting-sources",
-            profile.sources if profile else "user",
-            "--strict-mcp-config",
-            "--mcp-config",
-            '{"mcpServers":{}}',
-            "--permission-mode",
-            native_access,
-            "--tools",
-            "default" if interactive else "Read,Glob,Grep" if project else "",
+            "stream-json", "--output-format", "stream-json", "--include-partial-messages",
+            "--permission-mode", native_access, "--permission-prompt-tool", "stdio",
             "--resume" if resumed or fork else "--session-id",
             source,
         ]
-        + (["--permission-prompt-tool", "stdio"] if interactive else [])
         + (["--add-dir", str(attachment_dir)] if attachment_dir else [])
-        + (["--disallowedTools", ",".join(blocked)] if blocked else [])
-        + (["--settings", json.dumps(settings, ensure_ascii=False, separators=(",", ":"))] if settings else [])
-        + (["--disable-slash-commands"] if slash is None and not profile else
-           ["--no-session-persistence"] if slash == "context" else [])
+        # An explicitly escaped command must reach the model as literal text, never execute as a command.
+        + (["--disable-slash-commands"] if literal_slash else [])
+        + (["--no-session-persistence"] if slash == "context" else [])
         + (["--fork-session", "--session-id", native_id, "--resume-session-at", anchor] if fork else [])
         + ([] if model == "default" else ["--model", model])
         + ([] if effort == "auto" else ["--effort", effort])
@@ -307,7 +271,7 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
 
 
 class Transcript:
-    def __init__(self, access="read"):
+    def __init__(self, access="manual"):
         self.access = access
         self.meter = Meter()
         self.parts = OrderedDict()
@@ -366,11 +330,11 @@ class Transcript:
             key = msg.get("id") or self.current
             if item.get("parent_tool_use_id") is None:
                 actual_model = msg.get("model")
-                if isinstance(actual_model, str) and re.fullmatch(r"[A-Za-z0-9_./:@-]{1,100}", actual_model):
+                if isinstance(actual_model, str) and model_id(actual_model):
                     self.model = actual_model
                 names = [b.get("name") for b in (msg.get("content") or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
                 self.tools[key] = [n for n in names if isinstance(n, str) and
-                                   (n in ("Read", "Glob", "Grep") or self.access != "read" and TOOL_NAME.fullmatch(n))]
+                                   TOOL_NAME.fullmatch(n)]
             blocks = {
                 i: b["text"]
                 for i, b in enumerate(msg.get("content") or [])
@@ -435,8 +399,10 @@ class Transcript:
         # Only typed, bounded native fields; no raw CLI payloads, hidden thought,
         # environment, tool inputs/results, or model credentials enter the UI.
         out = self.meter.snapshot()
-        if re.fullmatch(r"[A-Za-z0-9_./:@-]{1,100}", self.model):
+        if model_id(self.model):
             out["model"] = self.model
+        if self.meter.init_model:
+            out["cliModel"] = self.meter.init_model
         tools = [n for names in self.tools.values() for n in names][:120]
         if tools:
             out["tools"] = tools

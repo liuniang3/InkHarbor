@@ -6,7 +6,7 @@ import re
 import stat
 from datetime import datetime
 from pathlib import Path
-from metrics import Meter, totals
+from metrics import Meter, totals, model_id, number
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 LINE_LIMIT = 2 * 1024**2
@@ -106,6 +106,7 @@ def records(path, folder):
     sid = path.stem.lower()
     title = ""
     ledger = {}
+    windows = {}
     nodes = {}
     last = None
     chars = 0
@@ -135,6 +136,9 @@ def records(path, folder):
             ):
                 return None
             if typ == "cost-state":
+                models = r.get("modelUsage")
+                windows = {k: v["contextWindow"] for k, v in models.items() if model_id(k) and isinstance(v, dict) and number(v.get("contextWindow"))} if isinstance(models, dict) and len(models) <= 128 else {}
+
                 ledger = totals(
                     r.get("modelUsage"),
                     r.get("totalCostUSD"),
@@ -239,6 +243,10 @@ def records(path, folder):
         for row in reversed(rows):
             if row[1] == "assistant":
                 row[4]["reportedTotals"] = ledger
+                # Ledger is a latest-session snapshot, not evidence about earlier turns.
+                model = row[4].get("contextModel")
+                if model in windows and not any(key != model and key.removesuffix("[1m]") == model for key in windows):
+                    row[4].update(contextWindow=windows[model], contextSource="cost-state")
                 break
     if not any(r[1] == "user" for r in rows):
         return None

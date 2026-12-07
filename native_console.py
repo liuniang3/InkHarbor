@@ -93,7 +93,7 @@ def attach_target(cmd, sid, folder):
         result = subprocess.run(
             [*cmd, "agents", "--json", "--cwd", str(folder)],
             cwd=folder,
-            env=cli_env(access="manual"),
+            env=cli_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -156,7 +156,7 @@ class Console:
         self.touched = time.monotonic()
         try:
             self.pty = PTY(*dimensions(data), backend=Backend.ConPTY)
-            env = {**cli_env(access="manual"), "TERM": "xterm-256color"}
+            env = {**cli_env(), "TERM": "xterm-256color"}
             self.pty.spawn(
                 argv[0],
                 cmdline=" " + subprocess.list2cmdline(argv[1:]),

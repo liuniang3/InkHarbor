@@ -86,7 +86,11 @@ class Mock(BaseHTTPRequestHandler):
         permission_result = next((b for b in tail if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(tail, list) else None
         prior_input = user[-2] if permission_result and len(user) >= 2 else ""
         approval_marker = last if "PERMISSION_QA_" in last else prior_input if "PERMISSION_QA_" in prior_input else None
-        if "OUTPUT_SHELL_QA" in last or "OUTPUT_SHELL_QA" in prior_input:
+        # CLI may coalesce a previous local command and the next user block. A
+        # prior command's arguments are context, not another requested write.
+        if isinstance(tail, list) and tail and isinstance(tail[-1], dict) and tail[-1].get("text") in ("ordinary continuation", "continue after a forked Skill"):
+            txt = "收到。这里是本机验收回复，不消耗线上额度。"
+        elif "OUTPUT_SHELL_QA" in last or "OUTPUT_SHELL_QA" in prior_input:
             if permission_result:
                 txt = "已生成 [工作成果](<qa artifact.txt>)；旧文件 [不打开](./preexisting.txt)。"
             else:
@@ -302,6 +306,8 @@ class Mock(BaseHTTPRequestHandler):
 class Lab:
     def __init__(self, root, exe=None):
         self.root = pathlib.Path(root)
+        # Keep native project discovery inside the synthetic checkout, even under a real user's TEMP.
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, stdin=subprocess.DEVNULL)
         self.exe = exe
         self.proc = None
         from inkharbor import open_local_server
@@ -365,6 +371,7 @@ class Lab:
         url = f"http://127.0.0.1:{self.port}"
         self.env.update(
             {
+                "ANTHROPIC_BASE_URL": url,
                 "USERPROFILE": str(self.home),
                 "HOME": str(self.home),
                 "CLAUDE_CONFIG_DIR": str(self.cfg),

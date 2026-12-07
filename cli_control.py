@@ -21,25 +21,17 @@ def discover_permissions(helptext):
     raw = [token.strip().strip('"\'') for token in choices.group(1).split(',')]
     if len(raw) < 2 or not all(PERMISSION_NAME.fullmatch(token) for token in raw):
         return {}
-    values = {canonical_access(token): token for token in raw if canonical_access(token) != "read"}
+    values = {canonical_access(token): token for token in raw}
     if "manual" in raw:
         values["manual"] = "manual"
     return {key: values[key] for key in dict.fromkeys((*NATIVE_ACCESS_ORDER, *values)) if key in values}
 
 
 def confirmed_mode(mode, observed):
-    return isinstance(observed, str) and canonical_access(observed) == ("dontAsk" if mode == "read" else mode)
+    return isinstance(observed, str) and canonical_access(observed) == mode
 
-APPROVAL_SECONDS = 120
 CONTROL_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,100}")
-# These tools need more than a yes/no UI or would change permissions mid-turn.
-# Also avoid detached execution in modes where the host must manage approvals.
-EXTRA_PROMPTS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "EnterWorktree", "ExitWorktree",
-                 "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup")
-MANUAL_DETACHED = ("Agent",)
-
-
 def send_json(pipe, value):
     pipe.write((json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
     pipe.flush()

@@ -138,12 +138,21 @@ const effortNames = {
   xhigh: "超高",
   max: "最高",
 };
-const modelNames = {
-  default: "跟随 CLI",
-  sonnet: "Sonnet",
-  opus: "Opus",
-  haiku: "Haiku",
-};
+const fallbackModels = { default: null, sonnet: null, opus: null, haiku: null };
+function modelLabels(rows, saved) {
+  return Object.fromEntries(Object.entries(saved && !Object.hasOwn(rows, saved) ? {...rows, [saved]: null} : rows).map(([key, id]) =>
+    [key, key === "default" ? `跟随 CLI · ${id || "型号未报告"}` : id || `${key}（型号未报告）`]));
+}
+function NativeQuestions({input, respond, busy}) {
+  const [answers,set] = useState({});
+  const qs = JSON.parse(input).questions || [];
+  return <form onSubmit={e=>{e.preventDefault();respond("allow", answers);}}>
+    {qs.map((q,i)=><label className="nativeQuestion" key={i}><strong>{q.question}</strong>
+      <small>{q.options?.map(o=>o.label).join(" / ")}</small>
+      <input required maxLength={8000} value={answers[q.question] || ""} onChange={e=>set({...answers,[q.question]:e.target.value})}/></label>)}
+    <div className="modalActions"><button type="button" disabled={busy} onClick={()=>respond("deny")}>拒绝</button><button disabled={busy || !qs.length}>提交回答</button></div>
+  </form>;
+}
 function Mark({ small = false }) {
   return (
     <img className={"mark " + (small ? "small" : "")} src="/mark.svg" alt="" />
@@ -379,10 +388,21 @@ function App() {
       effort: detail?.effort || baseEffort,
       ...(drafts[dk] || {}),
     };
+  const [modelRows, setModelRows] = useState(null), [catalogRevision, refreshModels] = useState(0);
+  const modelKey = JSON.stringify([project, health?.routeId, catalogRevision]);
+  useEffect(() => {
+    if (!health?.ready) return;
+    let live = true;
+    api("models", "POST", {project, expectedRoute: health.routeId})
+      .then(r => { if (live) setModelRows({key:modelKey, rows:r.models}); })
+      .catch(() => { if (live) setModelRows(null); });
+    return () => { live = false; };
+  }, [modelKey, health?.ready]);
+  const modelNames = React.useMemo(() => modelLabels(modelRows?.key === modelKey ? modelRows.rows : fallbackModels, draft.model), [modelRows, modelKey, draft.model]);
   const chosenAccess = accessSelections[dk];
   // Never persist a permission escalation in drafts or across a browser reload.
   const access = health?.permissionModes?.includes(chosenAccess?.mode) &&
-    (chosenAccess.mode === "read" || chosenAccess.route === health?.routeId) ? chosenAccess.mode : "read";
+    chosenAccess.route === health?.routeId ? chosenAccess.mode : "manual";
   const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
   const skillCatalogue = skillCatalogs[skillKey];
   const requestedApproval = approvalBatch?.items?.[0];
@@ -464,6 +484,7 @@ function App() {
       force ? {} : undefined,
     );
     H(h);
+    if (force) refreshModels(n => n + 1);
     return h;
   }, []);
   const listRefresh = useCallback(async () => {
@@ -773,12 +794,12 @@ function App() {
     } else notify("会话或 CLI 连接已变化，请重新确认权限。");
     setFullRequest(null); M("");
   }
-  async function respondApproval(decision) {
+  async function respondApproval(decision, answers) {
     if (!requestedApproval || approvalPosting.current) return;
     const item = requestedApproval, run = approvalBatch.run;
     approvalPosting.current = item.id; setApprovalBusy(item.id);
     try {
-      await api(`runs/${run}/approval/${item.id}`, "POST", { decision });
+      await api(`runs/${run}/approval/${item.id}`, "POST", { decision, answers });
       setApprovalBatch(old => old?.run === run ? { ...old, items: old.items.filter(q => q.id !== item.id) } : old);
     } catch (e) {
       notify(e.message);
@@ -871,8 +892,8 @@ function App() {
       text: draft.text,
       model: draft.model,
       effort: draft.effort,
-      access: nativeCommand ? "read" : access,
-      ...(!nativeCommand && access === "bypassPermissions" ? { confirmFullAccess: true } : {}),
+      access,
+      ...(access === "bypassPermissions" ? { confirmFullAccess: true } : {}),
       ...(skill ? { skill } : {}),
       project,
       files: draft.files.map(({ name, data }) => ({ name, data })),
@@ -1438,7 +1459,7 @@ function App() {
                     title="粘贴从文件资源管理器复制的本机文件" disabled={composerRestoring || !!active || posting || readingFiles}
                     onClick={() => addFiles(null, true, true)}><ClipboardPaste size={16} /></button>}
                   <i />
-                  <label className="modelpick">
+                  <label className="modelpick concreteModel" title={modelNames[draft.model]}>
                     <span className="modeldot" />
                     <select
                       aria-label="模型"
@@ -1478,9 +1499,9 @@ function App() {
                   <label className={cx("modelpick", "accesspick", (active ? detail?.activeAccess : access) === "bypassPermissions" && "fullAccessPick")}
                     title={accessOptions[access]?.[1] || "遵循当前 Claude Code CLI 的原生权限模式。"}>
                     <ShieldCheck size={15}/>
-                    <select aria-label="工具权限" value={active ? detail?.activeAccess || "read" : access} onChange={e => chooseAccess(e.target.value)}
+                    <select aria-label="工具权限" value={active ? detail?.activeAccess || "manual" : access} onChange={e => chooseAccess(e.target.value)}
                       disabled={composerRestoring || !!active || posting || !!otherBusy || !!requestedApproval}>
-                      <optgroup label="墨港附加限制"><option value="read" title={accessOptions.read[1]}>只读</option></optgroup>
+                      {!health?.permissionModes?.length && <option value="manual" disabled>等待 CLI 权限列表</option>}
                       {!!Object.keys(health?.nativePermissionModes || {}).length && <optgroup label="Claude Code 原生权限">
                         {Object.entries(health.nativePermissionModes).map(([key, native]) =>
                           <option key={key} value={key} title={accessOptions[key]?.[1]}>{accessName(key)}{accessOptions[key] ? ` · ${native}` : ""}</option>)}
@@ -1520,8 +1541,8 @@ function App() {
                 )}
               </div>
             </div>
-            {detail?.messages?.length>0 && <Metrics key={cid} detail={detail}/>}
-            <div className="composerfoot">
+            <div className="composerfoot compactFoot">
+              {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${detail.messages.length}:${!!active}:${modelNames[draft.model]}`} detail={detail} selection={draft.model} selectedLabel={modelNames[draft.model]} resolvedModel={modelRows?.key === modelKey ? modelRows.rows[draft.model] : null} route={health?.route} canRead={health?.ready && !active && !otherBusy && !terminalBusy && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model, expectedRoute:health.routeId, ...(detail.needsRouteConfirmation ? {confirmLegacyRoute:health.routeId} : {})})}/>}
               <span>
                 <ShieldCheck size={12} />
                 {terminalBusy ? <span>原生终端已接管 · 图形输入已锁定</span> : otherBusy ? (
@@ -1743,7 +1764,7 @@ function App() {
               图片、PDF 和文件可拖入或粘贴；最多 4 份，单份 5 MiB、合计 12 MiB。附件仅在你输入并发送消息后随本轮进入 CLI。不要添加密钥或机密材料。
             </p>
             <p>
-              默认只读：普通对话不开放文件工具，项目仅开放读取和查找。选择其他原生权限档位可能允许写入或执行命令，请核对输入框下方的权限设置。历史保存在本机；删除工作台记录不会删除 Claude Code
+              默认使用 CLI 手动审批，沿用用户、项目及组织的原生规则。请只打开可信项目，并在输入框下方检查当前权限。历史保存在本机；删除工作台记录不会删除 Claude Code
               自己的会话文件。工作台不保存供应商密钥，也不会替你切换账号。
             </p>
             <a
@@ -1850,16 +1871,18 @@ function App() {
         </Modal>
       )}
       {modal === "fullAccess" && fullRequest && <Modal title="启用完全访问权限？" eyebrow="CLAUDE CODE 权限" close={() => { setFullRequest(null); M(""); }}>
-        <p className="desc">完全访问使用 Claude Code 原生 bypassPermissions。模型可使用工作台开放的内置工具读取、修改或删除本机文件，以及运行命令，不再逐次询问一般工具权限。并不只限于「{projectName}」文件夹。</p>
-        <p className="desc">仅对当前页面的此会话生效；刷新页面或新建会话回到只读。不会提升 Windows 系统权限，Claude Code 自身策略仍适用。请只在你信任任务和目录时选择。</p>
+        <p className="desc">完全访问使用 Claude Code 原生 bypassPermissions。模型可使用原生 CLI 提供的工具读取、修改或删除本机文件，以及运行命令，不再逐次询问一般工具权限。并不只限于「{projectName}」文件夹。</p>
+        <p className="desc">仅对当前页面的此会话生效；刷新页面或新建会话回到原生手动审批。不会提升 Windows 系统权限，Claude Code 自身策略仍适用。请只在你信任任务和目录时选择。</p>
         <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
       </Modal>}
       {requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
         <p className="desc">会话：{titles.get(approvalBatch.chat) || "当前会话"} · 工具：<strong>{requestedApproval.tool}</strong></p>
-        <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗或等待 120 秒超时将拒绝此次调用。</p>
+        <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗会拒绝此次调用，墨港不会替你同意。</p>
+        {requestedApproval.tool === "AskUserQuestion" ? <NativeQuestions key={requestedApproval.id} input={requestedApproval.input} respond={respondApproval} busy={!!approvalBusy}/> : <>
         <pre className="approvalInput" aria-label="工具调用参数">{requestedApproval.input}</pre>
         {approvalBatch.items.length > 1 && <small>另有 {approvalBatch.items.length - 1} 项等待审批。</small>}
         <div className="modalactions"><button className="quiet" disabled={!!approvalBusy} onClick={() => respondApproval("deny")} autoFocus>拒绝</button><button className="primary" disabled={!!approvalBusy} onClick={() => respondApproval("allow")}>仅允许此次</button></div>
+        </>}
       </Modal>}
       {!modal && !requestedApproval && toast && (
         <div className="toast" role="status">

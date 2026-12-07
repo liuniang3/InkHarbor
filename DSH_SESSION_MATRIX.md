@@ -24,7 +24,7 @@
 
 - 输入框支持文件选择、拖放、浏览器图片粘贴和 Windows 资源管理器文件粘贴。附件通过 Claude Code 原生内容块或 `@` 文件引用进入同一回合，不拼接助理指令。
 - 参照上游 `apps/web/tests/markdown-file-links.e2e.ts` 与 `apps/web/tests/context-menus.e2e.ts` 的文件交互：本机输出文件卡及已验证的 Markdown 文件链接可左键打开，右键弹出路径操作。墨港使用 Windows 默认程序和 Explorer 文件选中，不启动 dsh 后端。仅支持经本轮工具结果或文件变动核实的项目内输出；脚本等仅能定位。
-- 权限选择取自本机 CLI，不复刻 DSH 后端权限。墨港附加的默认只读档与原生 `dontAsk` 分列。
+- 权限选择取自本机 CLI，不复刻 DSH 后端权限。墨港附加的仅列原生权限，默认手动审批；`dontAsk` 不等于只读。
 
 ## v1.9 会话仪表和原生终端
 

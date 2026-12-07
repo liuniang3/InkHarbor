@@ -220,7 +220,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
           aria-selected={i === index} aria-disabled={!!row.blocked || undefined} className={css.option}
           onMouseDown={e => e.preventDefault()} onMouseMove={() => highlight(i)} onClick={() => choose(row)}>
           <div className={css.rowHead}><code>{row.label}</code>{row.argument && <small>{row.argument}</small>}
-            <span className={css.kind}>{row.kind === "native" ? "Claude Code" : row.kind === "skill" ? ({personal:"个人 Skill", project:"项目 Skill", managed:"托管 Skill", bundled:"内置 Skill"}[row.source] || "Skill") : "工作台"}</span></div>
+            <span className={css.kind}>{row.kind === "native" ? "Claude Code" : row.kind === "skill" ? ({personal:"个人 Skill", project:"项目 Skill", managed:"托管 Skill", plugin:"插件 Skill", bundled:"内置 Skill"}[row.source] || "Skill") : "工作台"}</span></div>
           <span className={css.description}>{row.detail}{row.blocked && ` · ${row.blocked}`}</span>
         </li>)}
       </ul>

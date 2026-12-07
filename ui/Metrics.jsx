@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useState, useEffect, useRef, useId } from "react";
 const fields = ["input", "output", "cacheRead", "cacheWrite"];
 const good = (n) => Number.isFinite(n) && n >= 0;
 const fmt = (n) => (good(n) ? new Intl.NumberFormat("zh-CN").format(n) : "—");
@@ -16,7 +16,7 @@ const percent = (a, b) =>
       ? "<0.1%"
       : `${+((100 * a) / b).toFixed(1)}%`
     : "—";
-export function sessionMetrics(messages) {
+export function sessionMetrics(messages, selection, savedSelection) {
   const rows = messages.filter((x) => x.role === "assistant" && !x.meta?.slash),
     meta = rows.map((x) => x.meta || {});
   const latest = meta.at(-1) || {};
@@ -32,12 +32,10 @@ export function sessionMetrics(messages) {
   }
   const cost = meta.findLast((m) => good(m.reportedTotals?.costUsd))
     ?.reportedTotals.costUsd;
-  const ctx = meta.findLast((m) => good(m.contextUsed));
-  const cap =
-    ctx &&
-    meta.findLast(
-      (m) => m.contextModel === ctx.contextModel && m.contextWindow > 0,
-    )?.contextWindow;
+  // Never borrow a denominator from another turn, model, branch or window tier.
+  const last = meta.findLast(m => m.contextModel || m.model || good(m.contextUsed));
+  const ctx = last && (!selection || selection === (last.modelSelection || savedSelection)) ? last : null;
+  const cap = ctx?.contextWindow;
   const base = sums.input + sums.cacheRead + sums.cacheWrite,
     ms = rows.at(-1)?.state === "running" ? latest.liveMs : latest.durationMs;
   const steps =
@@ -56,58 +54,51 @@ export function sessionMetrics(messages) {
     sums,
   };
 }
-export function Metrics({ detail }) {
-  const [more, show] = useState(false);
-  const m = useMemo(() => sessionMetrics(detail.messages), [detail.messages]);
-  return (
-    <section className="inkMeter" aria-label="会话用量">
-      <div className="meterLine">
-        <span>
-          {m.turns} 轮 · {fmt(m.steps)} 步
-        </span>
-        <span title="完成时：最近一轮输出 tokens ÷ 整轮耗时（含等待）；生成时：按已报告输出与流时间估算。">
-          {good(m.speed) ? +m.speed.toFixed(1) : "—"} tok/s
-        </span>
-        <button type="button" aria-expanded={more} onClick={() => show(!more)}>
-          用量明细
-        </button>
-        <span title="CLI 最近结算的 API 等值美元，不是订阅实扣">
-          API {good(m.cost) ? `$${+m.cost.toFixed(6)}` : "—"}
-        </span>
-        <span title="累计输入、缓存读写与输出">{short(m.total)} tok</span>
-        <span>缓存命中 {m.hit}</span>
-        <span
-          title={`最近主模型请求：${fmt(m.ctx?.contextUsed)} / ${fmt(m.cap)} tokens`}
-        >
-          上下文{" "}
-          {m.cap
-            ? percent(m.ctx?.contextUsed, m.cap)
-            : good(m.ctx?.contextUsed)
-              ? `${short(m.ctx.contextUsed)} tok`
-              : "—"}
-        </span>
-      </div>
-      {more && (
-        <div className="meterDetails">
-          <b>CLI 计量 · 美元等值</b>
-          <span>
-            总量 {fmt(m.total)} tokens · 输入 {fmt(m.sums.input)} · 输出{" "}
-            {fmt(m.sums.output)}
-          </span>
-          <span>
-            缓存读取 {fmt(m.sums.cacheRead)} · 写入 {fmt(m.sums.cacheWrite)}
-            ；命中率 = 读取 ÷（未缓存输入 + 读取 + 写入）。
-          </span>
-          <span>
-            最近主模型上下文 {short(m.ctx?.contextUsed)} / {short(m.cap)} tokens
-            {m.ctx?.contextModel ? ` · ${m.ctx.contextModel}` : ""}
-            。上下文不是会话累计量。
-          </span>
-          <span>
-            费用取 CLI 最近一次结算报价，不等于供应商实扣。未报告的字段显示 —。
-          </span>
-        </div>
-      )}
-    </section>
-  );
+export function Metrics({ detail, selection, selectedLabel, resolvedModel, route, canRead, readContext }) {
+  const [panel, setPanel] = useState(""), [hover, setHover] = useState(false);
+  const [reading, setReading] = useState(false), [sample, setSample] = useState(null), [error, setError] = useState("");
+  const root = useRef(null), tooltip = useId();
+  const m = useMemo(() => sessionMetrics(detail.messages, selection, detail.model), [detail.messages, selection, detail.model]);
+  const previous = m.ctx;
+  const same = !resolvedModel || !previous?.contextModel || resolvedModel === previous.contextModel || resolvedModel === previous.cliModel;
+  const ctx = sample || (same ? previous : null), used = ctx?.contextUsed, cap = ctx?.contextWindow;
+  const pct = good(used) && cap > 0 ? 100 * used / cap : null;
+  const text = pct === null ? "—" : percent(used, cap), contextOpen = panel === "context" || (!panel && hover);
+  useEffect(() => {
+    const close = e => { if (!root.current?.contains(e.target) || e.key === "Escape") {setPanel(""); setHover(false);} };
+    document.addEventListener("pointerdown", close); document.addEventListener("focusin", close); document.addEventListener("keydown", close);
+    return () => {document.removeEventListener("pointerdown", close); document.removeEventListener("focusin", close); document.removeEventListener("keydown", close);};
+  }, []);
+  // Older histories may not contain a window. Ask the same bound CLI session
+  // once, without a user message. Never auto-contact a route for an import.
+  const autoRead = useRef(false);
+  useEffect(() => {
+    if (canRead && !cap && !detail.needsRouteConfirmation && !autoRead.current) {
+      autoRead.current = true; refresh();
+    }
+  }, [canRead, cap, detail.needsRouteConfirmation]);
+  async function refresh() {
+    setReading(true); setError("");
+    try { setSample(await readContext()); } catch (e) { setError(e.message); } finally { setReading(false); }
+  }
+  return <section className="inkMeter" aria-label="会话用量" ref={root}>
+    <button className="contextBadge" type="button" aria-label={`上下文占用 ${text}`} aria-describedby={contextOpen ? tooltip : undefined} aria-expanded={contextOpen}
+      onPointerEnter={e => {if(e.pointerType !== "touch") setHover(true);}} onPointerLeave={() => setHover(false)} onFocus={() => setHover(true)} onBlur={() => setHover(false)}
+      onClick={() => {setHover(false); setPanel(panel === "context" ? "" : "context");}}>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" className="ringTrack"/>{pct !== null && <circle cx="10" cy="10" r="7.5" className="ringValue" pathLength="100" strokeDasharray={`${Math.min(pct,100)} 100`} transform="rotate(-90 10 10)"/>}</svg>{text}
+    </button>
+    <button type="button" className="meterSummary" aria-label="用量明细" aria-expanded={panel === "usage"} onClick={() => {setHover(false);setPanel(panel === "usage" ? "" : "usage");}}>
+      <span>{good(m.speed) ? +m.speed.toFixed(1) : "—"} tok/s</span><span className="meterCost">API {good(m.cost) ? `$${+m.cost.toFixed(6)}` : "—"}</span><span className="meterHit">缓存命中 {m.hit}</span><span aria-hidden="true">⋯</span>
+    </button>
+    {contextOpen && <div id={tooltip} role={panel === "context" ? "group" : "tooltip"} aria-label="上下文详情" className="meterPopover">
+      <strong>上下文 · {text}</strong><div>{ctx?.contextModel || selectedLabel}</div>
+      <div>已用 {fmt(used)} tokens · 上限 {cap > 0 ? fmt(cap) + " tokens" : "CLI 未报告"}</div>
+      <small>{sample || ctx?.contextSource === "get_context_usage" ? "CLI 当前会话快照" : cap ? "CLI 最近主模型请求与结算记录" : "不按模型名称估算容量。"}</small>
+      {panel === "context" && <><button type="button" disabled={reading || !canRead} onClick={refresh}>{reading ? "读取中…" : detail.needsRouteConfirmation ? `确认使用 ${route} 并读取` : "从原生会话读取"}</button><small>只读，不发送消息；CLI 可能向当前供应商请求 token 计数。</small>{error && <div role="status">{error}</div>}</>}
+    </div>}
+    {panel === "usage" && <div className="meterPopover" aria-label="用量明细面板"><strong>会话用量 · CLI 计量</strong>
+      <div>{m.turns} 轮 · {fmt(m.steps)} 步 · 共 {fmt(m.total)} tokens</div><div>输入 {fmt(m.sums.input)} · 输出 {fmt(m.sums.output)}</div>
+      <div>缓存读取 {fmt(m.sums.cacheRead)} · 写入 {fmt(m.sums.cacheWrite)} · 缓存命中 {m.hit}</div>
+      <div>API {good(m.cost) ? `$${+m.cost.toFixed(6)}` : "—"}（CLI 估算，不是实扣）</div><small>tok/s 按最近一轮已报告输出和耗时计算。未报告的值显示 —。</small></div>}
+  </section>;
 }

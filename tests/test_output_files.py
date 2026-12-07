@@ -64,7 +64,7 @@ def test_true_cli_output_cards_and_dsh_actions(tmp_path):
         chat = f'chats/{cid}'
 
         def submit(text):
-            rid = lab.api(chat + '/turn', 'POST', {'text': text, 'access': 'bypassPermissions', 'confirmFullAccess': True})['run']
+            rid = lab.api(chat + '/turn', 'POST', {'text': text, 'access': 'bypassPermissions', 'confirmFullAccess': True, 'expectedRoute': lab.api('health')['routeId']})['run']
             assert lab.finish(rid)[0]['state'] == 'done'
             return lab.api(chat)['messages'][-1]
 

@@ -65,11 +65,7 @@ def test_project_real_files_cwd_isolation_resume_after_restart(lab):
             project=entry["id"],
         )
         assert s["state"] == "done" and s["text"] == "原生读取：" + tag, s
-        assert set(lab.mock.calls[-1]["tools"]) == {
-            "Read",
-            "Glob",
-            "Grep",
-        } and lab.mock.calls[-1].get("file_result")
+        assert "Bash" in lab.mock.calls[-1]["tools"] and lab.mock.calls[-1].get("file_result")
         assert lab.mock.calls[-1]["effort"] == "high", lab.mock.calls[-1]
         assert lab.api("chats/" + cid)["project"] == entry["id"]
         with sqlite3.connect(lab.data / "history.sqlite3") as db:
@@ -147,7 +143,7 @@ def test_advertised_effort_reaches_native_wire(lab, effort):
     s = send(lab, cid, "检查深度", effort=effort, model="opus")
     assert s["state"] == "done", s
     assert lab.mock.calls[-1]["effort"] == effort, (effort, lab.mock.calls[-1])
-    assert lab.mock.calls[-1]["tools"] == []
+    assert "Bash" in lab.mock.calls[-1]["tools"]
 
 
 def test_effort_invalid_fails_no_call_and_errors_actionable(lab):

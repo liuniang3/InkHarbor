@@ -139,6 +139,11 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/check" and method == "POST":
                 self.body()
                 return self.reply(200, d.health(refresh=True))
+            if p == "/api/models" and method == "POST":
+                return self.reply(200, d.models(self.body()))
+            m = re.fullmatch("/api/chats/" + UUID + "/context-usage", p)
+            if m and method == "POST":
+                return self.reply(200, d.context_usage(m[1], self.body()))
             if p == "/api/skills/catalog" and method == "POST":
                 return self.reply(200, d.skills_catalog(self.body()))
             if p == "/api/preferences" and method == "GET":
@@ -257,9 +262,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch("/api/runs/" + UUID + "/approval/" + UUID, p)
             if m and method == "POST":
                 body = self.body()
-                if set(body) != {"decision"}:
+                if "decision" not in body or set(body) - {"decision", "answers"}:
                     raise Problem("无效的工具权限答复。")
-                d.approval(m[1], m[2], body["decision"])
+                d.approval(m[1], m[2], body["decision"], body.get("answers"))
                 return self.reply(200, {"ok": True})
             m = re.fullmatch("/api/runs/" + UUID + "(/stop)?", p)
             if m:

@@ -31,7 +31,8 @@ def test_unknown_or_invalid_commands_not_sent_as_prompts(text):
 
 def test_only_one_allowlisted_native_text_block_and_no_safety_relaxation():
     ordinary = cli_args(["claude"], "uuid", True, "default", project=True)
-    assert "--disable-slash-commands" in ordinary
+    assert "--disable-slash-commands" not in ordinary
+    assert "--disable-slash-commands" in cli_args(["claude"], "uuid", True, "default", literal_slash=True)
     assert cli_stdin(" /compact") == b" /compact"
     command, text = parse_native_slash("/CoMPact\t保留重点")
     assert (command, text) == ("compact", "/compact 保留重点")
@@ -40,10 +41,9 @@ def test_only_one_allowlisted_native_text_block_and_no_safety_relaxation():
         assert args[args.index("--input-format") + 1] == "stream-json"
         assert "--disable-slash-commands" not in args
         assert ("--no-session-persistence" in args) == (name == "context")
-        for flag in ("--safe-mode", "--strict-mcp-config", "--setting-sources", "--resume"):
-            assert flag in args
-        assert args[args.index("--permission-mode") + 1] == "dontAsk"
-        assert args[args.index("--tools") + 1] == "Read,Glob,Grep"
+        assert "--resume" in args
+        assert not set(args) & {"--safe-mode", "--strict-mcp-config", "--setting-sources", "--tools"}
+        assert args[args.index("--permission-mode") + 1] == "manual"
     payload = cli_stdin(text, command).splitlines()
     assert len(payload) == 1
     assert json.loads(payload[0])["message"] == {"role": "user", "content": [{"type": "text", "text": text}]}

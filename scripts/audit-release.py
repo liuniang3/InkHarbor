@@ -2,7 +2,7 @@
 Requires Python 3.12, PyInstaller (publisher/build only), git and the public verifier.
 """
 
-import argparse, hashlib, io, json, marshal, os, re, subprocess, sys, types, zipfile
+import argparse, hashlib, io, json, marshal, os, re, shutil, subprocess, sys, types, zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -117,6 +117,18 @@ def asset_audit(d):
                 b"\r\n", b"\n"
             ):
                 fail("Bundled web asset differs from source.")
+    installer = d / f"InkHarbor-Setup-{VERSION}-x64.exe"
+    seven = shutil.which("7z") or str(Path(os.getenv("ProgramFiles", "")) / "7-Zip/7z.exe")
+    names = subprocess.check_output([seven, "l", "-slt", "-ba", "-sccUTF-8", str(installer)]).decode("utf-8")
+    packed = {line[7:].replace("\\", "/") for line in names.splitlines() if line.startswith("Path = ")}
+    if packed != {"$PLUGINSDIR/modern-wizard.bmp", "$PLUGINSDIR/nsDialogs.dll", "$PLUGINSDIR/System.dll", "InkHarbor-install.tmp", "Uninstall.exe"}:
+        fail("Unexpected NSIS installer contents.")
+    scan("setup", installer.read_bytes())
+    for n in sorted(packed):
+        body = subprocess.check_output([seven, "x", "-so", str(installer), n])
+        if not body or n == "InkHarbor-install.tmp" and hashlib.sha256(body).hexdigest() != m["sha256"]:
+            fail("Installer payload is not the signed application.")
+        scan("setup:" + n, body)
     with zipfile.ZipFile(d / f"InkHarbor-{VERSION}-Windows.zip") as kit:
         expected = {
             "InkHarbor.exe",

@@ -141,3 +141,9 @@ __pycache__/
 !/ui/NativeTerminal.jsx
 !/tests/test_session_tools.py
 !/tests/test_session_tools_browser.py
+
+!/native_models.py
+!/packaging/windows.nsi
+!/scripts/build-installer.ps1
+!/scripts/verify-installer.py
+!/tests/test_native_status.py

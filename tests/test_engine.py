@@ -64,7 +64,7 @@ def test_native_stream_resume_isolation(lab):
     s, _ = lab.finish(lab.turn(other, "RECALL_MARKER"))
     assert "没有见过" in s["text"]
     assert not lab.mock.calls[-1]["prior_marker"]
-    assert all(not v["tools"] for v in lab.mock.calls)
+    assert all("Bash" in v["tools"] for v in lab.mock.calls)
 
 
 def test_utf8_file_model_and_title(lab):
@@ -189,7 +189,8 @@ def test_native_attachment_stdin_has_no_inserted_instruction():
 
 def test_native_arguments_and_separation():
     args = cli_args(["claude"], "uuid", False, "default")
-    assert args[args.index("--tools") + 1] == ""
+    assert not set(args) & {"--tools", "--disallowedTools", "--safe-mode", "--strict-mcp-config", "--setting-sources", "--settings", "--disable-slash-commands"}
+    assert args[args.index("--permission-mode") + 1] == "manual"
     assert "--dangerously-skip-permissions" not in args
     assert "--resume" not in args
     assert "--model" not in args

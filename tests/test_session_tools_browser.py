@@ -21,10 +21,11 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         pg, errors = window(br, lab)
         btn(pg, "计量验收").click()
         meter = pg.get_by_label("会话用量")
-        expect(meter).to_contain_text("2 轮 · 2 步")
+        assert meter.locator(".contextBadge svg circle").count() >= 1
         expect(meter).to_contain_text(f"API ${cost:g}")
         expect(meter).to_contain_text("缓存命中 0%")
         btn(meter, "用量明细").click()
+        expect(meter).to_contain_text("2 轮 · 2 步")
         expect(meter).to_contain_text("输入 68")
         expect(meter).to_contain_text("输出 36")
         btn(meter, "用量明细").click()

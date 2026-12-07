@@ -32,7 +32,7 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             access = page.get_by_role("combobox", name="工具权限", exact=True)
             menu = page.get_by_role("listbox", name="斜杠命令", exact=True)
             trigger = page.get_by_role("button", name="斜杠命令", exact=True)
-            expect(access).to_have_value("read")
+            expect(access).to_have_value("manual")
             trigger.click()
             personal = menu.get_by_role("option", name="/personal-skill-qa", exact=False)
             project_skill = menu.get_by_role("option", name="/project-skill-qa", exact=False)
@@ -58,7 +58,7 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
 
             # Direct typing before any catalogue has loaded also dispatches natively.
             page.reload()
-            expect(access).to_have_value("read")
+            expect(access).to_have_value("manual")
             expect(access).to_be_enabled(timeout=18000)
             expect(page.locator(".projectCrumb")).to_have_text(project.name)
             box.fill("/personal-skill-qa\n" + SKILL_MULTILINE_ARGUMENT)
@@ -87,7 +87,7 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             expect(dialog).to_have_count(0)
             expect(access).to_be_enabled()
             assert not (project / "denied.txt").exists()
-            expect(access).to_have_value("read")
+            expect(access).to_have_value("manual")
             access.select_option("manual")
             box.fill("PERMISSION_QA_WRITE=approved.txt")
             box.press("Enter")
@@ -145,7 +145,7 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             assert lab.api("chats/" + row["id"])["messages"][-2]["text"] == LITERAL_SKILL_DRAFT
 
             page.get_by_role("button", name="新建对话", exact=True).click()
-            expect(access).to_have_value("read")
+            expect(access).to_have_value("manual")
             expect(box).to_have_value("")
             fixture_skill(project / ".claude", "new-skill-qa")
             box.fill("/reload-skills")

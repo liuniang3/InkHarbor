@@ -10,7 +10,24 @@ FIELDS = {
     "cacheRead": "cache_read_input_tokens",
     "cacheWrite": "cache_creation_input_tokens",
 }
-MODEL = re.compile(r"[A-Za-z0-9_./:@-]{1,100}")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,179}(?:\[1[mM]\])?")
+
+
+def model_id(value):
+    return isinstance(value, str) and bool(MODEL.fullmatch(value)) and "://" not in value and not value.lower().startswith(("sk-", "ghp_", "github_pat_"))
+
+
+def context_record(payload):
+    if not isinstance(payload, dict) or not model_id(payload.get("model")):
+        return {}
+    # rawMaxTokens is the full window, not the lower autocompact threshold.
+    cap = number(payload.get("rawMaxTokens")) or number(payload.get("maxTokens"))
+    used = number(payload.get("totalTokens"))
+    if not cap or used is None:
+        return {}
+    return {"contextModel": payload["model"], "contextWindow": cap, "contextUsed": used,
+            "contextSource": "get_context_usage"}
+
 
 
 def number(n, *, money=False):
@@ -56,6 +73,7 @@ class Meter:
         self.started = None
         self.elapsed = 0
         self.final = None
+        self.init_model = None
 
     def observe(self, frame):
         if frame.get("type") == "result":
@@ -64,6 +82,8 @@ class Meter:
         if frame.get("parent_tool_use_id") or frame.get("isSidechain"):
             return
         typ = frame.get("type")
+        if typ == "system" and frame.get("subtype") == "init" and model_id(frame.get("model")):
+            self.init_model = frame["model"]
         e = frame.get("event") if typ == "stream_event" else {}
         if not isinstance(e, dict):
             return
@@ -77,7 +97,7 @@ class Meter:
                 not isinstance(key, str)
                 or not 0 < len(key) <= 200
                 or not isinstance(model, str)
-                or not MODEL.fullmatch(model)
+                or not model_id(model)
             ):
                 return
             if key not in self.requests and len(self.requests) >= 2048:
@@ -136,7 +156,14 @@ class Meter:
             out["contextUsed"] = last["input"] + last["cacheRead"] + last["cacheWrite"]
             out["contextModel"] = last["model"]
             models = res.get("modelUsage")
-            matched = models.get(last["model"]) if isinstance(models, dict) else None
+            key = last["model"]
+            # The response echoes the wire model without [1m]. Only bind the
+            # tier from *this same process's* init, never a nearby ledger key.
+            if self.init_model and self.init_model.lower().endswith("[1m]") and self.init_model[:-4] == key:
+                key = self.init_model
+                out["contextModel"] = key
+            matched = models.get(key) if isinstance(models, dict) else None
             if isinstance(matched, dict) and number(matched.get("contextWindow")):
                 out["contextWindow"] = matched["contextWindow"]
+                out["contextSource"] = "result.modelUsage"
         return out

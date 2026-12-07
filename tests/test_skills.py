@@ -44,7 +44,7 @@ def test_native_catalog_projection_filters_commands_and_account_data():
         {"name": "unsafe-id!", "description": "Other (user)"},
         {"name": "plugin-name:skill", "description": "(plugin-name) plugin fixture"},
     ]}, SkillProfile("user", {}))
-    assert set(rows) == {"simplify", "user-fixture"} and rows["user-fixture"]["source"] == "personal"
+    assert set(rows) == {"simplify", "user-fixture", "plugin-name:skill"} and rows["user-fixture"]["source"] == "personal"
     assert "account" not in rows
     for text, name in [("/clear", "clear"), ("/abc", "xyz"), ("  /abc\n/clear", "xyz"), ("plain", "foo")]:
         with pytest.raises(Problem):
@@ -134,11 +134,11 @@ def test_personal_project_legacy_discover_run_and_refresh_without_other_configur
         s = send_skill(name)
         assert s["state"] == "done" and "已加载技能" in s["text"], s
         wire = lab.mock.calls[-1]
-        assert wire["native_skill_expanded"] and wire["skill_argument"] and not wire["unrelated_project_prompt"]
-        assert set(wire["tools"]) <= {"Read", "Glob", "Grep"}
+        assert wire["native_skill_expanded"] and wire["skill_argument"] and wire["unrelated_project_prompt"]
+        assert "Bash" in wire["tools"]
         assert lab.api(path)["messages"][-1]["meta"]["skill"] == name
-    assert lab.mock.calls[-1]["skill_shell_disabled"]
-    assert not (project / "inline-skill-marker.txt").exists() and not (project / "unwanted-hook.txt").exists()
+    assert not lab.mock.calls[-1]["skill_shell_disabled"]
+    assert (project / "inline-skill-marker.txt").exists() and (project / "unwanted-hook.txt").exists()
     assert lab.api(path + "/identity")["native"]
     before = len(lab.mock.calls)
     personal.unlink()
@@ -148,8 +148,9 @@ def test_personal_project_legacy_discover_run_and_refresh_without_other_configur
     assert err.value.code == 409 and len(lab.mock.calls) == before
     # Project settings cannot reroute a bound conversation or enable plugins.
     (project / ".claude" / "settings.json").write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://example.invalid"}}), "utf-8")
-    result, rows = catalogue(pid)
-    assert result["note"] and "skill-project-qa" not in rows and "legacy-skill-qa" in rows
+    with pytest.raises(HTTPError) as blocked:
+        catalogue(pid)
+    assert blocked.value.code == 409
     with pytest.raises(HTTPError) as err:
         send_skill("skill-project-qa")
     assert err.value.code == 409 and len(lab.mock.calls) == before
@@ -170,7 +171,7 @@ def test_skill_permission_profile_and_forked_native_result(desk):
     rid = submit("permission-skill-qa", "manual", "manual-skill.txt")
     approval = await_approval(lab, rid)
     assert not (project / "manual-skill.txt").exists() and approval["tool"] == "Write"
-    assert "Skill" not in lab.mock.calls[-1]["tools"]
+    assert "Bash" in lab.mock.calls[-1]["tools"]
     lab.api(f"runs/{rid}/approval/{approval['id']}", "POST", {"decision": "allow"})
     assert "CLI 已执行" in lab.finish(rid)[0]["text"] and (project / "manual-skill.txt").exists()
     rid = submit("forked-skill-qa", "manual", "fork-skill.txt")
@@ -181,7 +182,7 @@ def test_skill_permission_profile_and_forked_native_result(desk):
     assert lab.finish(lab.turn(cid, "ordinary continuation"))[0]["state"] == "done"
 
     second = lab.api("chats", "POST", {"project": pid})["id"]
-    rid = submit("forked-skill-qa", "read", "read-fork.txt", chat=second)
+    rid = submit("forked-skill-qa", "dontAsk", "read-fork.txt", chat=second)
     assert lab.finish(rid)[0]["state"] == "done" and not (project / "read-fork.txt").exists()
     assert lab.api(f"chats/{second}/identity")["native"]
     assert lab.finish(lab.turn(second, "continue after a forked Skill"))[0]["state"] == "done"

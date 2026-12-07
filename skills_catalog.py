@@ -18,18 +18,6 @@ BUNDLED = {
 RESERVED = frozenset({"help", "new", "model", "effort", "context", "compact", "skills", "reload-skills",
                       "clear", "exit", "quit", "config", "usage", "status", "init", "review", "goal",
                       "security-review", "heapdump", "insights", "team-onboarding"})
-# Only these project settings can be loaded in the Skill profile. Never load a
-# project's env/auth, plugin or agent configuration into a provider-bound chat.
-PROJECT_KEYS = {"$schema", "permissions", "hooks", "disableAllHooks", "disableSkillShellExecution"}
-SKILL_ENV = {
-    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
-    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-    "CLAUDE_CODE_SYNC_PLUGINS": "0",
-    "CLAUDE_CODE_SYNC_SKILLS": "0",
-    "CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH": "0",
-}
-PROJECT_LIMIT = "项目有额外的 Claude 配置，暂不加载项目 Skills；仍可使用个人和内置 Skills。"
-USER_LIMIT = "个人配置含当前工作台尚未支持的定制项；暂仅显示内置 Skills。"
 MAX_SETTINGS = 2 * 1024 * 1024
 
 
@@ -55,62 +43,10 @@ def setting_file(path):
     return out
 
 
-def no_folder_plugins(root):
-    # A skills-directory plugin can also contain agents, modules and hooks.
-    # Do not activate one as a side effect of browsing commands.
-    try:
-        for p in (root / "skills").iterdir():
-            if (p / ".claude-plugin").exists():
-                return False
-    except FileNotFoundError:
-        pass
-    return True
-
-
-def project_config_safe(folder, user_dir):
-    for cwd in (folder, *folder.parents):
-        root = cwd / ".claude"
-        if root.resolve() != user_dir:
-            settings = setting_file(root / "settings.json")
-            if set(settings) - PROJECT_KEYS or not no_folder_plugins(root):
-                return False
-            permissions = settings.get("permissions", {})
-            if not isinstance(permissions, dict) or set(permissions) - {"allow", "ask", "deny"}:
-                return False
-        git = cwd / ".git"
-        if git.is_dir() and (git / "HEAD").is_file() and (git / "objects").is_dir():
-            break
-        # A linked worktree has a .git file. Checking its ancestors is conservative
-        # and keeps unrecognized parent configuration from changing the route.
-    return True
-
-
 def skill_profile(folder, project):
-    base = {"disableAllHooks": True, "disableSkillShellExecution": True, "autoMemoryEnabled": False,
-            "outputStyle": "default", "env": dict(SKILL_ENV)}
-    try:
-        user_dir = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
-        config = setting_file(user_dir / "settings.json")
-        # A custom main agent could replace the normal CLI prompt/permissions.
-        if config.get("agent") or not no_folder_plugins(user_dir):
-            return SkillProfile("user", base, False, USER_LIMIT)
-        plugins = config.get("enabledPlugins", {})
-        if not isinstance(plugins, dict) or any(not re.fullmatch(r"[a-zA-Z0-9_.@-]{1,180}", p) for p in plugins):
-            return SkillProfile("user", base, False, USER_LIMIT)
-        # Disable existing user-installed plugin activation for this invocation
-        # only. The native CLI still enforces its own organization policies.
-        if plugins:
-            base["enabledPlugins"] = dict.fromkeys(plugins, False)
-    except (OSError, ValueError, RuntimeError, UnicodeError):
-        return SkillProfile("user", base, False, USER_LIMIT)
-    if project:
-        try:
-            if project_config_safe(folder, user_dir):
-                return SkillProfile("user,project", base)
-        except (OSError, ValueError, RuntimeError, UnicodeError):
-            pass
-        return SkillProfile("user", base, True, PROJECT_LIMIT)
-    return SkillProfile("user", base)
+    # Discovery only. No prompt; don't fire hooks/inline shell merely by opening
+    # a picker. A submitted skill uses the unmodified native runtime settings.
+    return SkillProfile("user,project,local" if project else "user", {"disableAllHooks": True, "disableSkillShellExecution": True})
 
 
 def tiny_text(value, limit):
@@ -138,6 +74,8 @@ def native_skill_entries(init, profile):
         if source and profile.local and (source[1] != "project" or "project" in profile.sources.split(",")):
             kind = {"user": "personal", "project": "project", "managed": "managed"}[source[1]]
             description = tiny_text(raw_description[:source.start()], 250)
+        elif ":" in name and re.match(r"^\([\w.@-]+\)\s", description):
+            kind = "plugin"
         elif name in BUNDLED and not source and not description.startswith("("):
             kind, description = "bundled", BUNDLED[name]
         else:

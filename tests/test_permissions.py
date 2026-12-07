@@ -33,7 +33,7 @@ def await_approval(lab, rid):
     raise AssertionError("Claude Code did not request a tool approval")
 
 
-def test_native_permissions_manual_deny_allow_then_full_and_readonly(desk):
+def test_native_permissions_manual_deny_allow_then_full_and_default_manual(desk):
     lab, project, cid = desk
     # Native manual mode prompts when no matching allow rule exists.
     cfg = lab.cfg / "settings.json"
@@ -42,7 +42,7 @@ def test_native_permissions_manual_deny_allow_then_full_and_readonly(desk):
     config["env"]["ENABLE_TOOL_SEARCH"] = "true"
     cfg.write_text(json.dumps(config), "utf-8")
     settings = lab.api("health")
-    assert settings["permissionModes"] == ["read", *settings["nativePermissionModes"]]
+    assert settings["permissionModes"] == list(settings["nativePermissionModes"])
     assert {"manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"} <= set(settings["nativePermissionModes"])
     turn = f"chats/{cid}/turn"
 
@@ -90,9 +90,15 @@ def test_native_permissions_manual_deny_allow_then_full_and_readonly(desk):
     assert s["state"] == "done" and s["access"] == "bypassPermissions" and all(not f["approvals"] for f in frames)
     assert (project / "full.txt").read_text("utf-8") == "permission test marker\n"
     rid = lab.turn(cid, "PERMISSION_QA_WRITE=readonly.txt")
+    approval = await_approval(lab, rid)
+    assert approval["tool"] == "Write"
+    lab.api(f"runs/{rid}/approval/{approval['id']}", "POST", {"decision": "deny"})
     s, _ = lab.finish(rid)
-    assert s["state"] == "done" and s["access"] == "read" and not (project / "readonly.txt").exists()
-    assert len(lab.mock.calls) > 0 and set(lab.mock.calls[-1]["tools"]) <= {"Read", "Glob", "Grep"}
+    assert s["state"] == "done" and s["access"] == "manual" and not (project / "readonly.txt").exists()
+    with pytest.raises(HTTPError) as stale:
+        submit("old removed option", "read")
+    assert stale.value.code == 412
+
 
 
 def test_stopping_retires_pending_approval(desk):
@@ -128,7 +134,7 @@ def test_approval_rechecks_provider_and_stops_stale_run(desk):
         lab.setroute(True)
 
 
-def test_expired_approval_is_denied_not_reused():
+def test_cli_cancel_retires_approval_without_grant_or_reuse():
     import io
     from types import SimpleNamespace
     from service import Job
@@ -140,10 +146,12 @@ def test_expired_approval_is_denied_not_reused():
         "subtype": "can_use_tool", "tool_name": "Write", "input": {"file_path": "fixture.txt", "content": "fixture"},
     }})
     approval = job.snapshot()["approvals"][0]
-    job.expire(approval["id"])
-    frame = json.loads(sink.getvalue())
-    assert frame["response"]["response"]["behavior"] == "deny" and frame["response"]["response"]["interrupt"] is True
-    assert not job.snapshot()["approvals"]
+    job.control({"type": "control_cancel_request", "request_id": "fixture-request"})
+    assert not sink.getvalue() and not job.snapshot()["approvals"]
+    from engine import Problem
+    with pytest.raises(Problem):
+        job.decide(approval["id"], "allow")
+
 
 
 def test_cli_help_supports_current_and_legacy_manual_alias():
@@ -159,7 +167,7 @@ def test_cli_help_supports_current_and_legacy_manual_alias():
         ['manual', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']}
     assert discover_permissions(legacy)['manual'] == 'default'
     assert discover_permissions(current.replace('"plan"', '"futureMode"'))['futureMode'] == 'futureMode'
-    assert confirmed_mode('manual', 'default') and confirmed_mode('read', 'dontAsk')
+    assert confirmed_mode('manual', 'default') and not confirmed_mode('read', 'dontAsk')
     assert not confirmed_mode('plan', 'default') and not confirmed_mode('auto', None)
 
 

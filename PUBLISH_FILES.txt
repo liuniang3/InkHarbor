@@ -20,6 +20,7 @@ inkharbor.py
 metrics.py
 native_console.py
 native_history.py
+native_models.py
 output_files.py
 package-lock.json
 package.json
@@ -32,17 +33,20 @@ packaging/notices/Microsoft-WebView2-SDK-NOTICE.txt
 packaging/notices/Native-terminal-licenses.txt
 packaging/notices/PyInstaller-license-and-bootloader-exception.txt
 packaging/notices/npm-rehype-katex.txt
+packaging/windows.nsi
 quota.py
 references.py
 routes.py
 scripts/audit-release.py
 scripts/build-desktop.ps1
+scripts/build-installer.ps1
 scripts/build-windows.ps1
 scripts/build.mjs
 scripts/host_preflight.py
 scripts/package-release.py
 scripts/release-publish.ps1
 scripts/release-sign.ps1
+scripts/verify-installer.py
 scripts/verify-private-upgrade.py
 scripts/verify_upgrade.py
 service.py
@@ -57,6 +61,7 @@ tests/test_dsh_sessions.py
 tests/test_engine.py
 tests/test_markdown_browser.py
 tests/test_native_picker.py
+tests/test_native_status.py
 tests/test_output_files.py
 tests/test_permissions.py
 tests/test_project_browser.py

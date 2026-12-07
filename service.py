@@ -5,7 +5,7 @@ from collections import deque
 from app_version import VERSION
 from attachments import AttachmentError, MAX_FILES, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments
 from cli_control import (
-    APPROVAL_SECONDS, CONTROL_ID, approval_preview, init_payload, canonical_access, confirmed_mode,
+    CONTROL_ID, approval_preview, init_payload, canonical_access, confirmed_mode,
     initialize, permission_reply, send_json,
 )
 from engine import (
@@ -24,6 +24,7 @@ from engine import (
     RouteGuard,
     user_turn,
 )
+from native_models import model_catalogue, session_context, check_project_route
 from native_history import discover
 from native_console import Console, native_status, attach_target
 from quota import Quota
@@ -35,7 +36,7 @@ from output_files import OPEN_TYPES, OutputTracker, checked_file, reveal_file, s
 
 
 class Job:
-    def __init__(self, chat, mid, access="read", route=None):
+    def __init__(self, chat, mid, access="manual", route=None):
         self.id = uid()
         self.chat = chat
         self.mid = mid
@@ -93,8 +94,6 @@ class Job:
     def retire(self):
         with self.cond:
             self.accepting = False
-            for _, _, _, timer in self.pending.values():
-                timer.cancel()
             if self.pending:
                 self.pending.clear()
                 self.publish()
@@ -105,10 +104,9 @@ class Job:
             return
         if event.get("type") == "control_cancel_request":
             with self.cond:
-                for key, (_, rid, _, timer) in tuple(self.pending.items()):
+                for key, (_, rid, _) in tuple(self.pending.items()):
                     if rid == request_id:
                         self.pending.pop(key)
-                        timer.cancel()
                         self.publish()
                         break
             return
@@ -123,38 +121,34 @@ class Job:
         with self.cond:
             if any(item[1] == request_id for item in self.pending.values()):
                 return
-            if (preview is not None and self.accepting and not self.stop_reason
-                    and self.access not in ("read", "dontAsk") and len(self.pending) < 6):
+            if preview is not None and self.accepting and not self.stop_reason:
                 key = uid()
-                timer = threading.Timer(APPROVAL_SECONDS, self.expire, args=(key,))
-                timer.daemon = True
-                self.pending[key] = ({"id": key, "tool": tool, "input": preview}, request_id, args, timer)
-                timer.start()
+                self.pending[key] = ({"id": key, "tool": tool, "input": preview}, request_id, args)
                 self.publish()
                 return
         self.write(permission_reply(request_id, reason="工作台无法安全展示或授权此请求，已拒绝。", interrupt=True))
 
-    def decide(self, key, decision, *, expired=False):
+    def decide(self, key, decision, *, answers=None):
         if not isinstance(decision, str) or decision not in ("allow", "deny"):
             raise Problem("请选择仅允许此次或拒绝。")
         with self.cond:
             if not self.accepting or self.stop_reason or key not in self.pending:
                 raise Problem("此授权请求已结束。", 409)
-            _, rid, args, timer = self.pending.pop(key)
-            timer.cancel()
+            item, rid, args = self.pending[key]
+            if item["tool"] == "AskUserQuestion" and decision == "allow":
+                questions = args.get("questions")
+                names = [q.get("question") for q in questions if isinstance(q, dict)] if isinstance(questions, list) else []
+                if not names or not all(isinstance(n, str) for n in names) or not isinstance(answers, dict) or set(answers) != set(names) or not all(isinstance(v, str) and v.strip() and len(v) <= 8000 for v in answers.values()):
+                    raise Problem("请先填写 CLI 提出的每个问题。")
+                args = {**args, "answers": answers}
+            elif answers is not None:
+                raise Problem("此请求不接受附加答复。")
+            self.pending.pop(key)
             self.publish()
             try:
-                self.write(permission_reply(rid, args if decision == "allow" else None,
-                                           reason="工具权限等待超时。" if expired else "用户拒绝了此次工具调用。",
-                                           interrupt=expired))
+                self.write(permission_reply(rid, args if decision == "allow" else None))
             except (OSError, ValueError):
                 raise Problem("此授权请求已结束。", 409) from None
-
-    def expire(self, key):
-        try:
-            self.decide(key, "deny", expired=True)
-        except Problem:
-            pass
 
     def stop(self, reason):
         with self.cond:
@@ -201,7 +195,7 @@ class Desk:
             "appVersion": VERSION,
             "efforts": list(self.efforts),
             "fork": "fork" in self.features,
-            "permissionModes": ["read", *self.permissions],
+            "permissionModes": list(self.permissions),
             "nativePermissionModes": dict(self.permissions),
             "fileClipboard": WIN,
             "skillsAvailable": "skills" in self.features,
@@ -492,13 +486,48 @@ class Desk:
                         m["meta"].update(snap["meta"])
             return r
 
+    def model_names(self, folder):
+        return model_catalogue(self.cmd, folder)
+
+    def models(self, data):
+        if set(data) != {"project", "expectedRoute"}:
+            raise Problem("模型目录请求无效。")
+        h = self.health()
+        if not h["ready"] or data["expectedRoute"] != h["routeId"]:
+            raise Problem("CLI 连接已变化，请重新检测。", 409)
+        project = self.store.project(data["project"])
+        folder = local_folder(project["path"], bound=True) if project else self.workspace
+        check_project_route(folder)
+        return {"models": self.model_names(folder)}
+
+    def context_usage(self, cid, data):
+        if set(data) - {"expectedRoute", "model", "confirmLegacyRoute"}:
+            raise Problem("上下文请求无效。")
+        with self.lock:
+            chat, folder = self.context(cid)
+            h = self.health()
+            route = h["routeId"]
+            if not h["ready"] or not route or route != data.get("expectedRoute") or route != (chat.get("route_key") or data.get("confirmLegacyRoute")):
+                raise Problem("需要先确认此原生会话的供应商。", 409)
+            if not chat["native"] or h["busy"] or h["terminalChat"] or native_status(chat["native"], folder):
+                raise Problem("请等此原生会话空闲后再读取上下文。", 409)
+            check_project_route(folder)
+            selection = data.get("model", chat["model"])
+            if not isinstance(selection, str) or selection not in ("default", "sonnet", "opus", "haiku") and selection not in self.model_names(folder):
+                raise Problem("当前 CLI 未报告该模型。")
+            return session_context(self.cmd, folder, chat["native"], selection)
+
     def _discover_skills(self, folder, project):
         if "skills" not in self.features or not self.cmd:
             raise Problem("当前 Claude Code 不支持 Skills 列表，请更新 CLI。", 412)
+        check_project_route(folder)
         profile = skill_profile(folder, project)
-        args = cli_args(self.cmd, uid(), False, "default", profile=profile) + ["--no-session-persistence"]
+        args = cli_args(self.cmd, uid(), False, "default", native_access=self.permissions.get("manual", "manual")) + [
+            "--no-session-persistence", "--setting-sources", profile.sources,
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--settings", json.dumps(profile.settings),
+            *([] if profile.local else ["--safe-mode"])]
         try:
-            proc = subprocess.run(args, cwd=folder, env=cli_env(profile),
+            proc = subprocess.run(args, cwd=folder, env=cli_env(),
                                   input=(json.dumps(initialize()) + "\n").encode("utf-8"),
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   creationflags=HIDDEN, timeout=14)
@@ -533,7 +562,7 @@ class Desk:
     def submit(self, cid, data):
         text, files, prompt, model = user_turn(data)
         names = [item.name for item in files]
-        access = data.get("access", "read")
+        access = data.get("access", "manual")
         if not isinstance(access, str):
             raise Problem("工具权限选项无效。")
         access = canonical_access(access)
@@ -564,15 +593,15 @@ class Desk:
             effort = data.get("effort", chat["effort"])
             if not isinstance(effort, str) or effort not in ("auto", *self.efforts):
                 raise Problem("当前 CLI 不支持这种思考深度，请选「自动」或更新 CLI。")
-            if not slash and access != "read" and access not in self.permissions:
+            if access not in self.permissions:
                 raise Problem("当前 Claude Code 不支持此权限模式，请重新检测 CLI。", 412)
-            if not slash and access == "bypassPermissions" and data.get("confirmFullAccess") is not True:
+            if access == "bypassPermissions" and data.get("confirmFullAccess") is not True:
                 raise Problem("请先明确确认启用完全访问权限。", 409)
             h = self.health()
             if not h["ready"]:
                 raise Problem(h["note"] if h["cli"] else h["version"], 412)
             route = h["routeId"]
-            if (access == "full" or "expectedRoute" in data) and data.get("expectedRoute") != route:
+            if (access == "bypassPermissions" or "expectedRoute" in data) and data.get("expectedRoute") != route:
                 raise Problem(
                     "发送前 CLI 连接发生变化。请重新检测，确认当前供应商后再发送。", 409
                 )
@@ -590,6 +619,9 @@ class Desk:
                     "旧版对话没有记录供应商。请先在界面确认此对话允许使用当前连接。",
                     409,
                 )
+            check_project_route(folder)
+            if model not in ("default", "sonnet", "opus", "haiku") and model not in self.model_names(folder):
+                raise Problem("当前 CLI 未报告该模型，请重新选择。")
             profile = None
             if skill is not None:
                 profile, catalogue = self._discover_skills(folder, chat["project"] is not None)
@@ -612,13 +644,14 @@ class Desk:
             try:
                 mid, native, resume = self.store.begin(
                     cid, text, names, model, effort, route, quotes, slash=slash,
-                    skill=skill, access="read" if slash else access
+                    skill=skill, access="manual" if slash else access
                 )
             except Exception:
                 staged.close()
                 raise
-            j = Job(cid, mid, "read" if slash else access, route)
+            j = Job(cid, mid, access, route)
             j.native = native
+            j.model_selection = model
             self.jobs[j.id] = j
             self.active = j
             if len(self.jobs) > 16:
@@ -632,8 +665,8 @@ class Desk:
                 project=chat["project"] is not None,
                 fork=fork,
                 slash=slash,
-                access=j.access, native_access=self.permissions[j.access] if j.access != "read" else "dontAsk", profile=profile,
-                attachments=bool(files), attachment_dir=staged.folder,
+                access=j.access, native_access=self.permissions[j.access], literal_slash=not invocation and prompt.lstrip().startswith("/"),
+                attachment_dir=staged.folder,
             )
             threading.Thread(
                 target=self._run, args=(j, args, prompt, native, folder, slash, skill, profile, staged), daemon=True
@@ -646,12 +679,12 @@ class Desk:
                 raise Problem("任务已结束，请刷新对话历史。", 404)
             return self.jobs[rid]
 
-    def approval(self, rid, key, decision):
+    def approval(self, rid, key, decision, answers=None):
         j = self.job(rid)
         if decision == "allow" and self.guard.check()["routeId"] != j.route:
             j.stop("route")
             raise Problem("当前 CLI 连接已变化，停止本轮且未批准工具。", 409)
-        j.decide(key, decision)
+        j.decide(key, decision, answers=answers)
 
     def remove(self, cid):
         with self.lock:
@@ -685,9 +718,8 @@ class Desk:
         stderr_thread = None
         last_save = 0
         last_emit = 0
-        duplex = j.access != "read" or skill is not None
         initialized = False
-        tracker = OutputTracker(folder, WIN and j.access not in ("read", "plan"))
+        tracker = OutputTracker(folder, WIN and j.access != "plan")
         outputs = []
         blocks = staged.blocks if staged else ()
 
@@ -697,15 +729,20 @@ class Desk:
                 meta["slash"] = slash
             if skill:
                 meta["skill"] = skill
-            if j.access != "read":
-                meta["access"] = j.access
+            meta["access"] = j.access
+            meta["modelSelection"] = j.model_selection
             if outputs:
                 meta["outputs"] = outputs
             return meta
 
         def poll_deadline():
-            if not j.done.wait(12 * 60):
-                j.stop("timeout")
+            elapsed = 0
+            while not j.done.wait(3):
+                with j.cond:
+                    elapsed = 0 if j.pending else elapsed + 3
+                if elapsed >= 12 * 60:
+                    j.stop("timeout")
+                    return
 
         def stderr_read():
             try:
@@ -716,7 +753,7 @@ class Desk:
 
         try:
             # Explicit args, prompt over UTF-8 stdin; no shells, model SDKs or HTTP relays.
-            child_env = cli_env(profile, access=j.access)
+            child_env = cli_env()
             if tracker.can_write:
                 tracker.baseline = file_snapshot(folder)
             proc = subprocess.Popen(
@@ -737,14 +774,7 @@ class Desk:
             threading.Thread(target=poll_deadline, daemon=True).start()
             stderr_thread = threading.Thread(target=stderr_read, daemon=True)
             stderr_thread.start()
-            if duplex:
-                j.write(initialize())
-            else:
-                try:
-                    proc.stdin.write(cli_stdin(prompt, slash, blocks))
-                    proc.stdin.close()
-                except (OSError, ValueError):
-                    pass
+            j.write(initialize())
             for line in proc.stdout:
                 try:
                     ev = json.loads(line)
@@ -752,29 +782,28 @@ class Desk:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                if duplex:
-                    init = init_payload(ev)
-                    if init is not None and not initialized:
-                        if not init or j.stop_reason:
-                            raise Problem("无法初始化 Claude Code 的原生工具授权通道。")
-                        if "current_permission_mode" in init and not confirmed_mode(j.access, init["current_permission_mode"]):
-                            raise Problem("Claude Code 未启用所选权限模式，未发送消息。请切换档位或检查 CLI 策略。")
-                        if skill and skill not in native_skill_entries(init, profile):
-                            raise Problem("CLI 未确认加载此 Skill，没有发送本轮消息。请刷新列表。")
-                        with j.input_lock:
-                            proc.stdin.write(cli_stdin(prompt, True, blocks))
-                            proc.stdin.flush()
-                        initialized = True
-                        continue
-                    if ev.get("type") in ("control_request", "control_cancel_request"):
-                        j.control(ev)
-                        continue
+                init = init_payload(ev)
+                if init is not None and not initialized:
+                    if not init or j.stop_reason:
+                        raise Problem("无法初始化 Claude Code 的原生工具授权通道。")
+                    if "current_permission_mode" in init and not confirmed_mode(j.access, init["current_permission_mode"]):
+                        raise Problem("Claude Code 未启用所选权限模式，未发送消息。请切换档位或检查 CLI 策略。")
+                    if skill and skill not in native_skill_entries(init, profile):
+                        raise Problem("CLI 未确认加载此 Skill，没有发送本轮消息。请刷新列表。")
+                    with j.input_lock:
+                        proc.stdin.write(cli_stdin(prompt, True, blocks))
+                        proc.stdin.flush()
+                    initialized = True
+                    continue
+                if ev.get("type") in ("control_request", "control_cancel_request"):
+                    j.control(ev)
+                    continue
                 out.feed(ev)
-                if duplex and ev.get("type") == "system" and ev.get("subtype") == "init":
+                if ev.get("type") == "system" and ev.get("subtype") == "init":
                     if not confirmed_mode(j.access, out.permission_mode) or skill and skill not in out.invokable_names:
                         raise Problem("CLI 未确认当前权限或 Skill，已停止本轮。没有自动重试。")
                 tracker.feed(ev)
-                if duplex and ev.get("type") == "result":
+                if ev.get("type") == "result":
                     j.retire()
                     j.close_input()
                     break
