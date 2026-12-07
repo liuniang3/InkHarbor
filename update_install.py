@@ -107,8 +107,8 @@ def spin(predicate, seconds):
 
 
 def idle(d):
-    if d.closing or d.active and d.active.state == "running":
-        raise Problem("请等当前回复完成并保持工作台打开，再安装更新。", 409)
+    if d.closing or d.active and d.active.state == "running" or getattr(d,"terminal",None) and not d.terminal.released:
+        raise Problem("请等当前回复完成、关闭原生终端并保持工作台打开，再安装更新。", 409)
 
 
 class Updater:

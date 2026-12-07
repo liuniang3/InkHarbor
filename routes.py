@@ -127,7 +127,7 @@ class RouteGuard:
                     "Claude Code 默认连接",
                     "default",
                     [],
-                    "未指定自定义端点。沿用 CLI 的官方登录或默认凭据，实际授权由发送时的 CLI 校验。",
+                    "未指定自定义端点。由原版 CLI 自行认证；墨港不提供 Claude.ai 登录、不接收订阅凭证。开发集成请使用自己的 API Key 或受支持云平台。",
                 )
             scheme, host, port, path = urls[0]
             ep = urls[0]

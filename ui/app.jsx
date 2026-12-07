@@ -46,6 +46,9 @@ import {
 } from "./references.jsx";
 import { WorkspaceSidebar, sidebarKey, DEFAULT_VIEW } from "./sidebar.jsx";
 import { captureMenu, PopupMenu, sessionMenu, projectMenu, viewMenu } from "./dsh/SessionMenu.jsx";
+import { Metrics } from './Metrics.jsx';
+import { QuotaCard } from './QuotaCard.jsx';
+import { NativeTerminal } from './NativeTerminal.jsx';
 import { SessionTabs, Transcript, SessionDetails } from "./dsh/Conversation.jsx";
 import { accessOptions, accessName } from "./permissions.js";
 import { attachmentLimitLabel, clipboardFiles, isImage, MAX_TOTAL, readFiles } from "./attachments.js";
@@ -81,6 +84,7 @@ async function api(path, method = "GET", data, signal) {
     },
     body: data === undefined ? undefined : JSON.stringify(data),
     signal,
+    keepalive: method === "POST" && path.includes("/terminal/") && path.endsWith("/close"),
   });
   let r;
   try { r = await request(); } catch (e) {
@@ -402,13 +406,14 @@ function App() {
   // Until the initial session/project and its detail are restored there is no
   // stable draft target. Do not let an early Enter silently drop a turn.
   const composerRestoring = !sidebar || (!!cid && detail?.id !== cid);
+  const terminalBusy = !!health?.terminalChat;
   const otherBusy = health?.busy && health.busy !== cid;
   const notify = useCallback((s) => {
     T(s);
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
-  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !otherBusy && !detail?.archived && !modal && !requestedApproval;
+  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !otherBusy && !terminalBusy && !detail?.archived && !modal && !requestedApproval;
   function fetchSkills(force = false) {
     if (!health?.ready || !health.skillsAvailable || active || otherBusy) return Promise.resolve(null);
     if (skillRequests.current.has(skillKey)) return skillRequests.current.get(skillKey);
@@ -537,6 +542,9 @@ function App() {
           (id ? l.find((c) => c.id === id)?.project : chosen) || null,
           { retainUnread: !!last && id === last },
         );
+        if (res.projects.length) api("projects/refresh-known", "POST", {}).then(async r => {
+          if (alive && (r.added || r.updated)) { await listRefresh(); if(selected.current) await load(selected.current); }
+        }).catch(() => {}); // A disconnected project can still be refreshed explicitly.
       } catch (e) {
         if (alive) F(e.message);
       }
@@ -577,7 +585,7 @@ function App() {
                   messages: old.messages.map((m) =>
                     m.id !== r.message
                       ? m
-                      : { ...m, text: r.text, state: r.state, note: r.note },
+                      : { ...m, text: r.text, state: r.state, note: r.note, meta:{...m.meta,...r.meta} },
                   ),
                 },
           );
@@ -620,7 +628,7 @@ function App() {
   }, [term]);
   function toggleSidebar() {
     if (matchMedia("(max-width: 720px)").matches) MB(!mobile);
-    else setSideCollapsed(!sideCollapsed);
+    else {setSideCollapsed(!sideCollapsed);requestAnimationFrame(()=>document.querySelector(sideCollapsed?'.dshSideToggle':'.dshCollapsedRail button')?.focus());}
   }
   function moveSidebar(e) {
     if (e.button !== 0) return;
@@ -781,6 +789,7 @@ function App() {
   }
   async function send(confirmedRoute = null, slashDelivery = null) {
     if (composerRestoring || busy.current || detail?.archived) return;
+    if (terminalBusy) { notify("请先结束原生终端连接，草稿已保留。"); return; }
     if (active || otherBusy) { notify("当前仍有任务在运行，草稿已保留；完成或停止后再发送。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim()) {
@@ -1088,7 +1097,9 @@ function App() {
       );
       if (!r.project) return;
       PS((old) => [r.project, ...old.filter((x) => x.id !== r.project.id)]);
+      await listRefresh();
       selectProject(r.project.id);
+      if (r.scan?.added) notify(`发现 ${r.scan.added} 个原生会话`);
     } catch (e) {
       PE(e.message);
     } finally {
@@ -1140,7 +1151,7 @@ function App() {
     export: chat => { if (chat.messages?.length) exportChat(chat); else notify("这段会话还没有可导出的消息。"); },
     remove: chat => { setTask(chat); M("delete"); },
   };
-  const projectActions = { rename: p => edit(p, "renameProject"), show: showProject,
+  const projectActions = { refresh: async p=>{try{const r=await api(`projects/${p.id}/refresh`,"POST",{});await listRefresh();if(selected.current)await load(selected.current);notify(`刷新完成：新增 ${r.added} 个会话，更新 ${r.updated} 个${r.skipped?`，跳过 ${r.skipped} 个不可读取的记录`:''}`);}catch(e){notify(e.message);}}, rename: p => edit(p, "renameProject"), show: showProject,
     pin: (p, pinned) => changeSidebar("projects", p.id, { pinned }), remove: p => { setTask(p); M("removeProject"); } };
   function openChatMenu(e, chat, fromHeader = false) {
     if (busy.current) return;
@@ -1235,6 +1246,7 @@ function App() {
           onSelect={chat => { if (!busy.current) pick(chat.id, chat.project || null); }}
           onNew={newChatIn}
         />
+        <QuotaCard api={api} Modal={Modal}/>
         <div className="sidefoot">
           <button
             onClick={() => {
@@ -1491,7 +1503,7 @@ function App() {
                     disabled={
                       posting || readingFiles ||
                       composerRestoring ||
-                      !!otherBusy ||
+                      terminalBusy || !!otherBusy ||
                       !draft.text.trim()
                     }
                     className="send"
@@ -1508,10 +1520,11 @@ function App() {
                 )}
               </div>
             </div>
+            {detail?.messages?.length>0 && <Metrics key={cid} detail={detail}/>}
             <div className="composerfoot">
               <span>
                 <ShieldCheck size={12} />
-                {otherBusy ? (
+                {terminalBusy ? <span>原生终端已接管 · 图形输入已锁定</span> : otherBusy ? (
                   <button className="jumpActive" onClick={jumpToActive}>
                     另一个对话正在生成 · 查看
                   </button>
@@ -1528,7 +1541,7 @@ function App() {
             </div>
           </div>}
         </div>
-        {detailsMode && detail && <SessionDetails key={cid} detail={detail} onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
+        {detailsMode && detail && <SessionDetails terminal={<NativeTerminal api={api} detail={detail} health={health} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>} key={cid} detail={detail} onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
           close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />}
         </div>
       </main>
@@ -1688,7 +1701,7 @@ function App() {
             {release?.available && (release.installable ? <button className="launchSwitch" disabled={!!updateBusy || !!health?.busy} onClick={() => M("confirmUpdate")}><Download size={15}/>下载并安装 v{release.latest}</button> : <p>源码运行不支持原位安装，请下载便携版。</p>)}
           </section>
           <h3>如何连接</h3>
-          <ol className="steps"><li>先让原版 Claude Code 能正常对话：可使用官方登录、已有的兼容服务或云平台。无需在墨港中填写任何 Key。</li><li>若使用 CC Switch，在它的 Claude 页选择你想用的配置、关闭自动故障转移，再回到这里点「重新检测」。使用官方或直连接入时不需要 CC Switch。</li></ol>
+          <ol className="steps"><li>先让原版 Claude Code 能正常对话：请使用自己的 API Key 或受支持云平台；订阅登录仅在未修改的官方 CLI 内完成。墨港不提供 Claude.ai 登录，也不代收或路由个人订阅凭证。</li><li>若使用 CC Switch，在它的 Claude 页选择你想用的配置、关闭自动故障转移，再回到这里点「重新检测」。使用官方或直连接入时不需要 CC Switch。</li></ol>
           {health?.ccSwitch && (
             <button
               className="launchSwitch"

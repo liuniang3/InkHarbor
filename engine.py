@@ -4,6 +4,7 @@ import json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, uuid
 from collections import OrderedDict
 from pathlib import Path
 from routes import RouteGuard, route_status
+from metrics import Meter
 from attachments import AttachmentError, decode_attachments
 from cli_control import EXTRA_PROMPTS, MANUAL_DETACHED, TOOL_NAME, discover_permissions, confirmed_mode
 from skills_catalog import SKILL_NAME, RESERVED
@@ -308,6 +309,7 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
 class Transcript:
     def __init__(self, access="read"):
         self.access = access
+        self.meter = Meter()
         self.parts = OrderedDict()
         self.current = "_"
         self.result = None
@@ -324,6 +326,7 @@ class Transcript:
     def feed(self, item):
         if not isinstance(item, dict):
             return
+        self.meter.observe(item)
         typ = item.get("type")
         event = item.get("event") or {}
         msg = item.get("message") or {}
@@ -431,15 +434,7 @@ class Transcript:
     def metadata(self):
         # Only typed, bounded native fields; no raw CLI payloads, hidden thought,
         # environment, tool inputs/results, or model credentials enter the UI.
-        result = self.result or {}
-        usage = result.get("usage")
-        usage = usage if isinstance(usage, dict) else {}
-        fields = {label: usage.get(key) for label, key in (
-            ("input", "input_tokens"), ("output", "output_tokens"),
-            ("cacheRead", "cache_read_input_tokens"), ("cacheWrite", "cache_creation_input_tokens"),
-        )}
-        fields["durationMs"] = result.get("duration_ms")
-        out = {k: v for k, v in fields.items() if type(v) is int and 0 <= v <= 10**9}
+        out = self.meter.snapshot()
         if re.fullmatch(r"[A-Za-z0-9_./:@-]{1,100}", self.model):
             out["model"] = self.model
         tools = [n for names in self.tools.values() for n in names][:120]

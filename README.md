@@ -4,7 +4,7 @@
 
 ## 开始使用
 
-1. 先安装并配置官方 Claude Code，确认原版 CLI 可以工作。可使用官方登录、自定义 HTTPS 兼容端点、受 CLI 支持的云平台，或自己的本机代理。无需在墨港中输入模型 Key。
+1. 先安装并配置官方 Claude Code，确认原版 CLI 可以工作。在原版 CLI 内完成认证。开发集成应使用自己的 Anthropic API Key 或官方支持的云平台；支持读取本机配置不代表任意兼容网关已经得到官方授权。无需在墨港中输入模型 Key。
 2. 从 [GitHub Releases](https://github.com/liuniang3/InkHarbor/releases/latest) 下载 Windows 便携包，完整解压到可写目录，双击 **`InkHarbor.exe`**。默认打开独立桌面窗口，不打开浏览器标签页。需要系统 WebView2 Evergreen x64，不必安装 Python 或 Node.js。
 3. 输入框下方会显示当前 CLI 连接；点它或「连接与设置」可核对详情。使用 CC Switch 时，选择任意可用的 Claude 配置，关闭自动故障转移后重新检测；未用 CC Switch 则无需安装它。能识别配置不等于账号或余额已验证，发送才会交给 CLI 并可能计费。
 
@@ -75,8 +75,21 @@
 
 ## 开发与维护
 
-源码附有本地前端资源：在 Windows x64、Python 3.12+ 中先运行 `./scripts/build-desktop.ps1`，再运行 `python inkharbor.py`；独立测试可用 `--no-browser --data-dir <测试专用目录>`。前端改动后 `npm ci`、`npm run build`；打包见 `scripts/build-windows.ps1`。便携版自带宿主和 Python，使用系统 WebView2 及 Windows 原生 CNG。`routes.py` 识别原版 CLI 配置；`engine.py` 生成无 shell 的原生参数；`update_feed.py` / `update_crypto.py` / `update_install.py` 分别处理固定发布源、验签和替换恢复。
+源码附有本地前端资源：在 Windows x64、Python 3.12+ 中先安装 `python -m pip install pywinpty==3.1.2` 并运行 `./scripts/build-desktop.ps1`，再运行 `python inkharbor.py`；独立测试可用 `--no-browser --data-dir <测试专用目录>`。前端改动后 `npm ci`、`npm run build`；打包见 `scripts/build-windows.ps1`。便携版自带宿主和 Python，使用系统 WebView2 及 Windows 原生 CNG。`routes.py` 识别原版 CLI 配置；`engine.py` 生成无 shell 的原生参数；`update_feed.py` / `update_crypto.py` / `update_install.py` 分别处理固定发布源、验签和替换恢复。
 
 `python -m pytest -q tests` 测源码；设置 `INKHARBOR_TEST_EXE` 为编译后的绝对路径可复测发行版。测试使用 Edge、pytest、playwright、psutil、cryptography（仅测试）；原版 Claude Code 连接本机模拟服务，不消耗模型额度。维护流程及发版签名见 [RELEASING.md](RELEASING.md)。
 
 前端采用 [DeepSeek Harness Web UI](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079) 的 MIT 样式源码和会话组件结构，改接墨港的本地 Claude Code CLI。没有引入 dsh 后端。实际覆盖功能、原生 CLI 边界与出处见 [DSH_SESSION_MATRIX.md](DSH_SESSION_MATRIX.md)；第三方许可在 `web/notices.txt` 和便携包中。
+
+## 会话用量、额度和原生终端
+
+- 输入框下方显示轮数、主模型请求步数、最近一轮有效输出速度、CLI API 美元等值、缓存命中和最近主模型请求的上下文用量。「用量明细」区分未缓存输入、缓存读写与输出；完成速度含本轮等待时间，生成时只根据已报告的 token 和流时长估算。**CLI 续聊返回的累计报价只取最近一次，不逐轮重复相加**。这不是第三方账单。老会话或没有报告窗口大小的模型显示 `—`。
+- 左下「PingCodes · Claude」在设置上方。点击后可打开**官方订阅页**，绑定自己的管理登录凭证（不是模型 Key）；续期凭证可不填。只向固定 HTTPS 订阅接口读额度，选择续期时才向同源固定接口换取新凭证，不回传飞书、不读取其他浏览器或 CLI 登录信息。多套餐分开显示，额度按供应商窗口起点，不按本地零点。登录过期需重新绑定，失败会标明上次数据。凭证文件由 Windows 当前用户 DPAPI 加密；它不保护你免受同一用户权限下的恶意软件。可在卡片内解除绑定。
+- 添加项目自动读取该工作目录对应的本机 CLI 日志；已有登记项目会在启动后的首次打开时后台检查，项目菜单「刷新原生 CLI 会话」可重新发现和同步。**不递归目录，不合并 Git 工作树**；核对会话原 cwd，跳过旁支、归档、已删除的本机记录和异常/超限文件。保留本机标题、置顶和会话链接。首次续聊导入的会话须确认当前连接，不在扫描时向模型发请求。
+- 会话右上角「会话详情 → 原生终端」查看状态。图形输入使用 `--print`，它没有可以镜像的 TUI；生成结束后可在原目录**恢复同一 session**。正在后台运行的 CLI 通过 `claude attach` 连接；正在其他前台终端使用的会话不抢占。打开后显示真实 Windows ConPTY 画面，可直接输入，权限由原生 CLI 提示；同一工作台的图形发送暂时锁定。退出面板结束本窗口的连接（恢复的本地进程会退出；原本的后台 worker 不会被终止）。新写入的可见主会话历史会同步，PTY 原始屏幕不记录到数据库。桌面退出/更新前请先结束终端。原生 CLI 仍会按自己的设置保存会话。
+
+## Anthropic 使用边界（2026-12-07 核对）
+
+原版 CLI 的 [`--print`、`stream-json` 和 `--resume`](https://code.claude.com/docs/en/headless) 是公开接口；命令和 `attach` 见 [CLI reference](https://code.claude.com/docs/en/cli-reference)。墨港不分发或修改 Anthropic 二进制、不禁用其认证方法、不提供共享账号/额度池，也不代用户付费。调用这些命令本身不是对整个产品或供应商的授权。
+
+按 [Legal and compliance：产品集成和凭证](https://code.claude.com/docs/en/legal-and-compliance)，除非另有协议，在产品中运行 Claude Code 需接受并遵守[商业条款](https://www.anthropic.com/legal/commercial-terms)，且终端用户应使用自己的凭证并直接承担费用。本人在未修改的 CLI 内登录，与第三方应用提供 Claude.ai 登录或代用户路由个人订阅凭证不同；后者不允许。开发集成优先用本人的 API Key 或列明支持的云平台。**未核实 PingCodes 的上游合同或转授权**；此只读卡片不构成 Anthropic 认可或合作声明。如要商业部署，请向 Anthropic 及相应供应商书面确认。

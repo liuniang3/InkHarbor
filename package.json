@@ -1,12 +1,14 @@
 {
   "name": "inkharbor-local",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs"
   },
   "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
     "katex": "0.19.1",
     "lucide-react": "1.87.0",
     "mdast-util-math": "3.0.0",

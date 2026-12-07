@@ -130,3 +130,14 @@
 node_modules/
 __pycache__/
 .pytest_cache/
+
+!/metrics.py
+!/quota.py
+!/native_console.py
+!/native_history.py
+!/packaging/notices/Native-terminal-licenses.txt
+!/ui/Metrics.jsx
+!/ui/QuotaCard.jsx
+!/ui/NativeTerminal.jsx
+!/tests/test_session_tools.py
+!/tests/test_session_tools_browser.py

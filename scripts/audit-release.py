@@ -98,6 +98,9 @@ def asset_audit(d):
         fail("Packed web assets differ from the publication allowlist.")
     if "InkHarborNative.dll" not in car.toc or not car.extract("InkHarborNative.dll").startswith(b"MZ"):
         fail("Signed executable is missing the native desktop host.")
+    terminal_bins = {n.replace("\\", "/") for n in car.toc}
+    if not {"winpty/OpenConsole.exe", "winpty/conpty.dll", "winpty/winpty.dll"} <= terminal_bins or not any(n.startswith("winpty/_winpty.") and n.endswith(".pyd") for n in terminal_bins):
+        fail("Packaged native terminal is incomplete.")
     for name in car.toc:
         if name == "PYZ.pyz":
             continue

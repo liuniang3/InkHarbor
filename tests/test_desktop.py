@@ -233,7 +233,7 @@ def test_desktop_window_shell_and_real_session(desktop, tmp_path):
     until(box.has_keyboard_focus)
     # UIA ValuePattern does not dispatch DOM input events on every runtime: use real keystrokes.
     box.type_keys("^aPINE-27", with_spaces=True)
-    control(app, "Button", "发送").invoke()
+    app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
     control(app, "Text", "收到。这里是本机验收回复，不消耗线上额度。", 30)
     until(lambda: not lab.api("health")["busy"])
     app.child_window(title="停止", control_type="Button").wait_not(
@@ -314,7 +314,7 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
         invoke.result(timeout=8)
         control(app, "Button", "移除 桌面附件.txt")
         control(app, "Edit", "消息").type_keys("FILE_MARKER")
-        control(app, "Button", "发送").invoke()
+        app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
         control(app, "Text", "材料摘要：南山样本。", 30)
         control(app, "Button", "对话选项").click_input()
         export = control(app, "MenuItem", "导出 Markdown")
@@ -329,7 +329,7 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
     gate = lab.mock.markdown_continue = threading.Event()
     try:
         control(app, "Edit", "消息").type_keys("MARKDOWN_STREAM_QA")
-        control(app, "Button", "发送").invoke()
+        app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
         until(lambda: lab.api("health")["busy"])
         g.PostMessage(w, c.WM_CLOSE, 0, 0)
         until(lambda: not g.IsWindowVisible(w))

@@ -12,6 +12,8 @@ try {
   }
   $native=Join-Path $work "native"
   & (Join-Path $PSScriptRoot "build-desktop.ps1") -OutputDirectory $native -SdkPackage $SdkPackage
-  & $Python -m PyInstaller --noupx --resource "$(Join-Path $native 'InkHarborNative.dll'),6,7,0" --add-binary "$(Join-Path $native 'InkHarborNative.dll');." --noconfirm --onefile --windowed --name InkHarbor --icon (Join-Path $root 'packaging/inkharbor.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work inkharbor.py
+  $pty = & $Python -c "from importlib.metadata import version; import pathlib,winpty; assert version('pywinpty') == '3.1.2'; print(pathlib.Path(winpty.__file__).parent)"
+  if ($LASTEXITCODE -ne 0 -or !$pty) { throw 'Install the pinned Windows terminal dependency: pywinpty==3.1.2' }
+  & $Python -m PyInstaller --add-binary "$(Join-Path $pty 'conpty.dll');winpty" --add-binary "$(Join-Path $pty 'OpenConsole.exe');winpty" --add-binary "$(Join-Path $pty 'winpty.dll');winpty" --noupx --resource "$(Join-Path $native 'InkHarborNative.dll'),6,7,0" --add-binary "$(Join-Path $native 'InkHarborNative.dll');." --noconfirm --onefile --windowed --name InkHarbor --icon (Join-Path $root 'packaging/inkharbor.ico') --add-data "$(Join-Path $root 'web');web" --distpath $dist --workpath $work --specpath $work inkharbor.py
   if($LASTEXITCODE -ne 0){throw 'Windows package failed'}
 } finally {Pop-Location}

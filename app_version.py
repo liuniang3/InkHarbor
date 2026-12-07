@@ -1,4 +1,4 @@
 """Single source of the running desktop version."""
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 REPOSITORY = "liuniang3/InkHarbor"

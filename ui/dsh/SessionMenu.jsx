@@ -1,7 +1,7 @@
 /** Captured Session/Workspace menus: adapted from dsh context-menus.tsx. MIT. */
 import React, { useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, Check, Copy, Download, FolderOpen, GitFork, Link2, Mail, MailOpen, Pin, PinOff, SquarePen, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, Check, Copy, Download, FolderOpen, GitFork, Link2, Mail, MailOpen, Pin, PinOff, RefreshCw, SquarePen, Trash2 } from "lucide-react";
 export function sessionMenu(chat, actions, { pinned, canFork, fromHeader = false }) {
   return [
     [pinned ? "取消置顶" : "置顶会话", pinned ? PinOff : Pin, () => actions.pin(chat, !pinned)],
@@ -19,6 +19,7 @@ export function sessionMenu(chat, actions, { pinned, canFork, fromHeader = false
 export function projectMenu(project, actions, pinned) {
   return [
     ["重命名", SquarePen, () => actions.rename(project)],
+    ["刷新原生 CLI 会话", RefreshCw, () => actions.refresh(project)],
     ["在资源管理器中显示", FolderOpen, () => actions.show(project.id)],
     [pinned ? "取消置顶项目" : "置顶项目", pinned ? PinOff : Pin, () => actions.pin(project, !pinned)],
     null, ["移除项目", Trash2, () => actions.remove(project), false, null, true],

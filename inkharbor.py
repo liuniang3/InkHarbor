@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from engine import Problem, WIN, open_switch
+from quota import PORTAL
 from desktop_host import ACTIONS, Desktop, activate_existing
 from service import Desk
 from attachments import MAX_TURN_BODY
@@ -162,15 +163,44 @@ class Handler(BaseHTTPRequestHandler):
             sidebar_target = re.fullmatch(r"/api/sidebar/(projects|chats)/" + UUID, p)
             if sidebar_target and method == "PATCH":
                 return self.reply(200, d.store.update_sidebar(*sidebar_target.groups(), self.body()))
+            if p == '/api/quota' and method=='GET': return self.reply(200,d.quota.status())
+            if p == '/api/quota/bind' and method=='POST': return self.reply(200,d.quota.bind(self.body(18000)))
+            if p in ('/api/quota/portal','/api/quota/forget','/api/quota/refresh') and method=='POST':
+                if self.body(): raise Problem('不接受其他网站或自定义参数。')
+                if p.endswith('/portal'):
+                    if not WIN: raise Problem('请在浏览器打开 PingCodes 官方订阅页。',412)
+                    os.startfile(PORTAL); return self.reply(200,{'ok':True})
+                return self.reply(200,d.quota.forget() if p.endswith('/forget') else d.quota.status(True))
+            if p == '/api/projects/refresh-known' and method == 'POST':
+                if self.body(): raise Problem('仅限已登记项目。')
+                return self.reply(200,d.refresh_known_projects())
+            m=re.fullmatch('/api/projects/'+UUID+'/refresh',p)
+            if m and method=='POST':
+                if self.body():raise Problem('只能刷新这个已登记的项目。')
+                return self.reply(200,d.refresh_project(m[1]))
+            m=re.fullmatch('/api/chats/'+UUID+'/terminal',p)
+            if m and method=='GET':return self.reply(200,d.terminal_state(m[1]))
+            if m and method=='POST':return self.reply(201,d.start_terminal(m[1],self.body(2000)))
+            m=re.fullmatch('/api/chats/'+UUID+'/terminal/'+UUID+'/(poll|input|close)',p)
+            if m and method=='POST':
+                t=d.terminal_lease(m[1],m[2]); data=self.body(100000)
+                if m[3]=='poll' and set(data)=={'after'} and type(data['after'])==int and 0<=data['after']<=2**53:
+                    return self.reply(200,t.poll(data['after']))
+                if m[3]=='close' and not data:
+                    t.stop(); d._terminal_done(t);return self.reply(200,{'ok':True})
+                if m[3]=='input':
+                    if d.guard.check()['routeId']!=t.route: raise Problem('连接发生变化，已锁定终端输入。请关闭后重新确认。',409)
+                    t.input(data);return self.reply(200,{'ok':True})
+                raise Problem('终端操作无效。')
             if p == "/api/projects" and method == "GET":
                 return self.reply(200, {"projects": d.store.projects()})
             if p == "/api/projects" and method == "POST":
                 return self.reply(
-                    201, {"project": d.add_project(self.body().get("path"))}
+                    201, d.add_project(self.body().get("path"))
                 )
             if p == "/api/projects/pick" and method == "POST":
                 body = self.body()
-                return self.reply(200, {"project": d.pick_project(body.get("project"))})
+                return self.reply(200, d.pick_project(body.get("project")))
             m = re.fullmatch("/api/projects/" + UUID + "(/show)?", p)
             if m:
                 if m[2] and method == "POST":
@@ -247,8 +277,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/quit" and method == "POST":
                 self.body()
                 with d.lock:
-                    if d.active and d.active.state == "running":
-                        raise Problem("请先停止正在生成的回答。", 409)
+                    if d.active and d.active.state == "running" or d.terminal and not d.terminal.released:
+                        raise Problem("请先停止生成或关闭原生终端。", 409)
                     d.closing = True
                 self.reply(200, {"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -402,7 +432,7 @@ def main():
                 time.sleep(30)
                 with d.lock:
                     if time.monotonic() - server.touched > 15 * 60 and not (
-                        d.active and d.active.state == "running"
+                        d.active and d.active.state == "running" or d.terminal and not d.terminal.released
                     ):
                         d.closing = True
                     else:

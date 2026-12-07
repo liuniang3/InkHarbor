@@ -197,7 +197,7 @@ function Trajectory({ turns, open, allowFork, onFork }) {
     {!displayed.length && <p className="loading">没有符合筛选的回合。</p>}
   </section>;
 }
-export function SessionDetails({ detail, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu }) {
+export function SessionDetails({ terminal, detail, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu }) {
   const [tab, setTab] = useState("details");
   const rows = detail.messages.filter(m => m.role === "assistant");
   const files = detail.messages.flatMap(m => [
@@ -205,10 +205,10 @@ export function SessionDetails({ detail, full, setFull, close, copy, show, archi
     ...(m.meta?.outputs || []).map(file => ({ file, key: m.id+":"+file.id, mid: m.id })),
   ]);
   const measure = field => rows.some(r => Number.isInteger(r.meta?.[field])) ? rows.reduce((v, r) => v + (r.meta?.[field] || 0), 0) : null;
-  return <aside className={cx("dshDetails", full && "dshDetailsFull")} aria-label="会话详情面板">
+  return <aside className={cx("dshDetails", tab==="terminal" && "dshTerminalPanel", full && "dshDetailsFull")} aria-label="会话详情面板">
     <div className="dshDetailsHead"><b>会话详情</b><button type="button" className="icon" aria-pressed={full} aria-label={full ? "退出全屏详情" : "全屏查看详情"} onClick={() => setFull(!full)}><Scan size={17}/></button><button type="button" className="icon" aria-label="关闭会话详情" onClick={close}><X size={17}/></button></div>
-    <div className="dshDetailsTabs" role="tablist" aria-label="详情视图">{[["details", "详情"], ["files", "附件"]].map(([id, text]) => <button type="button" key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>)}</div>
-    {tab === "details" ? <div className={panel.details} data-session-panel-details="">
+    <div className="dshDetailsTabs" role="tablist" aria-label="详情视图">{[["details", "详情"], ["files", "附件"], ["terminal", "原生终端"]].map(([id, text]) => <button type="button" key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>)}</div>
+    {tab === "terminal" ? terminal : tab === "details" ? <div className={panel.details} data-session-panel-details="">
       <b className={panel.title}>{detail.title}</b><div className={panel.line}>创建：{labelDate(detail.created)}</div><div className={panel.line}>更新：{labelDate(detail.updated)}</div>
       <div className={panel.line}>项目：{detail.workspace?.name || "普通对话"}</div>{detail.workspace && <div className={panel.line}>{detail.workspace.path}</div>}
       <div className={panel.status}>{detail.archived ? "已归档 · 只读" : detail.active ? "正在生成" : detail.pendingFork ? "分叉待续聊" : "可继续"}</div>

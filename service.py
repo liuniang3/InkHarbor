@@ -24,6 +24,9 @@ from engine import (
     RouteGuard,
     user_turn,
 )
+from native_history import discover
+from native_console import Console, native_status, attach_target
+from quota import Quota
 from folders import local_folder, choose_folder
 from skills_catalog import skill_profile, native_skill_entries
 from store import Store, uid
@@ -41,6 +44,7 @@ class Job:
         self.text = ""
         self.note = ""
         self.model = ""
+        self.meta = {}
         self.proc = None
         self.access = access
         self.route = route
@@ -65,7 +69,7 @@ class Job:
                 state=self.state,
                 text=self.text,
                 note=self.note,
-                model=self.model,
+                model=self.model, meta=self.meta,
                 access=self.access,
                 approvals=[entry[0] for entry in self.pending.values()],
             )
@@ -172,6 +176,9 @@ class Desk:
         self.lock = threading.RLock()
         self.jobs = {}
         self.active = None
+        self.terminal = None
+        self.scanned_known = False
+        self.quota = Quota(root)
         self.closing = False
         self.efforts, self.features, self.permissions = [], set(), {}
         self.folder_lock = threading.Lock()
@@ -203,6 +210,7 @@ class Desk:
                 {"name": n, **config, "available": "slash" in self.features}
                 for n, config in NATIVE_SLASH.items()
             ],
+            "terminalChat": self.terminal.chat if self.terminal and not self.terminal.released else None,
             "busy": (
                 self.active.chat
                 if self.active and self.active.state == "running"
@@ -234,7 +242,160 @@ class Desk:
         return self.store.set_prefs(data)
 
     def add_project(self, path):
-        return self.store.add_project(local_folder(path))
+        project = self.store.add_project(local_folder(path))
+        return {"project": project, "scan": self.refresh_project(project["id"])}
+
+    def refresh_project(self, pid):
+        project = self.store.project(pid, listed=True)
+        folder = local_folder(project["path"], bound=True)
+        with self.lock:
+            skip = set()
+            if self.active and self.active.state == "running":
+                skip.add(self.active.native)
+            if self.terminal and not self.terminal.released:
+                skip.add(self.store.chat(self.terminal.chat)["native"])
+
+        def merge(project, sid, mark, title, rows):
+            with self.lock:
+                # Reading a large transcript must not block polling / stopping a live CLI.
+                if (
+                    self.closing
+                    or self.active
+                    and self.active.state == "running"
+                    and self.active.native == sid
+                ):
+                    return None
+                if (
+                    self.terminal
+                    and not self.terminal.released
+                    and self.store.chat(self.terminal.chat)["native"] == sid
+                ):
+                    return None
+                return self.store.merge_native(project, sid, mark, title, rows)
+
+        return discover(self.store, pid, folder, skip=skip, merge=merge)
+
+    def refresh_known_projects(self):
+        """Once per launch, after the first view is ready. Offline folders do not block the UI."""
+        counts = {"added": 0, "updated": 0, "skipped": 0}
+        with self.lock:
+            if self.scanned_known:
+                return counts
+            self.scanned_known = True
+            projects = self.store.projects()
+        for project in projects:
+            if self.closing:
+                break
+            try:
+                result = self.refresh_project(project["id"])
+                for key in counts:
+                    counts[key] += result[key]
+            except (OSError, Problem):
+                counts["skipped"] += 1
+        return counts
+
+    def terminal_state(self, cid):
+        with self.lock:
+            chat, folder = self.context(cid)
+            t = self.terminal
+            if (
+                self.active
+                and self.active.chat == cid
+                and self.active.state == "running"
+            ):
+                return {
+                    "kind": "print",
+                    "status": "waiting" if self.active.pending else "running",
+                }
+            ext = native_status(chat["native"], folder)
+            if t and not t.released and t.chat == cid:
+                return {"kind": "owned", "status": (ext or {}).get("status", "running")}
+            if ext:
+                return ext
+            return {"kind": "idle" if chat["native"] else "empty", "status": "idle"}
+
+    def start_terminal(self, cid, data):
+        with self.lock:
+            if (
+                self.closing
+                or self.active
+                and self.active.state == "running"
+                or self.terminal
+                and not self.terminal.released
+            ):
+                raise Problem("已有任务或终端在运行，请先结束它。", 409)
+            chat, folder = self.context(cid)
+            h = self.health()
+            route = h["routeId"]
+            if not WIN or not h["ready"] or not chat["native"] or chat["archived"]:
+                raise Problem("需要可恢复、未归档的本机会话及可用 CLI。", 412)
+            if (
+                set(data)
+                - {
+                    "confirmNative",
+                    "expectedRoute",
+                    "confirmLegacyRoute",
+                    "cols",
+                    "rows",
+                }
+                or data.get("confirmNative") is not True
+                or data.get("expectedRoute") != route
+            ):
+                raise Problem("启动前请确认原生终端和当前连接。", 409)
+            if (
+                chat["route_key"]
+                and chat["route_key"] != route
+                or not chat["route_key"]
+                and data.get("confirmLegacyRoute") != route
+            ):
+                raise Problem("不能将这段原生历史交给未经确认的连接。", 409)
+            ext = native_status(chat["native"], folder)
+            if ext and ext["kind"] != "background":
+                raise Problem("此会话正在其他前台终端使用，不能同时接管。", 409)
+            mode = "attach" if ext else "resume"
+            args = (
+                ["attach", attach_target(self.cmd, chat["native"], folder)]
+                if ext
+                else [
+                    "--resume",
+                    chat["native"],
+                    "--setting-sources",
+                    "user",
+                    "--permission-mode",
+                    self.permissions.get("manual", "default"),
+                ]
+            )
+            term = Console(cid, route, [*self.cmd, *args], folder, mode, data)
+            self.terminal = term
+            if not chat["route_key"]:
+                with self.store.lock, self.store.db:
+                    self.store.db.execute(
+                        "update chats set route_key=? where id=?", (route, cid)
+                    )
+            threading.Thread(
+                target=term.pump, args=(self._terminal_done,), daemon=True
+            ).start()
+            return {"lease": term.id, "mode": mode}
+
+    def _terminal_done(self, t):
+        with self.lock:
+            if t.released:
+                return
+            try:
+                chat, folder = self.context(t.chat)
+                if not chat["archived"]:
+                    discover(self.store, chat["project"], folder, only=chat["native"])
+            except (Problem, OSError):
+                pass
+            finally:
+                t.released = True
+
+    def terminal_lease(self, cid, lease):
+        with self.lock:
+            t = self.terminal
+            if not t or t.id != lease or t.chat != cid:
+                raise Problem("此终端连接已结束。", 404)
+            return t
 
     def pick_project(self, pid=None):
         if not self.folder_lock.acquire(False):
@@ -242,7 +403,7 @@ class Desk:
         try:
             project = self.store.project(pid)
             path = choose_folder(project["path"] if project else None)
-            return self.add_project(path) if path else None
+            return self.add_project(path) if path else {"project": None}
         finally:
             self.folder_lock.release()
 
@@ -293,6 +454,7 @@ class Desk:
             raise Problem("无效的归档确认。")
         job = None
         with self.lock:
+            if data.get('archived') and self.terminal and self.terminal.chat==cid and not self.terminal.released:raise Problem('请先退出原生终端再归档。',409)
             running = self.active and self.active.chat == cid and self.active.state == "running"
             if running and data.get("archived") is True and not stop_active:
                 raise Problem("这段会话正在生成，请明确确认停止并归档。", 409)
@@ -327,6 +489,7 @@ class Desk:
                 for m in r["messages"]:
                     if m["id"] == j.mid:
                         m["text"] = snap["text"]
+                        m["meta"].update(snap["meta"])
             return r
 
     def _discover_skills(self, folder, project):
@@ -387,6 +550,8 @@ class Desk:
             if self.active and self.active.state == "running":
                 raise Problem("已有对话在生成，请先停止或等待它完成。", 409)
             chat, folder = self.context(cid)
+            if self.terminal and not self.terminal.released or native_status(chat['native'],folder):
+                raise Problem('原生终端占用会话；请先结束终端，不会重复发送。',409)
             if chat["archived"]:
                 raise Problem("该会话已归档；恢复后才能继续发送。", 409)
             if "project" in data and data["project"] != chat["project"]:
@@ -453,6 +618,7 @@ class Desk:
                 staged.close()
                 raise
             j = Job(cid, mid, "read" if slash else access, route)
+            j.native = native
             self.jobs[j.id] = j
             self.active = j
             if len(self.jobs) > 16:
@@ -495,12 +661,15 @@ class Desk:
                 and self.active.state == "running"
             ):
                 raise Problem("请先停止正在生成的对话。", 409)
+            if self.terminal and self.terminal.chat==cid and not self.terminal.released:raise Problem("请先退出原生终端。",409)
             self.store.remove(cid)
 
     def shutdown(self):
         with self.lock:
             self.closing = True
-            j = self.active
+            j,t = self.active,self.terminal
+        if t and not t.released:
+            t.stop(); self._terminal_done(t)
         if j and j.state == "running":
             j.stop("exit")
             j.done.wait(7)
@@ -613,9 +782,9 @@ class Desk:
                 if (
                     not slash and not out.error
                     and t - last_emit >= 0.07
-                    and (out.text != j.text or out.model != j.model)
+                    and (out.text != j.text or out.model != j.model or run_metadata() != j.meta)
                 ):
-                    j.publish(text=out.text, model=out.model)
+                    j.publish(text=out.text, model=out.model, meta=run_metadata())
                     last_emit = t
                     if t - last_save >= 1:
                         self.store.save(j.chat, j.mid, j.text, "running", "", meta=run_metadata())
@@ -694,5 +863,5 @@ class Desk:
                     self.store.save(j.chat, j.mid, txt, state, note, goodnative,
                                     out.anchor if goodnative else None, run_metadata())
                 finally:
-                    j.publish(text=txt, state=state, note=note, model=out.model)
+                    j.publish(text=txt, state=state, note=note, model=out.model, meta=run_metadata())
                     j.done.set()

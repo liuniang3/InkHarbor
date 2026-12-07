@@ -147,7 +147,7 @@ class Desktop:
                 on_ready()
             elif code == 3:
                 with self.desk.lock:
-                    if self.desk.active and self.desk.active.state == "running":
+                    if self.desk.active and self.desk.active.state == "running" or getattr(self.desk,"terminal",None) and not self.desk.terminal.released:
                         return 0
                     self.desk.closing = True
                 threading.Thread(target=server.shutdown, daemon=True).start()

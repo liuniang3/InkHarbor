@@ -88,5 +88,5 @@ if (fs.existsSync("packaging/notices"))
         " ====\n" +
         fs.readFileSync(path.join("packaging/notices", f), "utf8"),
     );
-fs.writeFileSync("web/notices.txt", out.join("\n"), "utf8");
+fs.writeFileSync("web/notices.txt", out.join("\n").replace(/\r+\n/g, "\n"), "utf8");
 console.log("Bundled license notices:", packages.size);

@@ -52,6 +52,11 @@ class Store:
                     pinned_at INTEGER NOT NULL
                 );
             """)
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS native_scans(scope TEXT NOT NULL, native TEXT NOT NULL, mark TEXT,
+                    removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,native));
+                CREATE INDEX IF NOT EXISTS by_native ON chats(native);
+            """)
             if "quotes" not in {r[1] for r in self.db.execute("pragma table_info(messages)")}:
                 self.db.execute("ALTER TABLE messages ADD COLUMN quotes TEXT NOT NULL DEFAULT '[]'")
             columns = {r[1] for r in self.db.execute("pragma table_info(chats)")}
@@ -392,6 +397,12 @@ class Store:
         with self.lock, self.db:
             chat = self.chat(cid)
             native = chat["native"]
+            session = native or uid()
+            if not native:
+                # A stopped/failed first run can leave a valid-looking JSONL. Do not resurrect it
+                # as an unrelated chat on discovery. A successful bind releases this reservation.
+                self.db.execute("insert or replace into native_scans(scope,native,removed) values(?,?,1)",
+                                (chat['project'] or '', session))
             title = chat["title"]
             if (
                 not self.db.execute(
@@ -424,7 +435,7 @@ class Store:
                     (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps(meta)),
                 ],
             )
-        return mid, native or uid(), bool(native)
+        return mid, session, bool(native)
 
     def save(self, cid, mid, text, state, note, native=None, anchor=None, meta=None):
         with self.lock, self.db:
@@ -433,6 +444,7 @@ class Store:
                 (text, state, note, anchor, json.dumps(meta or {}), mid),
             )
             if native:
+                self.db.execute("delete from native_scans where native=? and removed=1 and scope=coalesce((select project from chats where id=?),'')", (native,cid))
                 self.db.execute("update chats set native=?, fork_native=null, fork_anchor=null where id=?", (native, cid))
             if state != "running":
                 self.db.execute("update chats set unread=1,updated=? where id=?", (now(), cid))
@@ -457,5 +469,97 @@ class Store:
 
     def remove(self, cid):
         with self.lock, self.db:
-            self.chat(cid)
+            chat = self.chat(cid)
+            if chat["native"]:
+                self.db.execute(
+                    "insert or replace into native_scans(scope,native,removed) values(?,?,1)",
+                    (chat["project"] or "", chat["native"]),
+                )
             self.db.execute("delete from chats where id=?", (cid,))
+
+    def native_needed(self, project, native, mark):
+        with self.lock:
+            scan = self.db.execute(
+                "select mark,removed from native_scans where scope=? and native=?",
+                (project or "", native),
+            ).fetchone()
+            chat = self.db.execute(
+                "select archived,project from chats where native=?", (native,)
+            ).fetchone()
+            return not (
+                scan
+                and (scan["removed"] or scan["mark"] == mark)
+                or chat
+                and (chat["archived"] or chat["project"] != project)
+            )
+
+    def merge_native(self, project, native, mark, title, rows):
+        with self.lock, self.db:
+            if not self.native_needed(project, native, mark):
+                return None
+            self.project(project, listed=True) if project is not None else None
+            chat = self.db.execute(
+                "select * from chats where native=?", (native,)
+            ).fetchone()
+            if not chat:
+                cid = uid()
+                self.db.execute(
+                    "insert into chats(id,title,updated,created,project,native) values(?,?,?,?,?,?)",
+                    (
+                        cid,
+                        title,
+                        rows[-1][3] or now(),
+                        rows[0][3] or now(),
+                        project,
+                        native,
+                    ),
+                )
+                tail = rows
+            else:
+                cid = chat["id"]
+                existing = list(
+                    self.db.execute(
+                        "select id,native_anchor,created,json_extract(meta,'$.nativeUser') as native_user from messages where chat=? order by seq",
+                        (cid,),
+                    )
+                )
+                # Existing GUI turns use local user IDs and native assistant anchors. Do not re-import them.
+                seen = {
+                    v
+                    for r in existing
+                    for v in (r["id"], r["native_anchor"], r["native_user"])
+                    if v
+                }
+                pos = max((i for i, r in enumerate(rows) if r[0] in seen), default=-1)
+                tail = (
+                    rows[pos + 1 :]
+                    if pos >= 0 or not existing
+                    else [r for r in rows if r[3] > existing[-1]["created"]]
+                )
+            for anchor, role, text, created, meta in tail:
+                # Separate local IDs even if two CLI forks share some source message UUIDs.
+                mid = str(uuid.uuid5(uuid.UUID(cid), anchor))
+                self.db.execute(
+                    "insert or ignore into messages(id,chat,role,text,files,state,note,created,native_anchor,meta) values(?,?,?,?,'[]','done','',?,?,?)",
+                    (
+                        mid,
+                        cid,
+                        role,
+                        text,
+                        created or now(),
+                        anchor if role == "assistant" else None,
+                        json.dumps(
+                            dict(meta, nativeUser=anchor) if role == "user" else meta
+                        ),
+                    ),
+                )
+            if chat and tail:
+                self.db.execute(
+                    "update chats set updated=max(updated,?) where id=?",
+                    (rows[-1][3], cid),
+                )
+            self.db.execute(
+                "insert or replace into native_scans(scope,native,mark) values(?,?,?)",
+                (project or "", native, mark),
+            )
+            return "added" if not chat else "updated" if tail else None
