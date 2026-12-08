@@ -607,7 +607,7 @@ class Desk:
                 )
             if chat.get("route_key") and chat["route_key"] != route:
                 raise Problem(
-                    "这段对话绑定的是另一条 CLI 连接，不会把原历史发给新供应商。请切回原连接，或新建对话。",
+                    "当前连接与会话记录不符。请切回原连接，或新建对话；旧版误记的 CC Switch 代理绑定不能沿用，原历史仍可查看。",
                     409,
                 )
             if (

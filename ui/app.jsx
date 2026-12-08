@@ -366,6 +366,8 @@ function App() {
     [stopping, ST] = useState(false);
   const selected = useRef(null),
     navEpoch = useRef(0),
+    healthEpoch = useRef(0),
+    pendingHealth = useRef(0),
     fileReads = useRef(new Set()),
     pasteFallback = useRef(null),
     sidebarWrites = useRef(new Set()),
@@ -478,14 +480,17 @@ function App() {
       },
     }));
   const healthRefresh = useCallback(async (force = false) => {
-    const h = await api(
-      force ? "check" : "health",
-      force ? "POST" : "GET",
-      force ? {} : undefined,
-    );
-    H(h);
-    if (force) refreshModels(n => n + 1);
-    return h;
+    // Only explicit rechecks probe the CLI. Always read the canonical health
+    // snapshot afterwards (it also carries desktop and updater state).
+    if (force) await api("check", "POST", {});
+    const epoch = ++healthEpoch.current;
+    ++pendingHealth.current;
+    try {
+      const h = await api("health");
+      if (mounted.current && epoch === healthEpoch.current) H(h);
+      if (mounted.current && force) refreshModels(n => n + 1);
+      return h;
+    } finally { --pendingHealth.current; }
   }, []);
   const listRefresh = useCallback(async () => {
     const r = await api("chats");
@@ -570,15 +575,32 @@ function App() {
         if (alive) F(e.message);
       }
     })();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        Promise.allSettled([healthRefresh(), listRefresh()]);
-      }
+    const visible = () => document.visibilityState === "visible";
+    const refreshRoute = () => healthRefresh().catch(() => {});
+    // WebView2 can emit both events when restoring from the tray. A wakeup
+    // must read again even if a pre-switch GET is still in flight.
+    let wakeTimer;
+    const onWake = () => {
+      clearTimeout(wakeTimer);
+      if (visible()) wakeTimer = setTimeout(refreshRoute, 50);
+    };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    const routeTimer = setInterval(() => {
+      if (visible() && !pendingHealth.current) refreshRoute();
+    }, 3000);
+    const listTimer = setInterval(() => {
+      if (visible()) listRefresh().catch(() => {});
     }, 20000);
     return () => {
       alive = false;
       mounted.current = false;
-      clearInterval(timer);
+      ++healthEpoch.current;
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+      clearTimeout(wakeTimer);
+      clearInterval(routeTimer);
+      clearInterval(listTimer);
     };
   }, []);
   useEffect(() => {

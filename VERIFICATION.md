@@ -77,3 +77,9 @@ PingCodes 官方订阅页和 API 可达性单独检查，未发送个人登录�
 | PingCodes 与服务条款 | 额度卡用模拟账户验证窗口、续期、DPAPI 和解绑，不代表个人余额已经核对。产品不打包或代理真实 Key；原版 CLI 可用不等于第三方网关获 Anthropic 授权，见 README 的官方条款来源。 |
 
 安装版与在线更新是两条路径：更新清单继续签原应用 EXE，不让安装器替换更新载荷。发布前审计公开文件白名单、解压后的应用模块与前端、便携 ZIP 以及安装器的每个成员，并核对签名应用载荷的 SHA-256。安装器本身没有 Authenticode 签名。
+
+## 1.10.1 CC Switch 固定代理路由
+
+- 按上游 [v4.0.34 的当前供应商选择](https://github.com/farion1231/cc-switch/blob/v4.0.34/src-tauri/src/mode/current.rs) 和[设备状态格式](https://github.com/farion1231/cc-switch/blob/v4.0.34/src-tauri/src/mode/state.rs) 区分直连及代理。只在 CLI 指向对应回环监听器、固定单一上游时展示代理名称；查询限定 Claude，不打印原始状态或供应商配置。
+- `tests/test_routes.py` 用两个虚构且端点相同的供应商，保持直连选择不动，只改 Claude `proxy_route`。实际 Edge 页面覆盖回焦、可见轮询和较早响应晚到；用隔离的原版 CLI + 本机模拟服务验证旧会话、原生终端、上下文读取及过时页面不能继续发送，新建和切回原路由均可用。
+- 单独覆盖中点名称、改名不改身份、旧版单指针、旧绑定隔离、新格式缺失/损坏、其他应用、未接入、切换中及多路由，测试不使用个人凭证或线上模型。

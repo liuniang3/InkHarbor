@@ -52,7 +52,7 @@ def display(name, fallback):
         not isinstance(name, str)
         or not name.strip()
         or len(name) > 60
-        or not re.fullmatch(r"[\w .()（）-]+", name)
+        or not re.fullmatch(r"[\w .·()（）-]+", name)
         or re.search(
             r"(?:sk-|gh[pousr]_|token|secret|password|[a-z0-9_-]{27})", name, re.I
         )
@@ -82,6 +82,61 @@ def yes(label, kind, ids, note):
         "provider": label,
         "note": note,
     }
+
+
+# CC Switch introduced separate direct/proxy pointers during schema 19. At
+# that schema or later, a missing device state cannot prove a legacy route.
+SPLIT_ROUTE_SCHEMA = 19
+
+
+def cc_switch_route(cc, db, ep):
+    """Called only for the verified, enabled Claude listener without failover."""
+    try:
+        live = read(cc / "live-state.json")
+    except FileNotFoundError:
+        if db.execute("PRAGMA user_version").fetchone()[0] >= SPLIT_ROUTE_SCHEMA:
+            return no("缺少 CC Switch 的本机路由状态，无法确认 Claude 代理实际使用哪家。")
+        # Old single-pointer releases: keep both the consistency check and the
+        # historical identity, but never use them to recover a broken new file.
+        dev = cc / "settings.json"
+        selected = read(dev).get("currentProviderClaude") if dev.is_file() else None
+        where, params, kind = "is_current=1", (), "ccswitch"
+        note = "已核对旧版 CC Switch 的 Claude 当前选择和本机代理。未发送模型请求。"
+    except (OSError, ValueError, RecursionError):
+        return no("无法读取 CC Switch 的本机路由状态。请在 CC Switch 中确认 Claude 代理后重试。")
+    else:
+        if not isinstance(live, dict) or type(live.get("version")) is not int or live["version"] != 1:
+            return no("不支持此 CC Switch 本机路由状态格式，不能确定 Claude 代理供应商。")
+        apps = live.get("apps")
+        app = apps.get("claude") if isinstance(apps, dict) else None
+        if not isinstance(app, dict) or app.get("mode") != "proxy" or app.get("attached") is not True:
+            return no("CLI 指向 CC Switch，但未确认 Claude 已接入代理。请核对 CC Switch 的模式。")
+        if app.get("pending") is not None:
+            return no("CC Switch 正在更新 Claude 连接，请在切换完成后重试。")
+        stack = app.get("stack", {})
+        if not isinstance(stack, dict) or stack.get("enabled", False) is not False:
+            return no("CC Switch 的 Claude Stack 未确认为关闭；按模型分流时不能确认单一供应商。")
+        selected = app.get("proxy_route")
+        if not isinstance(selected, str) or not selected.strip():
+            return no("CC Switch 未指定 Claude 的固定代理路由。")
+        # is_current/currentProviderClaude are the *direct* pointer, not a
+        # cross-check. The new identity must not silently revive a 1.10.0
+        # binding: that release could have recorded a different actual upstream.
+        where, params, kind = "id=?", (selected,), "ccswitch-proxy-route-v1"
+        note = "已核对 CC Switch 为 Claude 选择的固定代理路由。仅表示当前配置，未发送模型请求。"
+
+    cols = {r[1] for r in db.execute("pragma table_info(providers)")}
+    namecol = "name" if "name" in cols else "NULL"
+    rows = db.execute(
+        f"select id,{namecol},json_extract(settings_config,'$.env.ANTHROPIC_BASE_URL') "
+        f"from providers where app_type='claude' and {where}", params,
+    ).fetchall()
+    if len(rows) != 1 or not rows[0][0] or (selected and rows[0][0] != selected):
+        return no("无法匹配 CC Switch 当前选定的 Claude 供应商，请确认路由后再发送。")
+    sid, name, base = rows[0]
+    up = endpoint(base) if base else ()
+    label = display(name, up[1] if up else "当前配置")
+    return yes("CC Switch → " + label, kind, [sid, up, ep], note)
 
 
 class RouteGuard:
@@ -168,38 +223,7 @@ class RouteGuard:
                             return no(
                                 "CC Switch 的 Claude 自动故障转移未关闭；请先固定所用配置，避免会话被转给意外的供应商。"
                             )
-                        cols = {
-                            r[1] for r in db.execute("pragma table_info(providers)")
-                        }
-                        namecol = "name" if "name" in cols else "NULL"
-                        rows = db.execute(
-                            "select id,"
-                            + namecol
-                            + ",json_extract(settings_config,'$.env.ANTHROPIC_BASE_URL') from providers where app_type='claude' and is_current=1"
-                        ).fetchall()
-                        dev = cc / "settings.json"
-                        selected = (
-                            read(dev).get("currentProviderClaude")
-                            if dev.is_file()
-                            else None
-                        )
-                        if (
-                            len(rows) != 1
-                            or not rows[0][0]
-                            or (selected and rows[0][0] != selected)
-                        ):
-                            return no(
-                                "CC Switch 的 Claude 当前配置不一致，请确认选择后再发送。"
-                            )
-                        sid, name, base = rows[0]
-                        up = endpoint(base) if base else ()
-                        label = display(name, up[1] if up else "当前配置")
-                        return yes(
-                            "CC Switch → " + label,
-                            "ccswitch",
-                            [sid, up, ep],
-                            "已核对 CC Switch 当前选择和本机代理。不会替你切换账号；首次实际回复才验证服务是否可用。",
-                        )
+                        return cc_switch_route(cc, db, ep)
                 finally:
                     db.close()
             return yes(

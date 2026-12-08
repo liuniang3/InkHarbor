@@ -283,17 +283,23 @@ def file_dialog(lab, title=None):
 
 
 def complete_file_dialog(dialog, path):
-    import win32gui, win32con
-
+    import win32gui
     from pywinauto import Desktop as UI
 
-    if win32gui.GetWindowText(dialog.handle) == "导出会话为 Markdown":
-        root = UI(backend="uia").window(handle=dialog.handle)
-        edit = root.child_window(auto_id="FileNameControlHost",control_type="ComboBox").child_window(control_type="Edit")
+    # Wait for the real filename editor and its committed value. Posting a
+    # bare WM_COMMAND/IDOK as the shell initializes can accept an empty name.
+    hwnd = dialog.handle
+    root = UI(backend="uia").window(handle=hwnd)
+    if win32gui.GetWindowText(hwnd) == "导出会话为 Markdown":
+        edit = root.child_window(auto_id="FileNameControlHost", control_type="ComboBox").child_window(control_type="Edit")
     else:
-        edit = dialog.child_window(class_name="ComboBox",control_id=1148).child_window(class_name="Edit")
+        edit = root.child_window(auto_id="1148", control_type="Edit")
+    edit.wait("visible enabled ready", timeout=10)
     edit.set_edit_text(str(path))
-    win32gui.PostMessage(dialog.handle, win32con.WM_COMMAND, 1, 0)
+    until(lambda: edit.get_value() == str(path))
+    accept = root.child_window(auto_id="1", control_type="Button")
+    accept.wait("visible enabled ready", timeout=10).invoke()
+    until(lambda: not win32gui.IsWindowVisible(hwnd))
 
 
 def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
@@ -316,9 +322,11 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
         control(app, "Edit", "消息").type_keys("FILE_MARKER")
         app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
         control(app, "Text", "材料摘要：南山样本。", 30)
-        control(app, "Button", "对话选项").click_input()
+        until(lambda: not lab.api("health")["busy"])
+        # The WebView menu exposes keyboard activation (not always InvokePattern).
+        control(app, "Button", "对话选项").type_keys("{ENTER}")
         export = control(app, "MenuItem", "导出 Markdown")
-        invoke = workers.submit(export.click_input)
+        invoke = workers.submit(export.type_keys, "{ENTER}")
         out = tmp_path / "导出 样本.md"
         complete_file_dialog(file_dialog(lab, "导出会话为 Markdown"), out)
         invoke.result(timeout=8)
