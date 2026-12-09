@@ -95,9 +95,9 @@ def test_native_permissions_manual_deny_allow_then_full_and_default_manual(desk)
     lab.api(f"runs/{rid}/approval/{approval['id']}", "POST", {"decision": "deny"})
     s, _ = lab.finish(rid)
     assert s["state"] == "done" and s["access"] == "manual" and not (project / "readonly.txt").exists()
-    with pytest.raises(HTTPError) as stale:
-        submit("old removed option", "read")
-    assert stale.value.code == 412
+    again = submit("PERMISSION_QA_WRITE=full-again.txt", "bypassPermissions")
+    assert lab.finish(again)[0]["state"] == "done" and (project / "full-again.txt").exists()
+    assert lab.finish(submit("old removed option", "read"))[0]["state"] == "error"
 
 
 
@@ -119,17 +119,15 @@ def test_tool_approval_preview_never_truncates_and_exposes_invisible_characters(
     assert approval_preview("Write", ["not an object"]) is None
 
 
-def test_approval_rechecks_provider_and_stops_stale_run(desk):
+def test_approval_applies_to_running_process_after_route_change(desk):
     lab, folder, cid = desk
     rid = lab.api(f"chats/{cid}/turn", "POST", {"text": "PERMISSION_QA_WRITE=route.txt", "access": "manual"})["run"]
     approval = await_approval(lab, rid)
     lab.setroute(False)
     try:
-        with pytest.raises(HTTPError) as err:
-            lab.api(f"runs/{rid}/approval/{approval['id']}", "POST", {"decision": "allow"})
-        assert err.value.code == 409
+        lab.api(f"runs/{rid}/approval/{approval['id']}", "POST", {"decision": "allow"})
         snap, _ = lab.finish(rid)
-        assert snap["state"] == "stopped" and not snap["approvals"] and not (folder / "route.txt").exists()
+        assert snap["state"] == "done" and not snap["approvals"] and (folder / "route.txt").exists()
     finally:
         lab.setroute(True)
 

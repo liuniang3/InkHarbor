@@ -641,10 +641,11 @@ textarea {
 .composer textarea {
   display: block;
   background: none;
-  resize: vertical;
+  resize: none;
+  overflow-y: auto;
   width: 100%;
   min-height: 46px;
-  max-height: 22vh;
+  max-height: max(46px, 40dvh);
   border: 0;
   outline: none;
   padding: 2px 4px;
@@ -1295,9 +1296,6 @@ dialog::backdrop {
   .welcomeScroll {
     display: block;
   }
-  .composer textarea {
-    max-height: 14vh;
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -1531,3 +1529,16 @@ dialog::backdrop {
 .quoteText, .manualRef { width:100%; box-sizing:border-box; border:1px solid var(--line); border-radius:7px; padding:8px; background:#fafbf7; color:var(--ink) }
 .quoteText { height:min(32vh,240px); resize:vertical; font-size:14px; line-height:1.65 }
 .quoteReceipt { display:block; margin-top:5px }
+
+/* CLI activity and input additions use plain text, independent of Markdown. */
+.turnActivity, .sendReceipt { margin-block: 8px; font-size: 12px; min-width: 0; max-width: 100%; }
+.turnActivity summary, .sendReceipt summary { cursor: pointer; color: var(--muted); }
+.turnActivity ol { margin: 6px 0; padding: 0 0 0 12px; list-style: none; border-inline-start: 1px solid var(--line); }
+.turnActivity li { margin-block: 5px; overflow-wrap: anywhere; }
+.activityHeading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px; }
+.activityHeading time, .activityHeading small { color: var(--muted); }
+.turnActivity dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 8px; margin: 4px 0; }
+.turnActivity dt { color: var(--muted); }
+.turnActivity dd { margin: 0; white-space: pre-wrap; }
+.turnActivity pre, .sendReceipt pre { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.notebox { overflow-wrap: anywhere; }

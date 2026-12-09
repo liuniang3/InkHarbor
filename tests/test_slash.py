@@ -23,10 +23,9 @@ def test_literal_slash_input_is_not_a_command(text):
     assert saved == prompt == text and parse_native_slash(prompt) is None
 
 
-@pytest.mark.parametrize("text", ["/", "/  ", "/context extra", "/compact\nmore", "/clear", "/plugin:skill", "/model sonnet"])
-def test_unknown_or_invalid_commands_not_sent_as_prompts(text):
-    with pytest.raises(Problem):
-        parse_native_slash(user_turn({"text": text})[0])
+@pytest.mark.parametrize("text", ["/context extra", "/compact\nmore", "/clear", "/plugin:skill", "/model sonnet"])
+def test_cli_owns_native_command_validation(text):
+    assert parse_native_slash(text)[1] == text
 
 
 def test_only_one_allowlisted_native_text_block_and_no_safety_relaxation():
@@ -35,7 +34,7 @@ def test_only_one_allowlisted_native_text_block_and_no_safety_relaxation():
     assert "--disable-slash-commands" in cli_args(["claude"], "uuid", True, "default", literal_slash=True)
     assert cli_stdin(" /compact") == b" /compact"
     command, text = parse_native_slash("/CoMPact\t保留重点")
-    assert (command, text) == ("compact", "/compact 保留重点")
+    assert (command, text) == ("compact", "/CoMPact\t保留重点")
     for name in ("context", "compact"):
         args = cli_args(["claude"], "uuid", True, "default", project=True, slash=name)
         assert args[args.index("--input-format") + 1] == "stream-json"
@@ -47,9 +46,7 @@ def test_only_one_allowlisted_native_text_block_and_no_safety_relaxation():
     payload = cli_stdin(text, command).splitlines()
     assert len(payload) == 1
     assert json.loads(payload[0])["message"] == {"role": "user", "content": [{"type": "text", "text": text}]}
-    for resumed, slash in [(True, "clear"), (False, "compact")]:
-        with pytest.raises(Problem):
-            cli_args(["claude"], "uuid", resumed, "default", slash=slash)
+    assert "--session-id" in cli_args(["claude"], "uuid", False, "default", slash="compact")
 
 
 def test_command_result_requires_native_evidence_not_exit_zero():
@@ -122,31 +119,15 @@ def test_native_context_compaction_resume_and_literal_wire(lab):
     assert send("/usr/share/example.md\n这是一条普通消息")["state"] == "done"
 
 
-def test_rejected_native_turn_never_runs_or_alters_history(lab):
+def test_first_native_command_accepts_files_links_and_restores_archive(lab):
     cid = lab.api("chats", "POST", {})["id"]
     path = f"chats/{cid}"
-
-    def reject(data, code):
-        old = lab.api(path)["messages"]
-        calls = len(lab.mock.calls), lab.mock.token_counts
-        with pytest.raises(HTTPError) as err:
-            lab.api(path + "/turn", "POST", data)
-        assert err.value.code == code
-        assert lab.api(path)["messages"] == old
-        assert (len(lab.mock.calls), lab.mock.token_counts) == calls
-
-    reject({"text": "/compact"}, 409)
-    assert lab.finish(lab.turn(cid, "start"))[0]["state"] == "done"
-    for data in (
-        {"text": "/clear", "slash": "compact"},
-        {"text": "/plugin:unknown"},
-        {"text": "/context argument"},
-        {"text": "/compact\n/clear"},
-        {"text": "/compact", "files": [{"name": "never.md", "text": "never sent"}]},
-        {"text": "/context", "quotedReferences": [{"uri": "never"}]},
-        {"text": "/compact inkharbor://session/" + cid},
-    ):
-        reject(data, 400)
-    reject({"text": "/compact", "expectedRoute": "changed"}, 409)
     lab.api(path, "PATCH", {"archived": True})
-    reject({"text": "/context"}, 409)
+    command = "/context inkharbor://session/" + cid
+    data = {"text": command, "files": [{"name": "note.md", "text": "synthetic"}], "expectedRoute": "stale"}
+    rid = lab.api(path + "/turn", "POST", data)["run"]
+    result = lab.finish(rid)[0]
+    assert result["state"] in ("done", "error")
+    detail = lab.api(path)
+    assert not detail["archived"] and detail["messages"][0]["text"] == command
+    assert detail["messages"][0]["files"] == ["note.md"] and detail["messages"][0]["meta"]["sendAdditions"]

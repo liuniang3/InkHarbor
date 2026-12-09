@@ -17,8 +17,8 @@ export function outputAt(outputs, href, workspace) {
 
 export function FileAction({ file, children, open, context }) {
   return <button type="button" className={children ? "dshOutputLink" : "dshOutputCard"} aria-haspopup="menu"
-    title={`${file.detected ? "本轮检测到新文件 · " : ""}${file.relative} · ${file.canOpen ? "点击打开，右键显示位置" : "右键显示位置"}`}
-    onClick={e => file.canOpen ? open() : context(e)} onContextMenu={context} onKeyDown={e => {
+    title={`${file.detected ? "本轮检测到新文件 · " : ""}${file.relative} · ${file.canOpen ? "点击打开，右键显示位置" : "点击打开时确认，右键显示位置"}`}
+    onClick={open} onContextMenu={context} onKeyDown={e => {
       if (e.key === "ContextMenu" || e.key === "F10" && e.shiftKey) context(e);
     }}>
     <FileText aria-hidden="true" size={children ? 13 : 15} /><span>{children || file.name}</span>

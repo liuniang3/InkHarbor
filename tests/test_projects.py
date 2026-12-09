@@ -89,21 +89,20 @@ def test_project_real_files_cwd_isolation_resume_after_restart(lab):
 def test_project_mismatch_and_missing_folder_never_fall_back(lab):
     folder, p = project(lab, "消失的文件夹")
     cid = lab.api("chats", "POST", {"project": p["id"]})["id"]
+    with pytest.raises(error.HTTPError) as e:
+        lab.api("chats/" + cid, "PATCH", {"project": None})
+    assert e.value.code == 409
+    rid = lab.api("chats/" + cid + "/turn", "POST", {"text": "use existing cwd", "project": None})["run"]
+    assert lab.finish(rid)[0]["state"] == "done"
+    old = lab.api("chats/" + cid)["messages"]
     n = len(lab.mock.calls)
-    for method, path, d in [
-        ("PATCH", "chats/" + cid, {"project": None}),
-        ("POST", "chats/" + cid + "/turn", {"text": "no", "project": None}),
-    ]:
-        with pytest.raises(error.HTTPError) as e:
-            lab.api(path, method, d)
-        assert e.value.code == 409
     folder.rename(folder.with_name("已改名的目录"))
     with pytest.raises(error.HTTPError) as e:
         lab.api("chats/" + cid + "/turn", "POST", {"text": "refuse"})
     assert (
         e.value.code == 409
         and len(lab.mock.calls) == n
-        and not lab.api("chats/" + cid)["messages"]
+        and lab.api("chats/" + cid)["messages"] == old
     )
 
 
@@ -176,6 +175,7 @@ def test_new_chat_defaults_and_last_project_persist_across_processes(lab):
     assert lab.api("preferences") == {
         "defaultEffort": "medium",
         "lastProject": pr["id"],
+        "fullAccessConfirmed": False,
     }
     with pytest.raises(error.HTTPError):
         lab.api("preferences", "PATCH", {"defaultEffort": "invalid"})
@@ -183,4 +183,4 @@ def test_new_chat_defaults_and_last_project_persist_across_processes(lab):
         lab.api("preferences", "PATCH", {"lastProject": "unknown_project"})
     assert lab.api(
         "preferences", "PATCH", {"defaultEffort": "auto", "lastProject": None}
-    ) == {"defaultEffort": "auto", "lastProject": None}
+    ) == {"defaultEffort": "auto", "lastProject": None, "fullAccessConfirmed": False}

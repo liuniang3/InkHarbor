@@ -39,16 +39,14 @@ def test_native_version_and_free_check(lab):
     assert len(lab.mock.calls) == before
 
 
-def test_guard_wrong_route(lab):
+def test_route_warning_does_not_block_cli(lab):
     cid = lab.api("chats", "POST", {})["id"]
-    before = len(lab.mock.calls)
     lab.setroute(False)
     try:
         assert not lab.api("health")["ready"]
-        with pytest.raises(urllib.error.HTTPError) as e:
-            lab.turn(cid, "wrong account must not run")
-        assert e.value.code == 412 and len(lab.mock.calls) == before
-        assert not lab.api("chats/" + cid)["messages"]
+        # Effective process route may still be inherited from the synthetic env.
+        snap, _ = lab.finish(lab.turn(cid, "route warning fixture"))
+        assert snap["state"] in ("done", "error") and lab.api(f"chats/{cid}")["messages"]
     finally:
         lab.setroute(True)
 

@@ -96,7 +96,7 @@ def test_exact_data_location_legacy(tmp_path, monkeypatch):
     assert default_data_root() == new
 
 
-def test_general_cc_switch_routing_and_no_cross_provider_context(tmp_path):
+def test_general_cc_switch_routing_and_resume_after_change(tmp_path):
     lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     try:
         h = lab.api("health")
@@ -124,26 +124,15 @@ def test_general_cc_switch_routing_and_no_cross_provider_context(tmp_path):
             and now["route"] == "CC Switch → 另一供应商"
             and h["routeId"] != now["routeId"]
         )
-        with pytest.raises(HTTPError) as e:
-            lab.turn(cid, "do not share old history")
-        assert e.value.code == 409
+        assert lab.api("chats/" + cid)["routeChanged"]
+        rid = lab.api(f"chats/{cid}/turn", "POST", {"text": "RECALL_MARKER", "expectedRoute": h["routeId"]})["run"]
+        assert "记得：PINE-27" in lab.finish(rid)[0]["text"] and lab.mock.calls[-1]["prior_marker"]
         new = lab.api("chats", "POST", {})["id"]
-        with pytest.raises(HTTPError) as e:
-            lab.api(
-                "chats/" + new + "/turn",
-                "POST",
-                {"text": "stale selection", "expectedRoute": h["routeId"]},
-            )
-        assert (
-            e.value.code == 409
-            and len(lab.mock.calls) == before
-            and not lab.api("chats/" + new)["messages"]
-        )
         assert (
             lab.finish(lab.turn(new, "RECALL_MARKER"))[0]["state"] == "done"
             and not lab.mock.calls[-1]["prior_marker"]
         )
-        assert len(lab.api("chats/" + cid)["messages"]) == 2
+        assert len(lab.api("chats/" + cid)["messages"]) == 4
     finally:
         lab.close()
 
@@ -232,9 +221,8 @@ def test_live_switch_updates_foreground_ui_and_protects_native_history(tmp_path)
         first = lab.api("health")
         assert first["ready"] and first["routeId"] != legacy
         count = len(lab.mock.calls)
-        with pytest.raises(HTTPError) as err:
-            lab.turn(legacy_chat, "do not silently trust an old binding")
-        assert err.value.code == 409 and len(lab.mock.calls) == count
+        assert lab.api(f"chats/{legacy_chat}")["routeChanged"]
+        assert lab.finish(lab.turn(legacy_chat, "续用旧连接标记"))[0]["state"] == "done"
         old = lab.api("chats", "POST", {})["id"]
         assert lab.finish(lab.turn(old, "Remember PINE-27"))[0]["state"] == "done"
         before, token_counts = len(lab.mock.calls), lab.mock.token_counts
@@ -266,19 +254,10 @@ def test_live_switch_updates_foreground_ui_and_protects_native_history(tmp_path)
             pg.clock.run_for(50)
             expect(label).to_contain_text("线路 · B")
             second = lab.api("health"); assert second["routeId"] != first["routeId"]
-            for cid, suffix, payload in [
-                (old, "turn", {"text": "must stay local", "expectedRoute": second["routeId"]}),
-                (old, "terminal", {"confirmNative": True, "expectedRoute": second["routeId"]}),
-                (old, "context-usage", {"model": "default", "expectedRoute": second["routeId"]}),
-            ]:
-                with pytest.raises(HTTPError) as err:
-                    lab.api(f"chats/{cid}/{suffix}", "POST", payload)
-                assert err.value.code == 409
+            assert lab.api(f"chats/{old}")["routeChanged"]
+            assert lab.finish(lab.api(f"chats/{old}/turn", "POST", {"text": "RECALL_MARKER", "expectedRoute": first["routeId"]})["run"])[0]["state"] == "done"
+            assert lab.mock.calls[-1]["prior_marker"] and not lab.api(f"chats/{old}")["routeChanged"]
             new = lab.api("chats", "POST", {})["id"]
-            with pytest.raises(HTTPError) as err:
-                lab.api(f"chats/{new}/turn", "POST", {"text": "stale screen", "expectedRoute": first["routeId"]})
-            assert err.value.code == 409 and not lab.api(f"chats/{new}")["messages"]
-            assert len(lab.mock.calls) == before and lab.mock.token_counts == token_counts
             assert lab.finish(lab.turn(new, "RECALL_MARKER"))[0]["state"] == "done"
             assert not lab.mock.calls[-1]["prior_marker"]
             write_live(lab.cc, live_state())
@@ -293,7 +272,7 @@ def test_live_switch_updates_foreground_ui_and_protects_native_history(tmp_path)
         lab.close()
 
 
-def test_old_chat_requires_consent_before_actual_resume(tmp_path):
+def test_old_chat_warns_but_can_resume(tmp_path):
     lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     try:
         c = lab.api("chats", "POST", {})["id"]
@@ -301,9 +280,7 @@ def test_old_chat_requires_consent_before_actual_resume(tmp_path):
         count = len(lab.mock.calls)
         with sqlite3.connect(lab.data / "history.sqlite3") as db:
             db.execute("update chats set route_key=null where id=?", (c,))
-        with pytest.raises(HTTPError) as e:
-            lab.turn(c, "RECALL_MARKER")
-        assert e.value.code == 409 and len(lab.mock.calls) == count
+        assert lab.api(f"chats/{c}")["routeChanged"]
         with sync_playwright() as pw:
             br = pw.chromium.launch(channel="msedge", headless=True)
             pg = br.new_page(locale="zh-CN")
@@ -311,17 +288,10 @@ def test_old_chat_requires_consent_before_actual_resume(tmp_path):
             box = pg.get_by_role("textbox", name="消息", exact=True)
             box.fill("RECALL_MARKER")
             pg.get_by_role("button", name="发送", exact=True).click()
-            expect(
-                pg.get_by_role("dialog", name="用当前连接继续旧对话？")
-            ).to_be_visible()
-            pg.get_by_role("button", name="取消", exact=True).click()
-            assert len(lab.mock.calls) == count
-            pg.get_by_role("button", name="发送", exact=True).click()
-            pg.get_by_role("button", name="确认连接并发送").click()
             expect(pg.get_by_text("记得：PINE-27。", exact=True)).to_be_visible(
                 timeout=25000
             )
             br.close()
-        assert not lab.api("chats/" + c)["needsRouteConfirmation"]
+        assert not lab.api("chats/" + c)["routeChanged"]
     finally:
         lab.close()

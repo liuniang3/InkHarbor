@@ -11,6 +11,7 @@ import "katex/dist/katex.min.css";
 import { remarkReplyMath } from "./mathCompatibility.ts";
 import { Archive, ArrowDown, ChevronDown, ChevronUp, Copy, FileText, FolderOpen, GitFork, Link2, Paperclip, Scan, X } from "lucide-react";
 import { parseRef, refParts, refUrlTransform, remarkInternalLinks, RefButton, uriFor } from "../references.jsx";
+import { Activity } from "../Activity.jsx";
 import { FileAction, outputAt } from "./FileAction.jsx";
 import { accessName } from "../permissions.js";
 import shell from "./ConversationRoot.module.css";
@@ -147,7 +148,11 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               {!!outputs.length && <div className="dshOutputFiles" aria-label="生成文件">{outputs.map(file => outputButton(file))}</div>}
               {!!m.files?.length && <div className="inlinefiles">{m.files.map((n, i) => <span key={i}><Paperclip size={12}/>{n}</span>)}</div>}
               {!user && m.state === "running" && <span className="typing"><span />{text ? "正在生成" : "正在等待 CLI 回复"}</span>}
-              {m.note && <div className={cx("notebox", m.state === "error" && "warn")}>{m.note}</div>}
+              {!user && <Activity value={m.meta?.activity} running={m.state === "running"} awaitingApproval={m.meta?.awaitingApproval} />}
+              {m.note && <div className={cx("notebox", m.state === "error" && "warn")}>{m.note.split("\n").map((line, i) => <div key={i}>{line}</div>)}</div>}
+              {!!m.meta?.sendAdditions?.length && <details className="sendReceipt"><summary>发送回执 · 查看附加给 CLI 的内容</summary>
+                {m.meta.sendAdditions.map((entry, i) => <pre key={i}>{entry}</pre>)}
+              </details>}
               {!!m.quotes?.length && <small className="quoteReceipt">发送时附上了 {m.quotes.length} 段引用原文</small>}
               {!!text.trim() && m.state !== "running" && <div className="msgActions">
                 <button type="button" className="copy" onClick={() => copy(text, user ? "消息" : "回答")}><Copy size={13} /> {user ? "复制消息" : "复制回答"}</button>
@@ -197,7 +202,7 @@ function Trajectory({ turns, open, allowFork, onFork }) {
     {!displayed.length && <p className="loading">没有符合筛选的回合。</p>}
   </section>;
 }
-export function SessionDetails({ terminal, detail, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu }) {
+export function SessionDetails({ terminal, detail, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu, copyResume }) {
   const [tab, setTab] = useState("details");
   const rows = detail.messages.filter(m => m.role === "assistant");
   const files = detail.messages.flatMap(m => [
@@ -213,6 +218,11 @@ export function SessionDetails({ terminal, detail, full, setFull, close, copy, s
       <div className={panel.line}>项目：{detail.workspace?.name || "普通对话"}</div>{detail.workspace && <div className={panel.line}>{detail.workspace.path}</div>}
       <div className={panel.status}>{detail.archived ? "已归档 · 只读" : detail.active ? "正在生成" : detail.pendingFork ? "分叉待续聊" : "可继续"}</div>
       <div className={panel.facts}><span className={panel.fact}>{rows.length} 轮</span><span className={panel.fact}>输入 {integer(measure("input"))}</span><span className={panel.fact}>输出 {integer(measure("output"))}</span><span className={panel.fact}>耗时 {duration(measure("durationMs"))}</span></div>
+      {detail.nativeId && <div className={panel.line}>
+        Claude Code 原生会话 ID：<code>{detail.nativeId}</code>
+        <div className="desc">若 /resume 列表不显示，可在 PowerShell 中按 ID 续聊。请先停止墨港内的同一会话。</div>
+        <button type="button" className="copy" onClick={() => copyResume(detail.resumeCommand)}>复制终端续聊命令</button>
+      </div>}
       <div className="dshDetailsActions"><button className="copy" type="button" onClick={copy}><Link2 size={14}/> 复制会话链接</button>
         {detail.project && <button type="button" className="copy" onClick={() => show(detail.project)}><FolderOpen size={14}/> 在资源管理器中打开</button>}
         {detail.archived && <button type="button" className="copy" onClick={archive}><Archive size={14}/> 恢复会话</button>}</div>

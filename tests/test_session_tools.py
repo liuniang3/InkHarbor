@@ -270,7 +270,7 @@ def test_exact_project_discovery_archive_delete_and_refresh(lab):
     cid = chats[0]["id"]
     d = lab.api("chats/" + cid)
     assert (
-        d["needsRouteConfirmation"]
+        d["routeChanged"]
         and [m["text"] for m in d["messages"]] == ["测试原生记录", "可见答复"]
         and "DO-NOT-IMPORT" not in json.dumps(d)
     )
@@ -310,7 +310,6 @@ def test_detect_real_cli_and_resume_in_place(lab):
     assert result["scan"]["added"] == 1
     c = lab.api("chats")["chats"][0]["id"]
     assert lab.api("chats/" + c + "/identity")["id"] == sid
-    reject(409, lambda: lab.turn(c, "RECALL_MARKER"))
     route = lab.api("health")["routeId"]
     r = lab.api(
         "chats/" + c + "/turn",
@@ -325,7 +324,7 @@ def test_detect_real_cli_and_resume_in_place(lab):
     )
     assert (
         lab.api("chats/" + c + "/identity")["id"] == sid
-        and not lab.api("chats/" + c)["needsRouteConfirmation"]
+        and not lab.api("chats/" + c)["routeChanged"]
     )
     lab.api("projects/" + p["id"] + "/refresh", "POST", {})
     assert len(lab.api("chats/" + c)["messages"]) == 4
@@ -351,8 +350,7 @@ def test_terminal_print_exclusion_and_real_native_ui(lab):
     )
     run(lab, c, "PINE-27")
     sid = lab.api("chats/" + c + "/identity")["id"]
-    reject(409, lambda: lab.api(path, "POST", {}))
-    r = lab.api(path, "POST", confirm)
+    r = lab.api(path, "POST", {})
     term = path + "/" + r["lease"]
     assert r["mode"] == "resume"
     try:

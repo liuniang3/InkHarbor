@@ -29,7 +29,7 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             trigger.click()
             expect(box).to_be_focused()
             expect(box).to_have_value("/")
-            expect(menu.get_by_role("option", name="/context", exact=False)).to_have_attribute("aria-disabled", "true")
+            expect(menu.get_by_role("option", name="/context", exact=False)).not_to_have_attribute("aria-disabled", "true")
             expect(menu.get_by_role("option", name="/new", exact=False)).to_be_visible()
 
             box.fill("/mo")
@@ -89,10 +89,6 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             page.get_by_label("选择图片或文件").set_input_files(
                 {"name": "草稿.txt", "mimeType": "text/plain", "buffer": "不应附上原生命令".encode()})
             expect(page.get_by_role("button", name="移除 草稿.txt")).to_be_visible()
-            page.get_by_role("button", name="执行命令", exact=True).click()
-            expect(page.locator(".toast")).to_contain_text("草稿已保留")
-            expect(box).to_have_value("/compact ")
-            assert len(lab.mock.calls) == sent and len(lab.api("chats/" + cid)["messages"]) == 2
             page.get_by_role("button", name="移除 草稿.txt").click()
 
             box.fill("/context")
@@ -101,16 +97,11 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             expect(page.get_by_text("Claude Code · /context", exact=True)).to_be_visible()
             assert len(lab.mock.calls) == sent
 
-            box.fill("/not-a-command")
-            expect(menu.get_by_role("option")).to_have_count(0)
-            box.press("Enter")
-            expect(page.locator(".toast")).to_contain_text("此命令未适配")
-            expect(box).to_have_value("/not-a-command")
-            assert len(lab.mock.calls) == sent and len(lab.api("chats/" + cid)["messages"]) == 4
             box.fill(" /compact SLASH_LITERAL_QA")
             expect(menu).to_have_count(0)
             box.press("Enter")
             expect(page.get_by_text("收到字面斜杠。", exact=True)).to_be_visible(timeout=20000)
+            expect(trigger).to_be_enabled(timeout=18000)  # Terminal result, not only a text delta.
 
             box.fill("SLOW_REQUEST")
             box.press("Enter")
@@ -147,8 +138,8 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             expect(box).to_have_value("")
             lab.api("chats/" + cid, "PATCH", {"archived": True})
             page.reload()
-            expect(page.get_by_text("此会话已归档 · 只读")).to_be_visible()
-            expect(trigger).to_have_count(0)
+            expect(page.get_by_text("已归档 · 发送消息时恢复")).to_be_visible()
+            expect(trigger).to_be_enabled()
             assert not errors, errors
             browser.close()
     finally:

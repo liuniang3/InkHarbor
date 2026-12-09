@@ -2,37 +2,21 @@
 import json
 import os
 import subprocess
-from pathlib import Path
+import threading
 
-from engine import HIDDEN, Problem, cli_env
+from engine import HIDDEN, Problem, cli_env, kill_owned
 from metrics import context_record, model_id
-from skills_catalog import setting_file
 
 
-def check_project_route(folder):
-    # Native permissions, project tools, hooks and instructions stay intact. Do
-    # not silently send a bound transcript through a project-specific login.
-    user = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
-    # Claude scopes project settings to the working directory / repository,
-    # not arbitrary settings in every ancestor of a non-repository folder.
-    repo = next((p for p in (folder, *folder.parents) if (p / ".git").exists()), folder)
-    for parent in (folder, *folder.parents):
-        root = parent / ".claude"
-        if root.resolve() != user:
-            for name in ("settings.json", "settings.local.json"):
-                try:
-                    conf = setting_file(root / name)
-                    env = conf.get("env", {})
-                    if not isinstance(env, dict) or any(k in conf for k in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport")) or any(
-                        k.upper().startswith(("ANTHROPIC_", "AWS_", "CLAUDE_CODE_USE_", "GOOGLE_", "AZURE_"))
-                        and not (k.startswith("ANTHROPIC_DEFAULT_") and "_MODEL" in k or k in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"))
-                        for k in env
-                    ):
-                        raise Problem("项目设置覆盖了供应商或认证，无法确认会话连接。请用原生终端检查，墨港没有发送消息。", 409)
-                except (OSError, ValueError, UnicodeError):
-                    raise Problem("无法核实项目的 CLI 配置；未向模型发送消息。", 409) from None
-        if parent == repo:
-            break
+# The CLI registers even --no-session-persistence readers in its sessions
+# directory. Exclude only our own live control-query PIDs, never another CLI.
+_readers = set()
+_readers_lock = threading.Lock()
+
+
+def is_reader(pid):
+    with _readers_lock:
+        return pid in _readers
 
 
 def query(cmd, folder, requests, extra):
@@ -42,10 +26,27 @@ def query(cmd, folder, requests, extra):
     wire = b"".join((json.dumps({"type": "control_request", "request_id": rid, "request": {"subtype": kind}}) + "\n").encode() for kind, rid in ids.items())
     args = [*cmd, "--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--no-session-persistence", *extra]
     try:
-        proc = subprocess.run(args, input=wire, cwd=folder, env=cli_env(), stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, creationflags=HIDDEN, timeout=14, check=True)
+        with _readers_lock:
+            proc = subprocess.Popen(args, cwd=folder, env=cli_env(), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    creationflags=HIDDEN, start_new_session=os.name != "nt")
+            _readers.add(proc.pid)
+        try:
+            stdout, _ = proc.communicate(wire, timeout=14)
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, args)
+        finally:
+            try:
+                if proc.poll() is None:
+                    kill_owned(proc)
+                    proc.wait(timeout=4)
+            finally:
+                with _readers_lock:
+                    _readers.discard(proc.pid)
+                for stream in (proc.stdin, proc.stdout):
+                    stream.close()
         replies = {}
-        for line in proc.stdout.splitlines():
+        for line in stdout.splitlines():
             event = json.loads(line)
             if event.get("type") != "control_response":
                 continue

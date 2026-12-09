@@ -6,6 +6,7 @@ PUBLISH_FILES.txt
 README.md
 RELEASING.md
 VERIFICATION.md
+activity.py
 app_version.py
 attachments.py
 cli_control.py
@@ -14,6 +15,7 @@ desktop/host.cpp
 desktop/shell.cpp
 desktop/shell.h
 desktop_host.py
+diagnostics.py
 engine.py
 folders.py
 inkharbor.py
@@ -76,7 +78,10 @@ tests/test_skills.py
 tests/test_skills_permissions_browser.py
 tests/test_slash.py
 tests/test_slash_browser.py
+tests/test_turn_browser.py
+tests/test_turn_recovery.py
 tests/test_updater.py
+ui/Activity.jsx
 ui/Metrics.jsx
 ui/NativeTerminal.jsx
 ui/QuotaCard.jsx

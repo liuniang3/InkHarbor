@@ -90,12 +90,9 @@ def test_archive_active_restore_and_read_flags(lab):
     assert lab.finish(rid)[0]["state"] == "stopped"
     assert lab.api(f"chats/{c}")["archived"]
     assert lab.api("health")["busy"] is None
-    before = len(lab.mock.calls)
-    reject(409, lambda: lab.turn(c, "不会被发送"))
-    lab.api(f"chats/{c}", "PATCH", {"archived": False})
-    assert len(lab.mock.calls) == before and before - route_calls <= 1
-    assert not lab.api(f"chats/{c}")["archived"]
+    assert len(lab.mock.calls) - route_calls <= 1
     assert "PINE-27" in run(lab, c, "RECALL_MARKER")["text"]
+    assert not lab.api(f"chats/{c}")["archived"]
 
 
 def test_fork_uses_exact_native_checkpoint_and_never_autosends(lab):
@@ -118,7 +115,7 @@ def test_fork_uses_exact_native_checkpoint_and_never_autosends(lab):
     assert lab.api(f"chats/{b}/identity") == {"id": b, "native": False}
     nid = lab.api(f"chats/{c}/identity")["id"]
     assert str(uuid.UUID(nid)) == nid and nid != c
-    assert nid not in str(d)
+    assert d["nativeId"] is None and "resumeCommand" not in d
     reject(401, lambda: urlopen(lab.origin + f"/api/chats/{c}/identity", timeout=3))
     lab.halt(); lab.start()
     assert "没有见过" in run(lab, b, "RECALL_MARKER")["text"] and not lab.mock.calls[-1]["prior_marker"]
@@ -132,20 +129,22 @@ def test_fork_uses_exact_native_checkpoint_and_never_autosends(lab):
     assert lab.api(f"chats/{c}/identity")["id"] == nid and len(lab.api(f"chats/{c}")["messages"]) == 4
 
 
-def test_session_link_is_not_native_address_or_implicit_context(lab):
-    from engine import user_turn
-    from references import prepare_references
+def test_session_link_sends_address_not_context(lab):
+    import json
     a, b = new(lab, "来源"), new(lab, "另一段会话")
     run(lab, a, "NEVER_INCLUDE_SESSION PINE-27")
     uri = "inkharbor://session/" + a
     text = "CHECK_LOCAL_REFERENCE " + uri + "。"
-    class Uncallable:
-        def reference(self, *_):
-            pytest.fail("Should not look up linked session or message when not requested")
-    original, _, prompt, _ = user_turn({"text": text})
-    assert prepare_references(Uncallable(), original, prompt, {}, None) == ("CHECK_LOCAL_REFERENCE 〔本机会话链接〕。", [])
-    reject(400, lambda: lab.api(f"chats/{b}/turn", "POST", {"text": text, "quotedReferences": [{"uri": uri, "start": 0, "end": 1}], "referenceRoute": lab.api("health")["routeId"]}))
+    reject(400, lambda: lab.api(f"chats/{b}/turn", "POST", {"text": text, "quotedReferences": [{"uri": uri, "start": 0, "end": 1}]}))
     assert "只有定位标记" in run(lab, b, text)["text"]
-    assert lab.api(f"chats/{b}")["messages"][0]["text"] == text
+    user = lab.api(f"chats/{b}")["messages"][0]
+    assert user["text"] == text
+    (locator,) = user["meta"]["sendAdditions"]
+    assert locator in lab.mock.calls[-1]["prompt"] and locator.startswith(uri)
+    payload = json.loads(locator.split("〔墨港定位信息：")[1][:-1])
+    assert payload["墨港 chat id"] == a and payload["标题"] == "来源"
+    (session,) = payload["Claude Code 原生会话"]
+    assert session["session id"] == lab.api(f"chats/{a}/identity")["id"]
+    assert session["jsonl"][0].endswith(session["session id"] + ".jsonl")
     assert not lab.mock.calls[-1]["prior_marker"]
     assert lab.key not in uri and not re.search(r"[?#]", uri)

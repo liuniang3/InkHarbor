@@ -12,6 +12,7 @@ from collections import deque
 from ctypes import wintypes
 from engine import HIDDEN, Problem, cli_env
 from native_history import config_home, local_entry
+from native_models import is_reader
 from store import uid
 
 STATUS = {
@@ -73,6 +74,7 @@ def native_status(sid, folder):
                 or str(pid) != p.stem
                 or not isinstance(cwd, str)
                 or os.path.normcase(os.path.normpath(cwd)) != target
+                or is_reader(pid)
                 or not alive(pid)
             ):
                 continue

@@ -89,3 +89,10 @@ PingCodes 官方订阅页和 API 可达性单独检查，未发送个人登录�
 
 - 使用合成订阅核对周窗口起点加七天和套餐 `expires_at` 各自的转换；已过去的周重置及到期后不会生效的周重置不冒充下次刷新。
 - 用隔离的 Edge 页面核对多套餐详情和侧栏悬停，并覆盖 UTC 跨日显示、缺少刷新时间、无周额度、缓存旧数据、键盘、窄窗口滚动和悬停无需网络调用。未使用个人账户凭证。
+
+## v1.10.3 回归
+
+- `tests/test_turn_recovery.py` 用 `offline_lab.py --fake-cli` 模拟实际进程和原生 JSONL：提前停止、记录缺失、init ID 不符、停止后的分叉续聊、带子进程的终态（含 429）、事件空闲超时，以及活动层次、输出裁剪和凭证过滤。
+- `tests/test_turn_browser.py` 使用 Edge 和隔离官方 CLI 验证链接回执（不含未选正文）、原生 ID 与复制续聊命令、活动在生成及重载后可查看，以及中文组合输入、防误发、文本增高、视口上限、面板变化与斜杠菜单。`tests/test_references.py`、`tests/test_dsh_sessions.py` 核对可见回执与实际发送定位信息。
+- `tests/test_routes.py` 检验供应商变化显示并继续原生会话，`tests/test_slash.py` 覆盖首轮原生命令附材料和链接、发送恢复归档；权限用例覆盖首次确认后无需重复确认。不使用线上模型额度。
+- 本地候选用正常 NSIS 流程构建，不执行覆盖安装；可从安装包提取 `InkHarbor-install.tmp`，与 `InkHarbor.exe` 对比 SHA-256 后改名，用 `--data-dir` 启动隔离 EXE。不得打开真实会话、签名或发布候选。

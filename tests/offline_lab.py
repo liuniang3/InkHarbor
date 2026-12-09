@@ -43,6 +43,9 @@ class Mock(BaseHTTPRequestHandler):
         last = user[-1] if user else ""
         self.server.calls.append(
             {
+                "prompt": "\n".join(b['text'] for value in user for b in (
+                    json.loads(value) if value.startswith('[') else [{'text': json.loads(value)}]
+                ) if isinstance(b, dict) and isinstance(b.get('text'), str)),
                 "prior_marker": any("PINE-27" in m for m in user[:-1]),
                 "model": data.get("model"),
                 "tools": [x.get("name") for x in data.get("tools", [])],
@@ -183,7 +186,7 @@ class Mock(BaseHTTPRequestHandler):
                 else "没有见过这个标记。"
             )
         elif "CHECK_LOCAL_REFERENCE" in last:
-            if "inkharbor://chat/" in last or "inkharbor://session/" in last or "NEVER_INCLUDE_" in last:
+            if "NEVER_INCLUDE_" in last or not ("inkharbor://" in last and "墨港定位信息" in last):
                 txt = "引用验收：发送了不应发送的内容。"
             elif "唯一允许的引文" in last:
                 txt = "引用验收：仅收到选定原文。"
@@ -374,6 +377,8 @@ class Lab:
                 "ANTHROPIC_BASE_URL": url,
                 "USERPROFILE": str(self.home),
                 "HOME": str(self.home),
+                "LOCALAPPDATA": str(self.home / "local-appdata"),
+                "APPDATA": str(self.home / "roaming-appdata"),
                 "CLAUDE_CONFIG_DIR": str(self.cfg),
                 "GH_CONFIG_DIR": str(self.home / "offline-gh"),
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -457,8 +462,15 @@ class Lab:
             },
             method=method,
         )
-        with request.urlopen(req, timeout=20) as r:
-            return json.load(r)
+        try:
+            with request.urlopen(req, timeout=20) as r:
+                return json.load(r)
+        except error.HTTPError as exc:
+            # Report the fixture's actual rejection when a test didn't expect it.
+            preview = exc.peek(2048) if hasattr(exc, 'peek') else b''
+            if preview:
+                exc.add_note(preview.decode('utf8', 'replace'))
+            raise
 
     def turn(self, cid, text, files=None, model="default"):
         return self.api(
@@ -492,3 +504,75 @@ class Lab:
         self.halt()
         self.mock.shutdown()
         self.mock.server_close()
+
+
+def fake_cli():
+    """Deterministic stdio fixture; invoked directly by tests, never by production discovery."""
+    from cli_control import initialize
+    sys.stdout.reconfigure(encoding="utf-8")
+    args = sys.argv[2:]
+    sid = args[args.index('--session-id') + 1] if '--session-id' in args else args[args.index('--resume') + 1]
+    folder = pathlib.Path.cwd()
+    key = ''.join('--' if ord(c) > 0xFFFF else c if c.isascii() and c.isalnum() else '-' for c in str(folder))
+    path = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / 'projects' / key / (sid + '.jsonl')
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def emit(event):
+        print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    assert json.loads(sys.stdin.readline()) == initialize()
+    emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': initialize()['request_id'], 'response': {'current_permission_mode': 'plan'}}})
+    user = json.loads(sys.stdin.readline())
+    text = user['message']['content'][0]['text']
+    emit({'type': 'system', 'subtype': 'init', 'session_id': sid if text != 'BAD_INIT' else str(uuid.uuid4()), 'permissionMode': 'plan'})
+    if text != 'NO_JOURNAL':
+        with path.open('a', encoding='utf8') as f:
+            f.write(json.dumps({'type': 'user', 'sessionId': sid, 'cwd': str(folder),
+                                'uuid': user.get('uuid', str(uuid.uuid4())), 'message': user['message']}) + '\n')
+    emit({'type': 'assistant', 'message': {'id': 'fixture', 'content': [{'type': 'text', 'text': '已生成的正文'}]}})
+    if text in ('STOP', 'NO_JOURNAL', 'BAD_INIT'):
+        time.sleep(30)
+        return
+    if text == 'HEARTBEAT':
+        for _ in range(6):
+            time.sleep(0.11)
+            emit({'type': 'system', 'subtype': 'task_progress', 'task_id': 'fixture', 'description': 'still running'})
+    if text == 'ACTIVITY':
+        def assistant(mid, *content, parent=None):
+            emit({'type': 'assistant', 'parent_tool_use_id': parent,
+                  'message': {'id': mid, 'content': content}})
+        def system(subtype, **fields):
+            emit({'type': 'system', 'subtype': subtype, **fields})
+        def tool(tid, name, **input):
+            return {'type': 'tool_use', 'id': tid, 'name': name, 'input': input}
+        assistant('first', {'type': 'thinking', 'thinking': '进行比较；TOKEN=fixture-secret'},
+                  tool('agent1', 'Agent', description='合成代理', run_in_background=True))
+        system('task_started', tool_use_id='agent1', task_id='bg1', description='合成代理')
+        assistant('child', tool('bash1', 'Bash', command='echo password=fixture-secret', description='验收'), parent='agent1')
+        emit({'type': 'user', 'parent_tool_use_id': 'agent1', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 'bash1', 'is_error': True, 'content': 'Bearer sk-ant-fixture-secret ' + '测'*3000}]}})
+        system('task_progress', task_id='bg1', description='合成进度')
+        system('task_notification', task_id='bg1', status='completed', summary='合成任务结束')
+        assistant('todo', tool('todo1', 'TodoWrite', todos=[{'content': '写合成夹具', 'status': 'in_progress'}]))
+        system('api_retry', attempt=1, max_attempts=1, retry_delay_ms=20, error_status=503)
+        system('compact_boundary', compact_metadata={'trigger': 'auto'})
+        system('hook_response', hook_name='FixtureHook', outcome='success', output='key=not-personal')
+    if text == 'IDLE':
+        time.sleep(30)
+    if text == 'ERROR_LINGER':
+        print('fixture stderr Authorization: Bearer sk-ant-fixture-secret', file=sys.stderr, flush=True)
+        emit({'type': 'assistant', 'error': 'rate_limit', 'message': {'id': 'error', 'content': [
+            {'type': 'text', 'text': 'API Error: Request rejected (429) · Upstream rate limit exceeded, please retry later'}]}})
+    linger = text in ('ERROR_LINGER', 'SUCCESS_LINGER')
+    if linger:
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        (folder / 'fixture-child.pid').write_text(str(child.pid))
+    emit({'type': 'result', 'subtype': 'error_during_execution' if text == 'ERROR_LINGER' else 'success',
+          'session_id': sid, 'is_error': text == 'ERROR_LINGER',
+          'usage': {'input_tokens': 123, 'output_tokens': 45}, 'total_cost_usd': 0.25})
+    if linger:
+        time.sleep(30)
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['--fake-cli']:
+    fake_cli()

@@ -106,10 +106,16 @@ class Store:
             return {
                 "defaultEffort": "auto",
                 "lastProject": None,
+                "fullAccessConfirmed": False,
                 **dict(self.db.execute(
-                    "select key,val from prefs where key in ('defaultEffort', 'lastProject')"
+                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed')"
                 ).fetchall()),
             }
+
+    def preference(self, key):
+        with self.lock:
+            row = self.db.execute("select val from prefs where key=?", (key,)).fetchone()
+            return row[0] if row else None
 
     def set_prefs(self, data):
         with self.lock, self.db:
@@ -309,8 +315,8 @@ class Store:
         new, stamp = uid(), now()
         with self.lock, self.db:
             source = self.chat(cid)
-            if not source["native"] or not source["route_key"]:
-                raise Problem("这个会话还没有可分叉的原生回合。请在原连接完成一次新回复。", 409)
+            if not source["native"]:
+                raise Problem("这个会话还没有原生记录。", 409)
             tail = self.db.execute(
                 "select seq,native_anchor from messages where chat=? and native_anchor is not null "
                 "and (? is null or id=?) order by seq desc limit 1", (cid, message, message)
@@ -347,9 +353,9 @@ class Store:
         with self.lock:
             r = self.chat(cid)
             native = r.pop("native")
-            r["needsRouteConfirmation"] = bool(native and not r.pop("route_key", None))
+            r["lastRoute"] = r.pop("route_key", None)
+            r["nativeId"] = native
             r["nativeReady"] = bool(native)
-            r.pop("route_key", None)
             r["pendingFork"] = bool(r.pop("fork_native")) and not native
             r.pop("fork_anchor", None)
             r.pop("manual_rank", None)
@@ -389,7 +395,29 @@ class Store:
             return {"id": r["id"], "title": r["title"], "role": r["role"],
                     "text": r["text"].replace("\r\n", "\n").replace("\r", "\n")}
 
-    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="manual"):
+    def reference_location(self, cid, mid=None):
+        # Select only address metadata; locating a reference never reads message bodies.
+        with self.lock:
+            chat = self.db.execute("""select c.title,c.native,p.path from chats c
+                left join projects p on p.id=c.project where c.id=?""", (cid,)).fetchone()
+            if not chat:
+                return None
+            if mid is None:
+                native_ids = [row[0] for row in self.db.execute("""select distinct json_extract(meta,'$.nativeSession')
+                    from messages where chat=? and json_type(meta,'$.nativeSession')='text'""", (cid,))]
+                return {**dict(chat), "sessions": list(dict.fromkeys(filter(None, [chat['native'], *native_ids])))}
+            msg = self.db.execute("""select native_anchor,json_extract(meta,'$.nativeUser') as native_user,
+                json_extract(meta,'$.nativeSession') as native_session from messages where chat=? and id=?""",
+                (cid, mid)).fetchone()
+            if not msg:
+                return None
+            anchor = msg['native_anchor'] or msg['native_user']
+            # Old successful/imported messages have an anchor but no per-turn session;
+            # a pre-1.10.3 unbound failure cannot safely inherit a newer session ID.
+            native = msg['native_session'] or (chat['native'] if anchor else None)
+            return {**dict(chat), "sessions": [native] if native else [], "anchor": anchor}
+
+    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="manual", additions=()):
         mid = uid()
         stamp = now()
         meta = {**({"slash": slash} if slash else {}), **({"skill": skill} if skill else {}),
@@ -414,7 +442,7 @@ class Store:
                     LINKS.sub(lambda m: "会话链接" if m["session"] else "引用消息", text).split()
                 )[:28]
             self.db.execute(
-                "update chats set updated=?,title=?,model=?,effort=?,route_key=COALESCE(route_key,?) where id=?",
+                "update chats set updated=?,title=?,model=?,effort=?,route_key=?,archived=NULL where id=?",
                 (stamp, title, model, effort, route, cid),
             )
             self.db.executemany(
@@ -430,12 +458,24 @@ class Store:
                         "",
                         stamp,
                         json.dumps(quotes),
-                        "{}",
+                        json.dumps({"sendAdditions": additions} if additions else {}, ensure_ascii=False),
                     ),
                     (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps(meta)),
                 ],
             )
         return mid, session, bool(native)
+
+    def turn_user(self, cid, assistant):
+        with self.lock:
+            row = self.db.execute("""select id from messages where chat=? and role='user' and
+                seq < (select seq from messages where chat=? and id=?) order by seq desc limit 1""",
+                (cid, cid, assistant)).fetchone()
+            return row["id"] if row else None
+
+    def mark_user_native(self, mid, native):
+        with self.lock, self.db:
+            self.db.execute("update messages set meta=json_set(meta,'$.nativeSession',?,'$.nativeUser',?) where id=?",
+                            (native, mid, mid))
 
     def save(self, cid, mid, text, state, note, native=None, anchor=None, meta=None):
         with self.lock, self.db:
@@ -549,7 +589,7 @@ class Store:
                         created or now(),
                         anchor if role == "assistant" else None,
                         json.dumps(
-                            dict(meta, nativeUser=anchor) if role == "user" else meta
+                            dict(meta, nativeSession=native, **({"nativeUser": anchor} if role == "user" else {}))
                         ),
                     ),
                 )

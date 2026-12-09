@@ -102,15 +102,23 @@ def send_desktop_text(app, text):
     hwnd = app.handle
     UI(backend="win32").window(handle=hwnd).set_focus()
     until(lambda: win32gui.GetForegroundWindow() == hwnd)
-    box = app.child_window(title="消息", control_type="Edit").wait(
-        "exists visible enabled", timeout=10
-    )
-    box.set_focus()
-    until(box.has_keyboard_focus)
-    # Native keystrokes reach the DOM; UIA SetValue may not. Check the exact
-    # draft before activating Send, which can be enabled by an older draft.
-    box.type_keys("^a{BACKSPACE}" + text, with_spaces=True, turn_off_numlock=False)
-    until(lambda: box.get_value() == text)
+    editor = app.child_window(title="消息", control_type="Edit")
+    # WebView can swap focus after an asynchronous tray activation. Reacquire
+    # the fixture editor before typing; never submit until its text is exact.
+    for attempt in range(3):
+        box = editor.wait("exists visible enabled", timeout=10)
+        box.set_focus()
+        until(lambda: win32gui.GetForegroundWindow() == hwnd and box.has_keyboard_focus())
+        if box.get_value() != text:
+            box.type_keys("^a{BACKSPACE}" + text, with_spaces=True, turn_off_numlock=False,
+                          set_foreground=False)
+        try:
+            until(lambda: editor.get_value() == text, seconds=2)
+        except AssertionError:
+            if attempt == 2:
+                raise
+        else:
+            break
     app.child_window(title="发送", control_type="Button").wait(
         "exists visible enabled", timeout=10
     ).invoke()

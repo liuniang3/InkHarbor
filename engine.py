@@ -5,9 +5,10 @@ from collections import OrderedDict
 from pathlib import Path
 from routes import RouteGuard, route_status
 from metrics import Meter, model_id
+from diagnostics import clean, rate_limited
+from activity import Activity
 from attachments import AttachmentError, decode_attachments
-from cli_control import TOOL_NAME, discover_permissions, confirmed_mode
-from skills_catalog import SKILL_NAME, RESERVED
+from cli_control import TOOL_NAME, discover_permissions
 
 WIN = os.name == "nt"
 HIDDEN = subprocess.CREATE_NO_WINDOW if WIN else 0
@@ -193,36 +194,13 @@ def user_turn(data):
 
 
 def parse_native_slash(text, skill=None):
-    """Recognize only supported native commands and explicitly selected Skills."""
-    if skill is not None and (not isinstance(skill, str) or not SKILL_NAME.fullmatch(skill) or skill in RESERVED):
-        raise Problem("Skill 名称无效。")
-    # A plain message retains leading whitespace as the literal escape. An
-    # explicit Skill choice may remove indentation *before* the command name;
-    # everything after the name goes to Claude as one native argument block.
-    line = text.lstrip(" \t\r\n\u00a0\u3000") if skill is not None else text.rstrip()
-    if line == "/" or re.match(r"^/\s", line):
-        raise Problem("请在斜杠菜单中选择命令。如需发送字面文本，请在 / 前加空格。")
+    # A leading-space literal stays literal unless the user explicitly chose Skill execution.
+    line = text.lstrip(" \t\r\n\u00a0\u3000") if skill else text
     match = _SLASH_TOKEN.match(line)
-    if not match:
-        if skill is not None:
-            raise Problem("Skill 与本轮输入不匹配。")
-        return None
-    name = match[1].lower()
-    if skill is not None:
-        if name != skill:
-            raise Problem("Skill 与本轮输入不匹配。")
-        return name, "/" + name + line[match.end():]
-    if name not in NATIVE_SLASH:
-        raise Problem("这不是墨港可提交给 Claude Code 的斜杠命令。发送字面文本时，请在 / 前加空格。")
-    if re.search(r"[\r\n\u2028\u2029]", line):
-        raise Problem("此命令必须单独写在一行。发送字面文本时，请在 / 前加空格。")
-    argument = line[match.end():].strip()
-    if argument and name != "compact":
-        raise Problem(f"/{name} 不接受参数，请单独发送。")
-    return name, "/" + name + (" " + argument if argument else "")
+    return (match[1].lower(), line) if match else None
 
 
-def cli_stdin(prompt, slash=None, blocks=()):
+def cli_stdin(prompt, slash=None, blocks=(), user_id=None):
     if slash is None and not blocks:
         return prompt.encode("utf-8")
     # On resume, text input (or a JSON string content field) can be joined to
@@ -230,6 +208,7 @@ def cli_stdin(prompt, slash=None, blocks=()):
     # A native text block keeps the new command separate even after /compact.
     return (json.dumps({
         "type": "user", "session_id": "", "parent_tool_use_id": None,
+        **({"uuid": user_id} if user_id else {}),
         "message": {"role": "user", "content": [{"type": "text", "text": prompt}, *blocks]},
     }, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -242,10 +221,6 @@ def cli_env():
 
 
 def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="manual", native_access="manual", literal_slash=False, attachment_dir=None):
-    if not confirmed_mode(access, native_access):
-        raise Problem("工具权限选项无效。")
-    if slash is not None and (slash not in NATIVE_SLASH or not resumed or fork):
-        raise Problem("原生斜杠命令必须使用已有的 CLI 会话。")
     # CLI --fork-session is paired with a fixed assistant UUID from its own
     # stdout. Never resume a branch from a moving source or fall back to text.
     source, anchor = fork if fork else (native_id, None)
@@ -274,38 +249,40 @@ class Transcript:
     def __init__(self, access="manual"):
         self.access = access
         self.meter = Meter()
+        self.activity = Activity()
         self.parts = OrderedDict()
         self.current = "_"
         self.result = None
         self.error = ""
         self.model = ""
         self.sid = None
+        self.init_sid = None
         self.anchor = None
         self.tools = {}
         self.native_commands = set()
-        self.invokable_names = set()
-        self.permission_mode = None
         self.manual_compact = False
 
     def feed(self, item):
         if not isinstance(item, dict):
             return
+        self.activity.feed(item)
         self.meter.observe(item)
         typ = item.get("type")
-        event = item.get("event") or {}
-        msg = item.get("message") or {}
+        event = item.get("event") if isinstance(item.get("event"), dict) else {}
+        msg = item.get("message") if isinstance(item.get("message"), dict) else {}
         if typ == "system" and item.get("subtype") == "init":
+            self.init_sid = item.get("session_id")
             self.model = str(item.get("model", ""))[:100]
-            self.permission_mode = item.get("permissionMode")
             available = item.get("slash_commands")
             if isinstance(available, list):
                 self.native_commands.update(n for n in available if isinstance(n, str) and n in NATIVE_SLASH)
-                self.invokable_names.update(n for n in available if isinstance(n, str) and SKILL_NAME.fullmatch(n))
         elif typ == "system" and item.get("subtype") == "compact_boundary":
             meta = item.get("compact_metadata")
             if isinstance(meta, dict) and meta.get("trigger") == "manual":
                 self.manual_compact = True
         elif typ == "stream_event":
+            if item.get("parent_tool_use_id") is not None:
+                return  # Child progress belongs to the activity timeline.
             e = event.get("type")
             i = event.get("index", 0)
             if e == "message_start":
@@ -325,7 +302,11 @@ class Transcript:
                 b[i] = b.get(i, "") + event["delta"].get("text", "")
         elif typ == "assistant":
             if item.get("error"):
-                self.error = str(item["error"])
+                if item.get("parent_tool_use_id") is not None:
+                    return
+                details = [b.get("text", "") for b in msg.get("content") or []
+                           if isinstance(b, dict) and isinstance(b.get("text"), str)]
+                self.error = clean("\n".join([str(item["error"]), *details]), 2400)
                 return
             key = msg.get("id") or self.current
             if item.get("parent_tool_use_id") is None:
@@ -338,7 +319,7 @@ class Transcript:
             blocks = {
                 i: b["text"]
                 for i, b in enumerate(msg.get("content") or [])
-                if b.get("type") == "text" and isinstance(b.get("text"), str)
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
             }
             if blocks:
                 self.parts[key] = blocks
@@ -351,28 +332,16 @@ class Transcript:
             self.result = item
             self.sid = item.get("session_id")
             if item.get("is_error") or item.get("subtype") != "success":
-                self.error = str(
+                why = str(
                     item.get("result")
                     or item.get("errors")
-                    or item.get("subtype")
+                    or (item.get("subtype") if item.get("subtype") != "success" else "")
                     or "error"
-                )[:4000]
+                )
+                self.error = clean("\n".join(dict.fromkeys(filter(None, [self.error, why]))), 3000)
             elif not self.text and isinstance(item.get("result"), str):
                 self.parts["_"] = {0: item["result"]}
 
-    def skill_succeeded(self, name):
-        result = self.result or {}
-        if name not in self.invokable_names or not self.text.strip():
-            return False
-        # Inline/prompt skills send a normal native turn. Forked prompt skills
-        # can report zero main-thread turns but non-zero native model usage.
-        turns = result.get("num_turns")
-        model_usage = result.get("modelUsage")
-        return (type(turns) is int and turns > 0 or turns == 0 and isinstance(model_usage, dict) and any(
-            isinstance(row, dict) and type(row.get("outputTokens")) is int and row["outputTokens"] > 0
-            for row in model_usage.values()))
-
-    @property
     def forked_skill(self):
         return bool(self.result and self.result.get("num_turns") == 0)
 
@@ -383,7 +352,7 @@ class Transcript:
         # A CLI can exit 0 with "Unknown command" or even send a normal prompt
         # when dispatch fails. Never present that as a succeeded command.
         if name not in self.native_commands or result.get("num_turns") != 0:
-            return "", "Claude Code 未确认执行此命令。没有自动重试。"
+            return "", "Claude Code 未确认执行此命令。"
         if name == "context" and isinstance(value, str) and value.startswith("## Context Usage\n"):
             return value.rstrip(), ""
         if name == "compact":
@@ -391,14 +360,14 @@ class Transcript:
                 return "Claude Code 已压缩当前会话的上下文。墨港中的历史记录未删除。", ""
             if "not enough messages to compact" in self.text.lower() or "no messages to compact" in self.text.lower():
                 return "", "当前上下文太短，Claude Code 没有压缩。继续对话后可再试。"
-            return "", "Claude Code 没有确认压缩完成。没有自动重试。"
-        return "", "Claude Code 没有返回上下文报告。没有自动重试。"
+            return "", "Claude Code 没有确认压缩完成。"
+        return "", "Claude Code 没有返回上下文报告。"
 
     @property
     def metadata(self):
-        # Only typed, bounded native fields; no raw CLI payloads, hidden thought,
-        # environment, tool inputs/results, or model credentials enter the UI.
+        # Never persist raw frames or executable HTML; the timeline is redacted and bounded.
         out = self.meter.snapshot()
+        out["activity"] = self.activity.snapshot()
         if model_id(self.model):
             out["model"] = self.model
         if self.meter.init_model:
@@ -417,10 +386,12 @@ class Transcript:
 
 def explain_error(s, code=None):
     s = s.lower()
+    if rate_limited(s):
+        return "上游限流，请稍后手动重试。"
     if ("bypasspermissions" in s or "--dangerously-skip-permissions" in s) and any(
         marker in s for marker in ("cannot", "not allowed", "disabled", "not permitted", "sudo", "root")
     ):
-        return "Claude Code 未允许完全访问。请切到「手动审批」重试；工作台不会自动重发。"
+        return "Claude Code 未允许完全访问。请切到「手动审批」重试。"
     if any(
         x in s
         for x in (
@@ -447,19 +418,19 @@ def explain_error(s, code=None):
             "402",
         )
     ):
-        return "服务商提示限流、并发或额度不足。请查看当前服务商的用量与余额；工作台不会自动重发。"
+        return "服务商提示限流、并发或额度不足。请查看当前服务商的用量与余额。"
     if "no conversation found" in s or "session not found" in s:
         return (
             "CLI 找不到原生会话记录（可能已清理）。请新建对话；工作台内的历史仍可导出。"
         )
     if "effort" in s or "adaptive thinking" in s:
-        return "模型或服务商未接受所选思考深度。请改为「自动」或更换模型；本轮不会自动降档重试。"
+        return "模型或服务商未接受所选思考深度。请改为「自动」或更换模型。"
     if "model" in s and (
         "not found" in s or "not support" in s or "unavailable" in s or "404" in s
     ):
         return "当前订阅可能不支持这个模型，请切回「跟随 CLI」重试。"
     if any(x in s for x in ("invalid_request", "bad request", "api error: 400", "status code 400")):
-        return "服务商拒绝了本轮请求。请检查当前模型与工具权限是否受供应商支持；工作台不会自动重发。"
+        return "服务商拒绝了本轮请求。请检查当前模型与工具权限是否受供应商支持。"
     if any(
         x in s
         for x in (
@@ -474,7 +445,7 @@ def explain_error(s, code=None):
         )
     ):
         return "CLI 无法连接服务商。请检查网络、本机代理或 CC Switch 后再试。"
-    return "Claude Code 没有完成本轮。请重新检测连接；工作台不会自动重发。" + (
+    return "Claude Code 没有完成本轮。请重新检测连接。" + (
         f"（退出码 {code}）" if code not in (0, None) else ""
     )
 
@@ -506,3 +477,45 @@ def kill_owned(p):
             p.kill()
         except OSError:
             pass
+
+
+class ProcessTree:
+    """Manage only the process started for this turn, including background agents."""
+    def __init__(self, proc):
+        self.proc = proc
+        self.lock = threading.Lock()
+        self.job = None
+        if WIN:
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            kernel.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.CreateJobObjectW(None, None)
+            if handle:
+                if kernel.AssignProcessToJobObject(handle, int(proc._handle)):
+                    self.job = handle
+                    self.kernel = kernel
+                else:
+                    kernel.CloseHandle(handle)
+
+    def terminate(self):
+        with self.lock:
+            if self.job and self.kernel.TerminateJobObject(self.job, 1):
+                return
+            if not WIN:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    return
+                except OSError:
+                    pass
+            kill_owned(self.proc)
+
+    def close(self):
+        with self.lock:
+            if self.job:
+                self.kernel.CloseHandle(self.job)
+                self.job = None

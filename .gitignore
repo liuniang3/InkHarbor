@@ -147,3 +147,9 @@ __pycache__/
 !/scripts/build-installer.ps1
 !/scripts/verify-installer.py
 !/tests/test_native_status.py
+!/activity.py
+!/diagnostics.py
+!/tests/test_turn_recovery.py
+!/ui/Activity.jsx
+.qa/
+!/tests/test_turn_browser.py

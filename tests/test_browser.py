@@ -130,12 +130,6 @@ def test_browser_workflows(tmp_path):
             expect(pg.get_by_text("未确认", exact=True)).to_be_visible()
             pg.get_by_role("button", name="关闭弹窗").click()
             pg.get_by_role("button", name="新建对话", exact=True).click()
-            box.fill("do not send")
-            before = len(lab.mock.calls)
-            pg.get_by_role("button", name="发送", exact=True).click()
-            expect(pg.get_by_role("dialog", name="连接与设置")).to_be_visible()
-            assert len(lab.mock.calls) == before
-            pg.get_by_role("button", name="关闭弹窗").click()
             box.fill("")
             pg.set_viewport_size({"width": 390, "height": 844})
             expect(pg.get_by_role("button", name="打开侧栏")).to_be_visible()

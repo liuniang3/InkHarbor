@@ -88,7 +88,7 @@ def test_true_cli_output_cards_and_dsh_actions(tmp_path):
         assert script['name'] == 'script.ps1' and not script['canOpen']
         with pytest.raises(HTTPError) as unsafe:
             lab.api(f'{chat}/messages/{m_script["id"]}/outputs/{script["id"]}/open', 'POST', {})
-        assert unsafe.value.code == 403
+        assert unsafe.value.code == 409
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel='msedge', headless=True,

@@ -1,18 +1,22 @@
 """Run one native CLI turn at a time; expose resumable, coalesced text snapshots."""
 
-import json, os, re, subprocess, threading, time
+import json, os, re, subprocess, threading, time, traceback
+from pathlib import Path
+from diagnostics import clean
 from collections import deque
 from app_version import VERSION
 from attachments import AttachmentError, MAX_FILES, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments
 from cli_control import (
-    CONTROL_ID, approval_preview, init_payload, canonical_access, confirmed_mode,
+    CONTROL_ID, PERMISSION_NAME, approval_preview, init_payload, canonical_access,
     initialize, permission_reply, send_json,
 )
 from engine import (
     HIDDEN,
+    EFFORTS,
     NATIVE_SLASH,
     WIN,
     Problem,
+    ProcessTree,
     Transcript,
     cc_switch_exe,
     cli_args,
@@ -24,8 +28,9 @@ from engine import (
     RouteGuard,
     user_turn,
 )
-from native_models import model_catalogue, session_context, check_project_route
-from native_history import discover
+from native_models import model_catalogue, session_context
+from metrics import model_id
+from native_history import confirmed_turn, discover
 from native_console import Console, native_status, attach_target
 from quota import Quota
 from folders import local_folder, choose_folder
@@ -33,6 +38,10 @@ from skills_catalog import skill_profile, native_skill_entries
 from store import Store, uid
 from references import prepare_references
 from output_files import OPEN_TYPES, OutputTracker, checked_file, reveal_file, snapshot as file_snapshot
+
+
+IDLE_SECONDS = 10 * 60
+RESULT_EXIT_GRACE = 2
 
 
 class Job:
@@ -47,6 +56,7 @@ class Job:
         self.model = ""
         self.meta = {}
         self.proc = None
+        self.tree = None
         self.access = access
         self.route = route
         self.pending = {}
@@ -156,8 +166,9 @@ class Job:
                 return
             self.stop_reason = self.stop_reason or reason
             self.retire()
-            p = self.proc
-        kill_owned(p)
+            tree = self.tree
+        if tree:
+            tree.terminate()
 
 
 class Desk:
@@ -226,13 +237,17 @@ class Desk:
             self.clipboard_lock.release()
 
     def prefs(self, data):
-        if not data or set(data) - {"defaultEffort", "lastProject"}:
+        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed"}:
             raise Problem("设置字段无效。")
         if "defaultEffort" in data and (
             not isinstance(data["defaultEffort"], str)
-            or data["defaultEffort"] not in ("auto", *self.efforts)
+            or data["defaultEffort"] not in ("auto", *EFFORTS)
         ):
             raise Problem("当前 CLI 不支持此默认思考深度。")
+        if "fullAccessConfirmed" in data:
+            if data["fullAccessConfirmed"] is not True:
+                raise Problem("无效的完全访问确认。")
+            data = {**data, "fullAccessConfirmed": "1"}
         return self.store.set_prefs(data)
 
     def add_project(self, path):
@@ -319,30 +334,9 @@ class Desk:
             ):
                 raise Problem("已有任务或终端在运行，请先结束它。", 409)
             chat, folder = self.context(cid)
-            h = self.health()
-            route = h["routeId"]
-            if not WIN or not h["ready"] or not chat["native"] or chat["archived"]:
-                raise Problem("需要可恢复、未归档的本机会话及可用 CLI。", 412)
-            if (
-                set(data)
-                - {
-                    "confirmNative",
-                    "expectedRoute",
-                    "confirmLegacyRoute",
-                    "cols",
-                    "rows",
-                }
-                or data.get("confirmNative") is not True
-                or data.get("expectedRoute") != route
-            ):
-                raise Problem("启动前请确认原生终端和当前连接。", 409)
-            if (
-                chat["route_key"]
-                and chat["route_key"] != route
-                or not chat["route_key"]
-                and data.get("confirmLegacyRoute") != route
-            ):
-                raise Problem("不能将这段原生历史交给未经确认的连接。", 409)
+            route = self.guard.check()["routeId"]
+            if not WIN or not self.cmd or not chat["native"]:
+                raise Problem("需要可恢复的原生会话及 Claude Code。", 412)
             ext = native_status(chat["native"], folder)
             if ext and ext["kind"] != "background":
                 raise Problem("此会话正在其他前台终端使用，不能同时接管。", 409)
@@ -353,15 +347,11 @@ class Desk:
                 else [
                     "--resume",
                     chat["native"],
-                    "--setting-sources",
-                    "user",
-                    "--permission-mode",
-                    self.permissions.get("manual", "default"),
                 ]
             )
             term = Console(cid, route, [*self.cmd, *args], folder, mode, data)
             self.terminal = term
-            if not chat["route_key"]:
+            if chat["route_key"] != route:
                 with self.store.lock, self.store.db:
                     self.store.db.execute(
                         "update chats set route_key=? where id=?", (route, cid)
@@ -411,7 +401,7 @@ class Desk:
         except OSError:
             raise Problem("Windows 未能打开项目文件夹。", 409)
 
-    def open_output(self, cid, mid, oid, action):
+    def open_output(self, cid, mid, oid, action, confirm=False):
         if not WIN:
             raise Problem("此操作需要 Windows。", 409)
         relative = self.store.output(cid, mid, oid)
@@ -420,8 +410,11 @@ class Desk:
         if not checked:
             raise Problem("文件已移动、删除或不再位于当前项目的安全路径中。", 404)
         path, _ = checked
-        if action == "open" and path.suffix.lower() not in OPEN_TYPES:
-            raise Problem("此文件类型不直接打开；请右键在文件资源管理器中显示。", 403)
+        suffix = path.suffix.lower() or "(none)"
+        if action == "open" and suffix not in OPEN_TYPES and not self.store.preference("openType:" + suffix):
+            if not confirm:
+                raise Problem("确认后可用 Windows 默认程序打开此类型文件。", 409)
+            self.store.set_prefs({"openType:" + suffix: "1"})
         try:
             if action == "open":
                 os.startfile(str(path), "open")
@@ -469,6 +462,13 @@ class Desk:
     def detail(self, cid):
         with self.lock:
             r = self.store.detail(cid)
+            route = self.guard.check()["routeId"]
+            r["routeChanged"] = bool(r["nativeReady"] and (not r["lastRoute"] or r["lastRoute"] != route))
+            if r["nativeReady"]:
+                folder = r["workspace"]["path"] if r["workspace"] else str(self.workspace)
+                quoted = "'" + folder.replace("'", "''") + "'"
+                r["resumeCommand"] = f"Set-Location -LiteralPath {quoted} -ErrorAction Stop; claude --resume {r['nativeId']}"
+
             j = (
                 self.active
                 if self.active
@@ -490,37 +490,27 @@ class Desk:
         return model_catalogue(self.cmd, folder)
 
     def models(self, data):
-        if set(data) != {"project", "expectedRoute"}:
+        if "project" not in data:
             raise Problem("模型目录请求无效。")
-        h = self.health()
-        if not h["ready"] or data["expectedRoute"] != h["routeId"]:
-            raise Problem("CLI 连接已变化，请重新检测。", 409)
         project = self.store.project(data["project"])
         folder = local_folder(project["path"], bound=True) if project else self.workspace
-        check_project_route(folder)
         return {"models": self.model_names(folder)}
 
     def context_usage(self, cid, data):
         if set(data) - {"expectedRoute", "model", "confirmLegacyRoute"}:
             raise Problem("上下文请求无效。")
-        with self.lock:
-            chat, folder = self.context(cid)
-            h = self.health()
-            route = h["routeId"]
-            if not h["ready"] or not route or route != data.get("expectedRoute") or route != (chat.get("route_key") or data.get("confirmLegacyRoute")):
-                raise Problem("需要先确认此原生会话的供应商。", 409)
-            if not chat["native"] or h["busy"] or h["terminalChat"] or native_status(chat["native"], folder):
-                raise Problem("请等此原生会话空闲后再读取上下文。", 409)
-            check_project_route(folder)
-            selection = data.get("model", chat["model"])
-            if not isinstance(selection, str) or selection not in ("default", "sonnet", "opus", "haiku") and selection not in self.model_names(folder):
-                raise Problem("当前 CLI 未报告该模型。")
-            return session_context(self.cmd, folder, chat["native"], selection)
+        chat, folder = self.context(cid)
+        selection = data.get("model", chat["model"])
+        if not model_id(selection):
+            raise Problem("模型编号无效。")
+        if not chat["native"]:
+            raise Problem("此会话还没有原生记录。", 409)
+        # This control query uses --no-session-persistence and submits no user turn.
+        return session_context(self.cmd, folder, chat["native"], selection)
 
     def _discover_skills(self, folder, project):
         if "skills" not in self.features or not self.cmd:
             raise Problem("当前 Claude Code 不支持 Skills 列表，请更新 CLI。", 412)
-        check_project_route(folder)
         profile = skill_profile(folder, project)
         args = cli_args(self.cmd, uid(), False, "default", native_access=self.permissions.get("manual", "manual")) + [
             "--no-session-persistence", "--setting-sources", profile.sources,
@@ -546,18 +536,12 @@ class Desk:
         raise Problem("未能读取 Claude Code 的原生 Skills 列表，请重新检测 CLI。", 502)
 
     def skills_catalog(self, data):
-        if set(data) != {"project", "expectedRoute"} or (data["project"] is not None and not isinstance(data["project"], str)):
+        if "project" not in data or (data["project"] is not None and not isinstance(data["project"], str)):
             raise Problem("无效的 Skills 目录请求。")
-        with self.lock:
-            if self.closing or self.active and self.active.state == "running":
-                raise Problem("已有任务正在运行，请完成后再刷新 Skills。", 409)
-            h = self.health()
-            if not h["ready"] or h["routeId"] != data["expectedRoute"]:
-                raise Problem("CLI 连接未确认或已变化，请重新检测。", 409)
-            project = self.store.project(data["project"])
-            folder = local_folder(project["path"], bound=True) if project else self.workspace
-            profile, rows = self._discover_skills(folder, bool(project))
-            return {"skills": list(rows.values()), "note": profile.note}
+        project = self.store.project(data["project"])
+        folder = local_folder(project["path"], bound=True) if project else self.workspace
+        profile, rows = self._discover_skills(folder, bool(project))
+        return {"skills": list(rows.values()), "note": profile.note}
 
     def submit(self, cid, data):
         text, files, prompt, model = user_turn(data)
@@ -568,10 +552,8 @@ class Desk:
         access = canonical_access(access)
         skill = data.get("skill")
         invocation = parse_native_slash(text, skill)
-        slash = invocation[0] if invocation and skill is None else None
+        slash = invocation[0] if invocation and invocation[0] in NATIVE_SLASH and skill is None else None
         if invocation:
-            if names or data.get("quotedReferences", []) != [] or "inkharbor://" in text.lower():
-                raise Problem("原生命令请单独运行，不能附带材料、内部链接或引用原文。")
             prompt = invocation[1]
         with self.lock:
             if self.closing:
@@ -581,70 +563,33 @@ class Desk:
             chat, folder = self.context(cid)
             if self.terminal and not self.terminal.released or native_status(chat['native'],folder):
                 raise Problem('原生终端占用会话；请先结束终端，不会重复发送。',409)
-            if chat["archived"]:
-                raise Problem("该会话已归档；恢复后才能继续发送。", 409)
-            if "project" in data and data["project"] != chat["project"]:
-                raise Problem("已有对话不能更换项目，请在目标项目中新建对话。", 409)
-            if slash:
-                if "slash" not in self.features:
-                    raise Problem("当前 Claude Code 不支持工作台的原生命令，请更新 CLI。", 412)
-                if not chat["native"]:
-                    raise Problem("请先在此会话中完成一次 Claude Code 回复，再运行原生命令。", 409)
             effort = data.get("effort", chat["effort"])
-            if not isinstance(effort, str) or effort not in ("auto", *self.efforts):
-                raise Problem("当前 CLI 不支持这种思考深度，请选「自动」或更新 CLI。")
-            if access not in self.permissions:
-                raise Problem("当前 Claude Code 不支持此权限模式，请重新检测 CLI。", 412)
-            if access == "bypassPermissions" and data.get("confirmFullAccess") is not True:
-                raise Problem("请先明确确认启用完全访问权限。", 409)
-            h = self.health()
-            if not h["ready"]:
-                raise Problem(h["note"] if h["cli"] else h["version"], 412)
-            route = h["routeId"]
-            if (access == "bypassPermissions" or "expectedRoute" in data) and data.get("expectedRoute") != route:
-                raise Problem(
-                    "发送前 CLI 连接发生变化。请重新检测，确认当前供应商后再发送。", 409
-                )
-            if chat.get("route_key") and chat["route_key"] != route:
-                raise Problem(
-                    "当前连接与会话记录不符。请切回原连接，或新建对话；旧版误记的 CC Switch 代理绑定不能沿用，原历史仍可查看。",
-                    409,
-                )
-            if (
-                chat["native"]
-                and not chat.get("route_key")
-                and data.get("confirmLegacyRoute") != route
-            ):
-                raise Problem(
-                    "旧版对话没有记录供应商。请先在界面确认此对话允许使用当前连接。",
-                    409,
-                )
-            check_project_route(folder)
-            if model not in ("default", "sonnet", "opus", "haiku") and model not in self.model_names(folder):
-                raise Problem("当前 CLI 未报告该模型，请重新选择。")
-            profile = None
-            if skill is not None:
-                profile, catalogue = self._discover_skills(folder, chat["project"] is not None)
-                if skill not in catalogue:
-                    raise Problem("此 Skill 未被当前 Claude Code 加载或已移除，请刷新列表。", 409)
-                if self.guard.check()["routeId"] != route:
-                    raise Problem("CLI 连接已变化，请重新检测后再发送。", 409)
-            quotes = []
-            if not invocation:
-                prompt, quotes = prepare_references(self.store, text, prompt, data, route)
+            if not isinstance(effort, str) or effort not in ("auto", *EFFORTS):
+                raise Problem("思考深度无效。")
+            if not PERMISSION_NAME.fullmatch(access):
+                raise Problem("工具权限选项无效。")
+            if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
+                if data.get("confirmFullAccess") is not True:
+                    raise Problem("首次启用完全访问须确认。", 409)
+                self.store.set_prefs({"fullAccessConfirmed": "1"})
+            if not self.cmd:
+                raise Problem(self.version, 412)
+            route = self.guard.check()["routeId"]
+            prompt, quotes, additions = prepare_references(self.store, text, prompt, data, self.workspace)
             fork = None
             if not chat["native"] and chat.get("fork_native"):
-                if "fork" not in self.features:
-                    raise Problem("当前 Claude Code 不支持原生分叉。请更新 CLI。", 412)
                 fork = (chat["fork_native"], chat["fork_anchor"])
             try:
                 staged = StagedAttachments(self.root, files)
             except AttachmentError as exc:
                 raise Problem(str(exc)) from None
+            if staged.folder:
+                additions += [b['text'] for b in staged.blocks if b.get('type') == 'text' and
+                              b.get('text', '').startswith('@"' + staged.folder.as_posix() + '/')]
             try:
                 mid, native, resume = self.store.begin(
                     cid, text, names, model, effort, route, quotes, slash=slash,
-                    skill=skill, access="manual" if slash else access
+                    skill=skill, access=access, additions=additions
                 )
             except Exception:
                 staged.close()
@@ -665,11 +610,11 @@ class Desk:
                 project=chat["project"] is not None,
                 fork=fork,
                 slash=slash,
-                access=j.access, native_access=self.permissions[j.access], literal_slash=not invocation and prompt.lstrip().startswith("/"),
+                access=j.access, native_access=self.permissions.get(j.access, "default" if j.access == "manual" else j.access), literal_slash=not invocation and prompt.lstrip().startswith("/"),
                 attachment_dir=staged.folder,
             )
             threading.Thread(
-                target=self._run, args=(j, args, prompt, native, folder, slash, skill, profile, staged), daemon=True
+                target=self._run, args=(j, args, prompt, native, folder, slash, skill, staged), daemon=True
             ).start()
             return j.id
 
@@ -681,9 +626,6 @@ class Desk:
 
     def approval(self, rid, key, decision, answers=None):
         j = self.job(rid)
-        if decision == "allow" and self.guard.check()["routeId"] != j.route:
-            j.stop("route")
-            raise Problem("当前 CLI 连接已变化，停止本轮且未批准工具。", 409)
         j.decide(key, decision, answers=answers)
 
     def remove(self, cid):
@@ -707,7 +649,7 @@ class Desk:
             j.stop("exit")
             j.done.wait(7)
 
-    def _run(self, j, args, prompt, native, folder, slash=None, skill=None, profile=None, staged=None):
+    def _run(self, j, args, prompt, native, folder, slash=None, skill=None, staged=None):
         proc = None
         out = Transcript(j.access)
         err = deque(maxlen=20)
@@ -719,6 +661,9 @@ class Desk:
         last_save = 0
         last_emit = 0
         initialized = False
+        user_id = self.store.turn_user(j.chat, j.mid)
+        last_probe = 0
+        last_event = time.monotonic()
         tracker = OutputTracker(folder, WIN and j.access != "plan")
         outputs = []
         blocks = staged.blocks if staged else ()
@@ -731,27 +676,55 @@ class Desk:
                 meta["skill"] = skill
             meta["access"] = j.access
             meta["modelSelection"] = j.model_selection
+            if goodnative:
+                meta["nativeSession"] = goodnative
             if outputs:
                 meta["outputs"] = outputs
             return meta
 
         def poll_deadline():
-            elapsed = 0
-            while not j.done.wait(3):
+            nonlocal last_event
+            while not j.done.wait(min(1, IDLE_SECONDS / 4)):
                 with j.cond:
-                    elapsed = 0 if j.pending else elapsed + 3
-                if elapsed >= 12 * 60:
+                    if j.pending:
+                        last_event = time.monotonic()
+                    expired = j.accepting and time.monotonic() - last_event >= IDLE_SECONDS
+                    if expired and not j.stop_reason:
+                        # Mark it while holding the same lock as the event clock.
+                        j.stop_reason = "timeout"
+                    else:
+                        expired = False
+                if expired:
                     j.stop("timeout")
                     return
+
+        def verify_native():
+            nonlocal goodnative
+            if not goodnative and slash != "context" and initialized and out.init_sid == native and user_id:
+                if confirmed_turn(folder, native, user_id):
+                    goodnative = native
+
+        def stderr_tail():
+            return clean("\n".join(list(err)[-5:]), 1600)
+
+        def details(note, code=None):
+            if out.error:
+                note += "\nCLI：" + out.error
+            if code is not None:
+                note += f"\nCLI 退出码：{code}"
+            if tail := stderr_tail():
+                note += "\nstderr：\n" + tail
+            return note
 
         def stderr_read():
             try:
                 for b in proc.stderr:
-                    err.append(b[:1600].decode("utf-8", "replace"))
+                    err.append(clean(b.decode("utf-8", "replace"), 1600))
             except (ValueError, OSError):
                 pass
 
         try:
+            j.publish(meta=run_metadata())
             # Explicit args, prompt over UTF-8 stdin; no shells, model SDKs or HTTP relays.
             child_env = cli_env()
             if tracker.can_write:
@@ -766,11 +739,13 @@ class Desk:
                 creationflags=HIDDEN,
                 start_new_session=not WIN,
             )
+            tree = ProcessTree(proc)
             with j.cond:
+                j.tree = tree
                 j.proc = proc
                 stopped = j.stop_reason
             if stopped:
-                kill_owned(proc)
+                tree.terminate()
             threading.Thread(target=poll_deadline, daemon=True).start()
             stderr_thread = threading.Thread(target=stderr_read, daemon=True)
             stderr_thread.start()
@@ -782,53 +757,61 @@ class Desk:
                     continue
                 if not isinstance(ev, dict):
                     continue
+                with j.cond:
+                    last_event = time.monotonic()
                 init = init_payload(ev)
                 if init is not None and not initialized:
-                    if not init or j.stop_reason:
-                        raise Problem("无法初始化 Claude Code 的原生工具授权通道。")
-                    if "current_permission_mode" in init and not confirmed_mode(j.access, init["current_permission_mode"]):
-                        raise Problem("Claude Code 未启用所选权限模式，未发送消息。请切换档位或检查 CLI 策略。")
-                    if skill and skill not in native_skill_entries(init, profile):
-                        raise Problem("CLI 未确认加载此 Skill，没有发送本轮消息。请刷新列表。")
+                    if j.stop_reason:
+                        break
                     with j.input_lock:
-                        proc.stdin.write(cli_stdin(prompt, True, blocks))
+                        proc.stdin.write(cli_stdin(prompt, True, blocks, user_id=user_id))
                         proc.stdin.flush()
                     initialized = True
                     continue
                 if ev.get("type") in ("control_request", "control_cancel_request"):
                     j.control(ev)
-                    continue
                 out.feed(ev)
-                if ev.get("type") == "system" and ev.get("subtype") == "init":
-                    if not confirmed_mode(j.access, out.permission_mode) or skill and skill not in out.invokable_names:
-                        raise Problem("CLI 未确认当前权限或 Skill，已停止本轮。没有自动重试。")
                 tracker.feed(ev)
+                t = time.monotonic()
+                if t - last_probe >= 1:
+                    verify_native()
+                    last_probe = t
                 if ev.get("type") == "result":
                     j.retire()
-                    j.close_input()
+                    try:
+                        j.close_input()
+                    except (OSError, ValueError):
+                        pass  # The result can race the CLI closing its end.
                     break
-                t = time.monotonic()
-                if (
-                    not slash and not out.error
-                    and t - last_emit >= 0.07
-                    and (out.text != j.text or out.model != j.model or run_metadata() != j.meta)
-                ):
-                    j.publish(text=out.text, model=out.model, meta=run_metadata())
+                live_text = "" if slash else out.text
+                urgent = ev.get("type") != "stream_event" or not j.text and bool(live_text)
+                if (urgent or t - last_emit >= 0.07) and (live_text != j.text or out.model != j.model or run_metadata() != j.meta):
+                    j.publish(text=live_text, model=out.model, meta=run_metadata())
                     last_emit = t
                     if t - last_save >= 1:
-                        self.store.save(j.chat, j.mid, j.text, "running", "", meta=run_metadata())
+                        self.store.save(j.chat, j.mid, j.text, "running", "", goodnative, meta=run_metadata())
                         last_save = t
-            code = proc.wait(timeout=8)
-            stderr_thread.join(1)
+            try:
+                code = proc.wait(timeout=RESULT_EXIT_GRACE)
+            except subprocess.TimeoutExpired:
+                if out.result is None and not j.stop_reason:
+                    raise
+                # A terminal stream frame is authoritative; a background task
+                # can still keep the process open. Do not classify our kill as CLI failure.
+                tree.terminate()
+                proc.wait(timeout=5)
+                code = None
+            stderr_thread.join(0.3)
             if out.error or code or out.result is None:
-                diagnostics = out.error + " " + "".join(err)
+                diagnostics = out.error + " " + stderr_tail()
                 if "--fork-session" in args and any(p in diagnostics.lower() for p in (
                     "no message found", "unknown option", "no conversation found", "session not found",
                 )):
-                    note = "Claude Code 无法载入这条分叉的原生位置。没有回退到其他会话，也没有自动重试。"
+                    note = "Claude Code 无法载入这条分叉的原生位置。没有回退到其他会话。"
                 else:
                     note = explain_error(diagnostics, code)
-            elif out.sid != native:
+                note = details(note, code)
+            elif out.sid != native or out.init_sid != native:
                 note = "CLI 返回的会话编号不匹配，未绑定续聊。请新建对话。"
             elif slash:
                 command_text, note = out.slash_result(slash)
@@ -836,26 +819,27 @@ class Desk:
                     # This is the same already-bound session. A synthetic
                     # command response is not an assistant checkpoint.
                     state = "done"
-            elif skill and not out.skill_succeeded(skill):
-                note = "Claude Code 未确认 Skill 的模型执行。本轮不会自动改为普通提问或重试。"
             elif not out.text.strip():
-                note = "CLI 未返回可显示的文字，没有自动重试。"
+                note = "CLI 未返回可显示的文字。"
             else:
                 state = "done"
                 note = ""
-                goodnative = native
                 outputs = tracker.finish(out.text) if tracker.can_write else []
                 if skill and out.forked_skill:
                     out.anchor = None  # Child output is not a main-session assistant checkpoint.
                     if j.access == "manual":
                         note = "此 Skill 由 CLI 子任务执行。子任务无法逐次弹窗审批，需授权的操作由 CLI 拒绝。"
-        except Problem as e:
-            note = str(e)
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-            note = "CLI 启动或输出异常。请重新检测连接后再试。"
+        except Exception as exc:
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            where = f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+            note = details(f"CLI 处理异常（{type(exc).__name__}，{where}）。", proc.poll() if proc else None)
         finally:
             j.retire()
-            kill_owned(proc)
+            if j.tree:
+                j.tree.terminate()
+                j.tree.close()
+            else:
+                kill_owned(proc)
             if proc:
                 try:
                     proc.wait(timeout=4)
@@ -866,29 +850,32 @@ class Desk:
                         s.close()
                     except (OSError, AttributeError):
                         pass
+            verify_native()
             if staged:
                 staged.close()
             with self.lock:
                 if j.stop_reason:
                     state = "stopped"
-                    goodnative = None
                     outputs = []
                     note = {
                         "user": "已停止。本轮可能只保存了部分回答。",
-                        "archive": "已停止并归档，不会自动重发。",
-                        "timeout": "已达到 12 分钟等待上限，未自动重试。",
-                        "exit": "工作台已退出，未自动重发。",
-                        "route": "CLI 连接已变化，停止本轮且未批准工具。",
+                        "archive": "已停止并归档。",
+                        "timeout": "CLI 连续 10 分钟没有输出事件，已停止。",
+                        "exit": "工作台已退出。",
                     }.get(j.stop_reason, "已停止。")
-                    if "--fork-session" in args:
-                        note += " 分叉尚未绑定，下一条消息仍以同一个原生位置为起点。"
+                    note = details(note, proc.poll() if proc and not out.result else None)
+                if slash != "context" and (state != "done" or not goodnative):
+                    if goodnative:
+                        note += "\n已保留原生上下文，下一条消息将接续本会话。"
+                    elif "--fork-session" in args:
+                        note += "\n未确认分叉已写入，下一条消息仍从同一个原生位置分叉。"
                     elif "--session-id" in args:
-                        note += " 尚未完成首轮，下一条消息会开启新的 CLI 上下文。"
-                if slash:
-                    txt = command_text if state == "done" else ""
-                else:
-                    txt = out.text if not out.error and (not skill or state == "done" or j.stop_reason) else ""
+                        note += "\n未确认本轮写入原生记录，下一条消息将开启新的 CLI 上下文。"
+                out.activity.finish()
+                txt = (command_text or out.text) if slash else out.text
                 try:
+                    if goodnative:
+                        self.store.mark_user_native(user_id, native)
                     self.store.save(j.chat, j.mid, txt, state, note, goodnative,
                                     out.anchor if goodnative else None, run_metadata())
                 finally:

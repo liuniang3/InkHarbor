@@ -26,7 +26,6 @@ export function NativeTerminal({ api, detail, health, changed }) {
   const base = `chats/${detail.id}/terminal`;
   const [state, S] = useState(null),
     [lease, L] = useState(null),
-    [consent, C] = useState(false),
     [pending, P] = useState(false),
     [note, N] = useState("");
   const host = useRef(null),
@@ -67,17 +66,12 @@ export function NativeTerminal({ api, detail, health, changed }) {
     };
   }, [base]);
   async function start() {
-    if (!consent || lock.current) return;
+    if (lock.current) return;
     lock.current = true;
     P(true);
     N("");
     try {
       const r = await api(base, "POST", {
-        confirmNative: true,
-        expectedRoute: health?.routeId,
-        ...(detail.needsRouteConfirmation
-          ? { confirmLegacyRoute: health?.routeId }
-          : {}),
         cols: 80,
         rows: 24,
       });
@@ -87,7 +81,6 @@ export function NativeTerminal({ api, detail, health, changed }) {
       }
       current.current = r.lease;
       L(r.lease);
-      C(false);
       S({ kind: "owned", status: "starting" });
       onChange.current();
     } catch (e) {
@@ -215,8 +208,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
   const kind = state?.kind || "loading";
   const ready =
     ["idle", "background"].includes(kind) &&
-    !detail.archived &&
-    health?.ready &&
+    health?.cli &&
     !detail.active &&
     !health?.busy &&
     !health?.terminalChat;
@@ -264,20 +256,11 @@ export function NativeTerminal({ api, detail, health, changed }) {
                 {kind === "background" ? "连接正在运行的后台" : "恢复同一个"}
                 会话。此处显示 CLI 自己的终端画面，不是消息日志。
               </p>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={consent}
-                  disabled={!ready || pending}
-                  onChange={(e) => C(e.target.checked)}
-                />
-                我确认使用当前连接（{health?.provider || "CLI"}
-                ），在原生终端中自行审批。图形输入将锁定；离开此面板会结束本窗口的终端，可能中断未完成的原生操作。
-              </label>
+              <p>使用当前 CLI 连接；图形输入将锁定。离开面板会结束此终端。</p>
               <button
                 type="button"
                 className="primary"
-                disabled={!ready || !consent || pending}
+                disabled={!ready || pending}
                 onClick={start}
               >
                 {pending

@@ -42,7 +42,7 @@ function completionAt(text, caret, intent) {
   return null;
 }
 
-export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, nativeReady, models, efforts, onChange, notify,
+export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, models, efforts, onChange, notify,
                                skillRows, skillStatus, skillNote, refreshSkills }) {
   const [focused, focus] = useState(false);
   const [dismissed, dismiss] = useState(null);
@@ -54,7 +54,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, n
   const ime = useRef(false);
   const commands = [
     ...nativeCommands.map(c => ({ ...c, kind: "native", acceptsArgs: c.name === "compact",
-      blocked: !c.available ? "需更新 Claude Code CLI" : !nativeReady ? "先完成一次 Claude Code 回复" : "" })),
+      blocked: "" })),
     shortcut("new", "在当前项目开始新对话，保留已有历史"),
     shortcut("model", "设置本草稿的模型", models),
     shortcut("effort", "设置本草稿的思考深度", efforts),

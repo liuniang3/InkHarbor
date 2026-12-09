@@ -72,3 +72,26 @@ def test_compact_ring_hover_focus_and_native_model_options(lab):
         btn(pg,'用量明细').click();expect(foot).to_contain_text('输入 34');assert foot.bounding_box()['height']==before
         pg.set_viewport_size({'width':390,'height':840});ring.click();expect(foot.get_by_role('group',name='上下文详情')).to_be_visible();assert pg.evaluate('document.documentElement.scrollWidth<=innerWidth')
         assert not errors;br.close()
+
+
+def test_control_reader_is_not_a_second_writer(tmp_path, monkeypatch):
+    import native_console
+    import native_models
+    from uuid import uuid4
+
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path))
+    monkeypatch.setattr(native_console, 'alive', lambda pid: True)
+    pid = 527512
+    sid = str(uuid4())
+    sessions = tmp_path / 'sessions'
+    sessions.mkdir()
+    (sessions / f'{pid}.json').write_text(json.dumps({'pid': pid, 'cwd': str(tmp_path),
+                                                     'sessionId': sid, 'kind': 'sdk'}))
+    assert native_console.native_status(sid, tmp_path)['kind'] == 'external'
+    with native_models._readers_lock:
+        native_models._readers.add(pid)
+    try:
+        assert native_console.native_status(sid, tmp_path) is None
+    finally:
+        with native_models._readers_lock:
+            native_models._readers.discard(pid)

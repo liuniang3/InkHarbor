@@ -54,7 +54,7 @@ export function sessionMetrics(messages, selection, savedSelection) {
     sums,
   };
 }
-export function Metrics({ detail, selection, selectedLabel, resolvedModel, route, canRead, readContext }) {
+export function Metrics({ detail, selection, selectedLabel, resolvedModel, canRead, readContext }) {
   const [panel, setPanel] = useState(""), [hover, setHover] = useState(false);
   const [reading, setReading] = useState(false), [sample, setSample] = useState(null), [error, setError] = useState("");
   const root = useRef(null), tooltip = useId();
@@ -69,14 +69,6 @@ export function Metrics({ detail, selection, selectedLabel, resolvedModel, route
     document.addEventListener("pointerdown", close); document.addEventListener("focusin", close); document.addEventListener("keydown", close);
     return () => {document.removeEventListener("pointerdown", close); document.removeEventListener("focusin", close); document.removeEventListener("keydown", close);};
   }, []);
-  // Older histories may not contain a window. Ask the same bound CLI session
-  // once, without a user message. Never auto-contact a route for an import.
-  const autoRead = useRef(false);
-  useEffect(() => {
-    if (canRead && !cap && !detail.needsRouteConfirmation && !autoRead.current) {
-      autoRead.current = true; refresh();
-    }
-  }, [canRead, cap, detail.needsRouteConfirmation]);
   async function refresh() {
     setReading(true); setError("");
     try { setSample(await readContext()); } catch (e) { setError(e.message); } finally { setReading(false); }
@@ -94,7 +86,7 @@ export function Metrics({ detail, selection, selectedLabel, resolvedModel, route
       <strong>上下文 · {text}</strong><div>{ctx?.contextModel || selectedLabel}</div>
       <div>已用 {fmt(used)} tokens · 上限 {cap > 0 ? fmt(cap) + " tokens" : "CLI 未报告"}</div>
       <small>{sample || ctx?.contextSource === "get_context_usage" ? "CLI 当前会话快照" : cap ? "CLI 最近主模型请求与结算记录" : "不按模型名称估算容量。"}</small>
-      {panel === "context" && <><button type="button" disabled={reading || !canRead} onClick={refresh}>{reading ? "读取中…" : detail.needsRouteConfirmation ? `确认使用 ${route} 并读取` : "从原生会话读取"}</button><small>只读，不发送消息；CLI 可能向当前供应商请求 token 计数。</small>{error && <div role="status">{error}</div>}</>}
+      {panel === "context" && <><button type="button" disabled={reading || !canRead} onClick={refresh}>{reading ? "读取中…" : "从原生会话读取"}</button><small>只读，不发送消息；CLI 可能向当前供应商请求 token 计数。</small>{error && <div role="status">{error}</div>}</>}
     </div>}
     {panel === "usage" && <div className="meterPopover" aria-label="用量明细面板"><strong>会话用量 · CLI 计量</strong>
       <div>{m.turns} 轮 · {fmt(m.steps)} 步 · 共 {fmt(m.total)} tokens</div><div>输入 {fmt(m.sums.input)} · 输出 {fmt(m.sums.output)}</div>

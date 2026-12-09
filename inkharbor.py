@@ -194,7 +194,6 @@ class Handler(BaseHTTPRequestHandler):
                 if m[3]=='close' and not data:
                     t.stop(); d._terminal_done(t);return self.reply(200,{'ok':True})
                 if m[3]=='input':
-                    if d.guard.check()['routeId']!=t.route: raise Problem('连接发生变化，已锁定终端输入。请关闭后重新确认。',409)
                     t.input(data);return self.reply(200,{'ok':True})
                 raise Problem('终端操作无效。')
             if p == "/api/projects" and method == "GET":
@@ -252,9 +251,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, d.store.reference(m[1], m[2]))
             m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID + "/outputs/" + UUID + "/(open|reveal)", p)
             if m and method == "POST":
-                if self.body():
-                    raise Problem("只接受已验证的输出文件编号，不接受自定义文件路径。")
-                d.open_output(*m.groups())
+                data = self.body()
+                if set(data) - {"confirm"}:
+                    raise Problem("输出文件请求无效。")
+                d.open_output(*m.groups(), confirm=data.get("confirm") is True)
                 return self.reply(200, {"ok": True})
             m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
             if m and method == "POST":

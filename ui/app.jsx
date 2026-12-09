@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
+import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowUp,
@@ -129,6 +129,37 @@ const samples = [
   },
 ];
 const NO_MATCHES = Object.freeze({});
+// Measure the actual editor, not the number of newlines (CJK and wrapped lines
+// both count). A width observer handles panel/sidebar changes without feedback
+// from the textarea's own height. No draft or composition state is mutated.
+function useComposerHeight(input, text, visible) {
+  const measure = useCallback(() => {
+    const el = input.current;
+    if (!el) return;
+    const scroll = el.scrollTop;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+    el.scrollTop = scroll;
+  }, [input]);
+  useLayoutEffect(measure, [measure, text, visible]);
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!el || !visible) return;
+    let width = el.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      if (width !== el.offsetWidth) { width = el.offsetWidth; measure(); }
+    });
+    observer.observe(el);
+    window.addEventListener("resize", measure);
+    el.addEventListener("compositionupdate", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+      el.removeEventListener("compositionupdate", measure);
+    };
+  }, [input, measure, visible]);
+}
+
 const EMPTY = { text: "", files: [], quotes: {}, model: "default", effort: "auto" };
 const effortNames = {
   auto: "自动",
@@ -336,7 +367,10 @@ function App() {
     [detail, D] = useState(null),
     [drafts, W] = useState(() => Object.fromEntries(Object.entries(readSession("inkharbor-drafts", {})).map(([key, row]) => [key, { ...row, files: [] }]))),
     [skillCatalogs, setSkillCatalogs] = useState({}),
-    [accessSelections, setAccessSelections] = useState({}),
+    [accessSelections, setAccessSelections] = useState(() => {
+      try { return JSON.parse(sessionStorage.getItem("inkharbor-permission-selections") || "{}"); } catch { return {}; }
+    }),
+    [fullConfirmed, setFullConfirmed] = useState(false),
     [fullRequest, setFullRequest] = useState(null),
     [approvalBatch, setApprovalBatch] = useState(null),
     [approvalBusy, setApprovalBusy] = useState(""),
@@ -379,7 +413,6 @@ function App() {
     busy = useRef(false),
     skillRequests = useRef(new Map()),
     approvalPosting = useRef(null),
-    pendingLegacySend = useRef(null),
     mounted = useRef(true);
   const thisProject = projects.find((p) => p.id === project) || (detail?.workspace?.id === project ? detail.workspace : null),
     projectName = thisProject?.name || "普通对话";
@@ -393,18 +426,17 @@ function App() {
   const [modelRows, setModelRows] = useState(null), [catalogRevision, refreshModels] = useState(0);
   const modelKey = JSON.stringify([project, health?.routeId, catalogRevision]);
   useEffect(() => {
-    if (!health?.ready) return;
+    if (!health?.cli) return;
     let live = true;
-    api("models", "POST", {project, expectedRoute: health.routeId})
+    api("models", "POST", {project})
       .then(r => { if (live) setModelRows({key:modelKey, rows:r.models}); })
       .catch(() => { if (live) setModelRows(null); });
     return () => { live = false; };
-  }, [modelKey, health?.ready]);
+  }, [modelKey, health?.cli]);
   const modelNames = React.useMemo(() => modelLabels(modelRows?.key === modelKey ? modelRows.rows : fallbackModels, draft.model), [modelRows, modelKey, draft.model]);
   const chosenAccess = accessSelections[dk];
-  // Never persist a permission escalation in drafts or across a browser reload.
-  const access = health?.permissionModes?.includes(chosenAccess?.mode) &&
-    chosenAccess.route === health?.routeId ? chosenAccess.mode : "manual";
+  const access = chosenAccess?.mode || "manual";
+  useEffect(() => { saveSession("inkharbor-permission-selections", accessSelections); }, [accessSelections]);
   const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
   const skillCatalogue = skillCatalogs[skillKey];
   const requestedApproval = approvalBatch?.items?.[0];
@@ -435,14 +467,14 @@ function App() {
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
-  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !otherBusy && !terminalBusy && !detail?.archived && !modal && !requestedApproval;
+  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !otherBusy && !terminalBusy && !modal && !requestedApproval;
   function fetchSkills(force = false) {
-    if (!health?.ready || !health.skillsAvailable || active || otherBusy) return Promise.resolve(null);
+    if (!health?.cli || !health.skillsAvailable) return Promise.resolve(null);
     if (skillRequests.current.has(skillKey)) return skillRequests.current.get(skillKey);
     if (!force && skillCatalogue?.status === "ready") return Promise.resolve(skillCatalogue);
     const key = skillKey;
     setSkillCatalogs(old => ({ ...old, [key]: { ...old[key], status: "loading" } }));
-    const result = api("skills/catalog", "POST", { project, expectedRoute: health.routeId }).then(data => {
+    const result = api("skills/catalog", "POST", { project }).then(data => {
       const state = { ...data, status: "ready" };
       if (mounted.current) setSkillCatalogs(old => ({ ...old, [key]: state }));
       return state;
@@ -453,17 +485,18 @@ function App() {
     skillRequests.current.set(key, result);
     return result;
   }
+  useComposerHeight(input, draft.text, true);
   const slash = useSlashMenu({
     text: draft.text, draftKey: dk, enabled: canEditSlash, input, onChange: updateText, notify,
-    nativeCommands: health?.slashCommands || [], nativeReady: detail?.nativeReady,
+    nativeCommands: health?.slashCommands || [],
     models: modelNames, efforts: Object.fromEntries(["auto", ...(health?.efforts || [])].map(key => [key, effortNames[key]])),
-    skillRows: skillCatalogue?.skills || [], skillStatus: !health?.ready || !health.skillsAvailable ? "unavailable" : skillCatalogue?.status,
-    skillNote: skillCatalogue?.note || (!health?.ready ? "CLI 连接未确认，暂无法读取 Skills。" : !health.skillsAvailable ? "当前 CLI 版本暂不支持读取 Skills。" : ""),
+    skillRows: skillCatalogue?.skills || [], skillStatus: !health?.cli || !health.skillsAvailable ? "unavailable" : skillCatalogue?.status,
+    skillNote: skillCatalogue?.note || (!health?.cli ? "未找到 CLI。" : !health.skillsAvailable ? "当前 CLI 版本暂不支持读取 Skills。" : ""),
     refreshSkills: () => fetchSkills(true),
   });
   useEffect(() => {
-    if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.ready && health.skillsAvailable) fetchSkills();
-  }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.ready, health?.skillsAvailable]);
+    if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.cli && health.skillsAvailable) fetchSkills();
+  }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.cli, health?.skillsAvailable]);
   const indentedSkill = !!slash.intent?.indented;
   const commandHint = indentedSkill
     ? `/${slash.intent.name} 前有空白。请选择「执行 Skill」或「按原文发送」。`
@@ -550,7 +583,7 @@ function App() {
         ]);
         if (!alive) return;
         PS(res.projects);
-        BE(prefs.defaultEffort);
+        BE(prefs.defaultEffort); setFullConfirmed(!!prefs.fullAccessConfirmed);
         setSidebar(layout); setListView(mode);
         const pref = prefs.lastProject || "",
           remembered = sessionStorage.getItem("inkharbor-project") ?? pref;
@@ -628,7 +661,7 @@ function App() {
                   messages: old.messages.map((m) =>
                     m.id !== r.message
                       ? m
-                      : { ...m, text: r.text, state: r.state, note: r.note, meta:{...m.meta,...r.meta} },
+                      : { ...m, text: r.text, state: r.state, note: r.note, meta:{...m.meta,...r.meta, awaitingApproval: !!r.approvals?.length} },
                   ),
                 },
           );
@@ -782,38 +815,44 @@ function App() {
     try {
       const source = await api(`chats/${ref.cid}/messages/${ref.mid}`);
       if (epoch !== navEpoch.current || busy.current || !mounted.current) return;
-      setPreview({ ...source, uri: ref.uri, key: dk, route: health?.routeId, routeName: health?.route }); M("quoteRef");
+      setPreview({ ...source, uri: ref.uri, key: dk, routeName: health?.route }); M("quoteRef");
     } catch (e) { if (epoch === navEpoch.current) notify(e.message); }
   }
   function acceptQuote(start, end) {
-    if (!health?.ready || !health.routeId || preview?.key !== dk || !refs.some(r => r.uri === preview?.uri)) { M(""); return; }
-    if (preview.route !== health.routeId) { M(""); notify("接收引用的 CLI 连接已变化，请重新预览。"); return; }
+    if (!health?.cli || preview?.key !== dk || !refs.some(r => r.uri === preview?.uri)) { M(""); return; }
     if (Object.keys(draft.quotes).length >= 4) { notify("每轮最多附上 4 段引用原文。"); return; }
-    patch({ quotes: { ...draft.quotes, [preview.uri]: { start, end, route: health.routeId } } });
+    patch({ quotes: { ...draft.quotes, [preview.uri]: { start, end } } });
     setPreview(null); M("");
   }
-  async function outputAction(chat, mid, file, action) {
-    try { await api(`chats/${chat}/messages/${mid}/outputs/${file.id}/${action}`, "POST", {}); }
-    catch (e) { notify(e.message); }
+  async function outputAction(chat, mid, file, action, confirm = false) {
+    try { await api(`chats/${chat}/messages/${mid}/outputs/${file.id}/${action}`, "POST", confirm ? { confirm: true } : {}); }
+    catch (e) {
+      if (e.status === 409 && action === "open" && !confirm) {
+        setTask({chat, mid, file}); M("openFile");
+      } else notify(e.message);
+    }
   }
   function outputContext(e, chat, mid, file) {
     setPopup(captureMenu(e, file.id, "output", "输出文件选项", [
+      ["打开文件", FileText, () => outputAction(chat, mid, file, "open")],
       ["在文件资源管理器中显示", FolderOpen, () => outputAction(chat, mid, file, "reveal")],
     ]));
   }
   function chooseAccess(mode) {
-    if (composerRestoring || busy.current || active || otherBusy || !health?.permissionModes?.includes(mode)) return;
-    if (mode === "bypassPermissions") {
-      if (!health?.ready) { M("setup"); return; }
-      setFullRequest({ key: dk, route: health.routeId }); M("fullAccess");
-    } else {
-      setAccessSelections(old => ({ ...old, [dk]: { mode, route: health?.routeId } }));
+    if (composerRestoring || busy.current || active || otherBusy) return;
+    if (mode === "bypassPermissions" && !fullConfirmed) {
+      setFullRequest({ key: dk }); M("fullAccess"); return;
     }
+    setAccessSelections(old => ({ ...old, [dk]: { mode } }));
   }
-  function confirmAccess() {
-    if (fullRequest?.key === dk && fullRequest.route === health?.routeId && health?.ready && !active && !otherBusy) {
-      setAccessSelections(old => ({ ...old, [dk]: { mode: "bypassPermissions", route: fullRequest.route } }));
-    } else notify("会话或 CLI 连接已变化，请重新确认权限。");
+  async function confirmAccess() {
+    if (fullRequest?.key === dk) {
+      try {
+        await api("preferences", "PATCH", { fullAccessConfirmed: true });
+        setFullConfirmed(true);
+        setAccessSelections(old => ({ ...old, [dk]: { mode: "bypassPermissions" } }));
+      } catch (e) { notify(e.message); }
+    }
     setFullRequest(null); M("");
   }
   async function respondApproval(decision, answers) {
@@ -830,8 +869,8 @@ function App() {
       approvalPosting.current = null; setApprovalBusy("");
     }
   }
-  async function send(confirmedRoute = null, slashDelivery = null) {
-    if (composerRestoring || busy.current || detail?.archived) return;
+  async function send(slashDelivery = null) {
+    if (composerRestoring || busy.current) return;
     if (terminalBusy) { notify("请先结束原生终端连接，草稿已保留。"); return; }
     if (active || otherBusy) { notify("当前仍有任务在运行，草稿已保留；完成或停止后再发送。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
@@ -844,66 +883,35 @@ function App() {
     }
     if (!indentedSkill && slashDelivery) return;
     const literal = slashDelivery === "literal";
-    let skill = null, nativeCommand = false;
+    let skill = null;
     if (slash.intent && !literal) {
-      const { name, args, multiline } = slash.intent;
-      let entry = slash.intent.entry;
+      const { name, args } = slash.intent;
+      const entry = slash.intent.entry;
       if (!name) { slash.show(); return; }
-      if (!entry && health?.ready && health.skillsAvailable) {
-        const text = draft.text, epoch = navEpoch.current;
-        busy.current = true; P(true);
-        try {
-          const found = await fetchSkills(skillCatalogue?.status === "ready");
-          if (epoch !== navEpoch.current || input.current?.value !== text) return;
-          const row = found?.skills?.find(c => c.name === name);
-          if (row) entry = { ...row, acceptsArgs: true, kind: "skill" };
-        } finally { busy.current = false; P(false); }
-      }
-      if (!entry) {
-        notify(indentedSkill ? "当前 Claude Code 未加载此 Skill。检查安装或刷新列表；也可选择「按原文发送」。" :
-          "此命令未适配或 Skill 未加载。若要按普通文本发送，请在 / 前加空格后选择按原文发送。");
-        return;
-      }
-      if (multiline && entry.kind !== "skill") { notify("此命令必须单独写在一行。若要发送字面文本，请在 / 前加空格。"); return; }
-      if (args && !entry.acceptsArgs && !entry.values) { notify(`/${name} 不接受参数，请单独运行。`); return; }
-      if (entry.kind === "local") {
+      if (entry?.kind === "local") {
         if (name === "help" || name === "skills" || name === "reload-skills") {
           if (name === "help") slash.showAll();
           else { fetchSkills(name === "reload-skills"); slash.showSkills(); }
           return;
         }
-        const value = args.toLowerCase();
+        const value = name === "model" && !Object.hasOwn(entry.values || {}, args.toLowerCase()) ? args : args.toLowerCase();
         if (entry.values) {
           if (!value) { slash.fill(`/${name} `, true); return; }
-          if (!Object.hasOwn(entry.values, value)) {
+          const validModel = name === "model" && /^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,179}(?:\[1[mM]\])?$/.test(value) && !/:\/\/|^(?:sk-|ghp_|github_pat_)/i.test(value);
+          if (!Object.hasOwn(entry.values, value) && !validModel) {
             notify(`/${name} 可选：${Object.keys(entry.values).join("、")}。`); return;
           }
           patch({ [name]: value });
-          notify(`已设置${name === "model" ? "模型" : "思考深度"}：${entry.values[value]}`);
+          notify(`已设置${name === "model" ? "模型" : "思考深度"}：${entry.values[value] || value}`);
         }
         slash.fill("");
         if (name === "new") newChatIn(thisProject?.listed === 0 ? null : project);
         return;
       }
-      if (entry.blocked) { notify(entry.blocked + "。"); return; }
-      skill = entry.kind === "skill" ? entry.name : null;
-      nativeCommand = entry.kind === "native";
-      if (draft.files.length || /inkharbor:\/\//i.test(draft.text) || Object.keys(draft.quotes).length) {
-        notify("原生命令请单独运行，不能附带材料、内部链接或引用原文。草稿已保留。"); return;
-      }
+      skill = entry?.kind === "skill" || indentedSkill ? name : null;
     }
-    if (!health?.ready) {
-      M("setup");
-      return;
-    }
-    if (detail?.needsRouteConfirmation && confirmedRoute !== health.routeId) {
-      pendingLegacySend.current = { key: dk, text: draft.text, route: health.routeId, delivery: slashDelivery };
-      M("legacyRoute"); return;
-    }
+    if (!health?.cli) { M("setup"); return; }
     const quotes = Object.entries(draft.quotes);
-    if (quotes.some(([, q]) => q.route !== health.routeId)) {
-      notify("接收引用的 CLI 连接已变化，请取消附文，再重新预览并确认。"); return;
-    }
     ++navEpoch.current;
     setAnchor(null); setJump(null); setTrail([]); setView("chat");
     busy.current = true;
@@ -915,13 +923,10 @@ function App() {
       model: draft.model,
       effort: draft.effort,
       access,
-      ...(access === "bypassPermissions" ? { confirmFullAccess: true } : {}),
       ...(skill ? { skill } : {}),
       project,
       files: draft.files.map(({ name, data }) => ({ name, data })),
-      ...(quotes.length ? { quotedReferences: quotes.map(([uri, q]) => ({ uri, start: q.start, end: q.end })), referenceRoute: quotes[0][1].route } : {}),
-      expectedRoute: health.routeId,
-      ...(detail?.needsRouteConfirmation ? {confirmLegacyRoute: confirmedRoute} : {}),
+      ...(quotes.length ? { quotedReferences: quotes.map(([uri, q]) => ({ uri, start: q.start, end: q.end })) } : {}),
     };
     try {
       if (!id) {
@@ -957,15 +962,6 @@ function App() {
       busy.current = false;
       P(false);
     }
-  }
-  function confirmLegacySend() {
-    const saved = pendingLegacySend.current;
-    pendingLegacySend.current = null;
-    M("");
-    if (!saved || saved.key !== dk || saved.text !== draft.text || saved.route !== health?.routeId) {
-      notify("草稿、会话或 CLI 连接已变化。请重新确认后发送。"); return;
-    }
-    send(saved.route, saved.delivery);
   }
   function jumpToActive() {
     const row = list.find((c) => c.id === health?.busy);
@@ -1373,7 +1369,8 @@ function App() {
               }}
             />
           )}
-          {detail?.archived ? <div className="dshArchiveNotice"><Archive size={16} /><span>此会话已归档 · 只读</span><button type="button" className="quiet" onClick={() => archiveChat(detail, false)}>恢复会话</button></div> :
+          {detail?.archived && <div className="dshArchiveNotice"><Archive size={16} /><span>已归档 · 发送消息时恢复</span><button type="button" className="quiet" onClick={() => archiveChat(detail, false)}>恢复会话</button></div>}
+          {detail?.nativeReady && (!detail.lastRoute || detail.lastRoute !== health?.routeId) && <div className="attachmentHint" role="note">当前连接与该会话上次记录不同（或无旧记录）；继续将由「{health?.route || "当前 Claude Code 配置"}」处理历史上下文。</div>}
           <div className="composewrap slashAnchor">
             {slash.menu}
             <div
@@ -1397,7 +1394,7 @@ function App() {
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
-                <small>墨港内部链接 · 打开不调用 Claude，默认不附上原文</small>
+                <small>发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文</small>
                 {refs.map(r => <div className="draftRef" key={r.uri}>
                   <span title={titles.get(r.cid)}><Link2 size={13}/> {r.mid ? `${++quoteNumber}. ` : "会话 · "}{titles.get(r.cid) || (r.mid ? "本机消息" : "本机会话")}</span>
                   <button type="button" disabled={posting} onClick={() => openRef(r)}>{r.mid ? "定位原文" : "打开会话"}</button>
@@ -1426,13 +1423,11 @@ function App() {
                 </div>
               )}
               {draft.files.length > 0 && <p className="attachmentHint" id="attachment-hint">
-                {indentedSkill ? "执行 Skill 前请移除材料；按原文发送时会附上材料。" :
-                  slash.intent ? "材料不会随命令发送；运行原生命令前请先移除材料。" :
-                  draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
+                {draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
               </p>}
               <textarea
                 ref={input}
-                rows={2}
+                rows={1}
                 maxLength={24000}
                 aria-label="消息"
                 {...slash.textarea}
@@ -1456,7 +1451,7 @@ function App() {
               {commandHint && <div className="attachmentHint slashHint" id="slash-command-hint">
                 <span>{commandHint}</span>
                 {indentedSkill && <button type="button" className="slashLiteral" disabled={!canEditSlash}
-                  onClick={() => send(null, "literal")}>按原文发送</button>}
+                  onClick={() => send("literal")}>按原文发送</button>}
               </div>}
               <div className="composetools">
                 <div className="toolsleft">
@@ -1550,7 +1545,7 @@ function App() {
                       !draft.text.trim()
                     }
                     className="send"
-                    onClick={() => send(null, indentedSkill ? "skill" : null)}
+                    onClick={() => send(indentedSkill ? "skill" : null)}
                     aria-label={indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                   >
                     {posting ? (
@@ -1564,7 +1559,7 @@ function App() {
               </div>
             </div>
             <div className="composerfoot compactFoot">
-              {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${detail.messages.length}:${!!active}:${modelNames[draft.model]}`} detail={detail} selection={draft.model} selectedLabel={modelNames[draft.model]} resolvedModel={modelRows?.key === modelKey ? modelRows.rows[draft.model] : null} route={health?.route} canRead={health?.ready && !active && !otherBusy && !terminalBusy && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model, expectedRoute:health.routeId, ...(detail.needsRouteConfirmation ? {confirmLegacyRoute:health.routeId} : {})})}/>}
+              {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${detail.messages.length}:${!!active}:${modelNames[draft.model]}`} detail={detail} selection={draft.model} selectedLabel={modelNames[draft.model]} resolvedModel={modelRows?.key === modelKey ? modelRows.rows[draft.model] : null} canRead={health?.cli && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model})}/>}
               <span>
                 <ShieldCheck size={12} />
                 {terminalBusy ? <span>原生终端已接管 · 图形输入已锁定</span> : otherBusy ? (
@@ -1572,7 +1567,7 @@ function App() {
                     另一个对话正在生成 · 查看
                   </button>
                 ) : (
-                  <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接">Claude Code · {health?.ready ? health.route : "连接待设置"}</button>
+                  <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接">Claude Code · {health?.cli ? health.route || "使用 CLI 配置" : "连接待设置"}</button>
                 )}
               </span>
               <span>
@@ -1582,9 +1577,9 @@ function App() {
                 <span className="composerKeys">Enter 发送 · Shift + Enter 换行</span>
               </span>
             </div>
-          </div>}
+          </div>
         </div>
-        {detailsMode && detail && <SessionDetails terminal={<NativeTerminal api={api} detail={detail} health={health} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>} key={cid} detail={detail} onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
+        {detailsMode && detail && <SessionDetails copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }} terminal={<NativeTerminal api={api} detail={detail} health={health} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>} key={cid} detail={detail} onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
           close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />}
         </div>
       </main>
@@ -1599,7 +1594,7 @@ function App() {
         open={target => openRef(target, anchor?.mid, () => M(""))}
         close={() => { ++navEpoch.current; M(""); }}
       />}
-      {modal === "quoteRef" && preview && <Modal title="预览引用原文" close={() => { setPreview(null); M(""); }}><QuotePreview key={preview.uri} source={preview} canAdd={!!health?.ready} routeName={preview.routeName} close={() => { setPreview(null); M(""); }} accept={acceptQuote}/></Modal>}
+      {modal === "quoteRef" && preview && <Modal title="预览引用原文" close={() => { setPreview(null); M(""); }}><QuotePreview key={preview.uri} source={preview} canAdd={!!health?.cli} routeName={preview.routeName} close={() => { setPreview(null); M(""); }} accept={acceptQuote}/></Modal>}
       {modal === "projects" && (
         <Modal
           title="项目文件夹"
@@ -1811,7 +1806,10 @@ function App() {
           </div>
         </Modal>
       )}
-      {modal === "legacyRoute" && <Modal title="用当前连接继续旧对话？" close={() => M("")}><p className="desc">旧版没有记录此对话的供应商。继续会让「{health?.route}」接收原对话上下文。不想分享原历史，可以取消后新建对话。</p><div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="primary" onClick={confirmLegacySend}>确认连接并发送</button></div></Modal>}
+      {modal === "openFile" && task && <Modal title="用 Windows 默认程序打开？" close={() => M("")}>
+        <p className="desc">{task.file.name}。此类文件可能运行程序或脚本，请仅打开你信任的文件。确认将记住此扩展名。</p>
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="primary" onClick={() => { M(""); outputAction(task.chat, task.mid, task.file, "open", true); }}>确认打开</button></div>
+      </Modal>}
       {modal === "confirmUpdate" && release && (
         <Modal title="安装并重启工作台？" close={() => { if (!updateBusy) M("setup"); }}>
           <p className="desc">从 v{health?.appVersion} 升级到 v{release.latest}。工作台会校验签名和文件，再替换本目录的程序。项目、已保存的对话和设置会保留；未发送草稿不会恢复。请先退出其他运行中的墨港实例。</p>
@@ -1894,7 +1892,7 @@ function App() {
       )}
       {modal === "fullAccess" && fullRequest && <Modal title="启用完全访问权限？" eyebrow="CLAUDE CODE 权限" close={() => { setFullRequest(null); M(""); }}>
         <p className="desc">完全访问使用 Claude Code 原生 bypassPermissions。模型可使用原生 CLI 提供的工具读取、修改或删除本机文件，以及运行命令，不再逐次询问一般工具权限。并不只限于「{projectName}」文件夹。</p>
-        <p className="desc">仅对当前页面的此会话生效；刷新页面或新建会话回到原生手动审批。不会提升 Windows 系统权限，Claude Code 自身策略仍适用。请只在你信任任务和目录时选择。</p>
+        <p className="desc">首次启用须确认，墨港会记住这项确认。新会话默认手动审批；此会话的选项在当前窗口刷新时保留，不会提升 Windows 系统权限。</p>
         <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
       </Modal>}
       {requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>

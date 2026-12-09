@@ -21,31 +21,19 @@ def uri(c, m):
 def source(tmp_path):
     db = Store(tmp_path / "history.sqlite3")
     cid = db.create()
+    db.rename(cid, "合成来源标题")
     mid, _, _ = db.begin(cid, "neighboring private text", [], "default")
     db.save(cid, mid, "🌿\r\n唯一允许的引文\r后段", "done", "")
     yield db, cid, mid, uri(cid, mid)
     db.db.close()
 
 
-def test_no_implicit_resolution_or_native_address(source):
-    _, _, _, link = source
-
-    class NoReads:
-        def reference(self, *args):
-            pytest.fail("bare reference resolved")
-
-    text, attachments, prompt, _ = user_turn(
-        {
-            "text": f"参见（{link}）。[副本]({link})",
-            "files": [{"name": "a.txt", "text": link}],
-        }
-    )
-    sent, receipts = prepare_references(NoReads(), text, prompt, {}, "route-a")
-    assert (
-        link not in sent
-        and sent.count("〔本机引用 1，未附原文〕") == 2
-        and not receipts
-    )
+def test_reference_preserves_link_and_adds_address_without_original_body(source):
+    db, cid, _, link = source
+    text, attachments, prompt, _ = user_turn({"text": f"参见（{link}）。[副本]({link})", "files": [{"name": "a.txt", "text": link}]})
+    sent, receipts, additions = prepare_references(db, text, prompt, {})
+    assert sent.count(link) == 2 and not receipts and additions == [sent.split("（", 1)[1].split("）。", 1)[0]]
+    assert cid in additions[0] and "唯一允许" not in sent
     # An explicitly selected file remains byte-for-byte content, not part of
     # composer-link processing; its literal text still cannot resolve a chat.
     assert attachments[0].data == link.encode('utf-8')
@@ -69,9 +57,9 @@ def test_only_selected_normalized_unicode_and_no_recursive_lookup(source):
     assert set(row) == {"id", "title", "role", "text"} and row["text"][1] == "\n"
     item = {"uri": link, "start": 2, "end": row["text"].index(" NEVER")}
     data = {"quotedReferences": [item], "referenceRoute": "A"}
-    sent, rec = prepare_references(db, link, link, data, "A")
-    assert rec == [item] and "唯一允许的引文 〔本机消息链接〕" in sent
-    for x in ("🌿", "NEVER_", "neighboring", link, nested):
+    sent, rec, additions = prepare_references(db, link, link, data)
+    assert rec == [item] and f"唯一允许的引文 {nested}" in sent
+    for x in ("🌿", "NEVER_", "neighboring private text"):
         assert x not in sent
     b = db.create()
     db.begin(b, link, [], "default", quotes=rec)
@@ -84,15 +72,13 @@ def test_only_selected_normalized_unicode_and_no_recursive_lookup(source):
     assert db.reference(c, m)["title"] == "renamed"
     db.remove(c)
     with pytest.raises(Problem) as e:
-        prepare_references(db, link, link, data, "A")
+        prepare_references(db, link, link, data)
     assert e.value.status == 404
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        "missing-consent",
-        "changed-route",
         "wrong-owner",
         "wrong-message",
         "duplicate",
@@ -113,11 +99,7 @@ def test_bad_reference_refused(source, case):
     item = {"uri": link, "start": 0, "end": 1}
     data = {"quotedReferences": [item], "referenceRoute": "A"}
     text = link
-    if case == "missing-consent":
-        del data["referenceRoute"]
-    elif case == "changed-route":
-        data["referenceRoute"] = "B"
-    elif case == "wrong-owner":
+    if case == "wrong-owner":
         item["uri"] = text = uri(db.create(), m)
     elif case == "wrong-message":
         item["uri"] = text = uri(c, str(uuid.uuid4()))
@@ -144,7 +126,7 @@ def test_bad_reference_refused(source, case):
     elif case == "unfinished":
         db.save(c, m, "still writing", "running", "")
     with pytest.raises(Problem):
-        prepare_references(db, text, text, data, "A")
+        prepare_references(db, text, text, data)
 
 
 def test_old_message_ids_survive_schema_migration(tmp_path):
@@ -198,9 +180,6 @@ def test_authenticated_preview_and_failed_submit_no_cli(tmp_path):
             "quotedReferences": [{"uri": link, "start": 0, "end": 2}],
             "referenceRoute": "obsolete",
         }
-        with pytest.raises(HTTPError) as e:
-            lab.api(f"chats/{b}/turn", "POST", payload)
-        assert e.value.code == 409
         lab.api("chats/" + c, "DELETE", {})
         payload["referenceRoute"] = lab.api("health")["routeId"]
         with pytest.raises(HTTPError) as e:
