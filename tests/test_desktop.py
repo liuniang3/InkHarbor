@@ -93,6 +93,29 @@ def control(app, kind, name, seconds=10):
     return el.wait("exists visible", timeout=seconds)
 
 
+def send_desktop_text(app, text):
+    import win32gui
+    from pywinauto import Desktop as UI
+
+    # A UIA element can report focus in a WebView whose Win32 window is not
+    # in front. Real SendInput goes to the foreground window instead.
+    hwnd = app.handle
+    UI(backend="win32").window(handle=hwnd).set_focus()
+    until(lambda: win32gui.GetForegroundWindow() == hwnd)
+    box = app.child_window(title="消息", control_type="Edit").wait(
+        "exists visible enabled", timeout=10
+    )
+    box.set_focus()
+    until(box.has_keyboard_focus)
+    # Native keystrokes reach the DOM; UIA SetValue may not. Check the exact
+    # draft before activating Send, which can be enabled by an older draft.
+    box.type_keys("^a{BACKSPACE}" + text, with_spaces=True, turn_off_numlock=False)
+    until(lambda: box.get_value() == text)
+    app.child_window(title="发送", control_type="Button").wait(
+        "exists visible enabled", timeout=10
+    ).invoke()
+
+
 def tray_labels(w):
     import win32gui as g, win32con as c, win32process
 
@@ -229,17 +252,15 @@ def test_desktop_window_shell_and_real_session(desktop, tmp_path):
     assert lab.second("project") == 0
     control(app, "Button", "关闭弹窗").invoke()
     assert lab.second("new") == 0
-    box = control(app, "Edit", "消息")
-    until(box.has_keyboard_focus)
-    # UIA ValuePattern does not dispatch DOM input events on every runtime: use real keystrokes.
-    box.type_keys("^aPINE-27", with_spaces=True)
-    app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
+    send_desktop_text(app, "PINE-27")
     control(app, "Text", "收到。这里是本机验收回复，不消耗线上额度。", 30)
+    cid = lab.api("chats")["chats"][0]["id"]
+    assert lab.api(f"chats/{cid}")["messages"][0]["text"] == "PINE-27"
     until(lambda: not lab.api("health")["busy"])
     app.child_window(title="停止", control_type="Button").wait_not(
         "visible", timeout=10
     )
-    control(app, "Edit", "消息").type_keys("RECALL_MARKER{ENTER}", with_spaces=True)
+    send_desktop_text(app, "RECALL_MARKER")
     control(app, "Text", "记得：PINE-27。", 30)
     assert lab.mock.calls[-1]["prior_marker"]
     with pytest.raises(HTTPError) as err:

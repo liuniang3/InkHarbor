@@ -6,6 +6,7 @@ import re
 import subprocess
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 import pytest
@@ -119,6 +120,30 @@ def test_quota_per_user_windows_allowlist():
         out[0]["windows"][1]["used"] is None and out[0]["windows"][1]["resetAt"] is None
     )
     assert NoRedirect().redirect_request(None, None, None, None, None, None) is None
+
+
+def test_quota_weekly_reset_is_independent_of_package_expiration():
+    reset = datetime(2026, 12, 13, 16, 30, tzinfo=timezone.utc).timestamp()
+    expiry = datetime(2026, 12, 20, 4, 15, 16, tzinfo=timezone.utc).timestamp()
+    p = {
+        **fake_plans()[0],
+        "weekly_window_start": "2026-12-06T18:30:00+02:00",
+        "expires_at": "2026-12-20T05:15:16+01:00",
+    }
+    now = reset - 3600
+
+    def weekly(plan):
+        return next(w for w in plan["windows"] if w["scope"] == "weekly")
+
+    active = plans([p], now)[0]
+    assert weekly(active)["resetAt"] == int(reset * 1000)
+    assert active["expiresAt"] == int(expiry * 1000)
+    assert weekly(plans([p], reset)[0])["resetAt"] is None
+    ends_first = {**p, "expires_at": "2026-12-13T16:30:00Z"}
+    last_window = plans([ends_first], now)[0]
+    assert weekly(last_window)["resetAt"] is None
+    assert last_window["expiresAt"] == int(reset * 1000)
+    assert plans([ends_first], reset) == []
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows account encryption")

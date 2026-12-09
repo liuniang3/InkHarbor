@@ -24,7 +24,27 @@
 @media(max-height: 550px) { .inkPrimary { display: flex; flex-wrap: wrap; padding-bottom: 4px; gap: 1px; } .dshShell .inkPrimary .inkNavItem { width: auto; font-size: 12px; padding: 0 5px; } .inkSidebar .sidefoot > div { display:none; } }
 @media(min-width: 721px) { .dshRail .inkSidebar { display:none; } }
 @media(min-width:721px){.dshShell.dshRail .dshSideToggle{display:none}}
-.dshShell .inkSidebar .quotaCard{flex:none;display:grid;gap:2px;text-align:left;border:1px solid var(--line);border-radius:8px;margin:4px 0;padding:6px 9px;color:var(--ink);width:100%;font-size:12px}.quotaTitle,.quotaPlan>div{display:flex;align-items:center;justify-content:space-between;gap:7px}.quotaTitle{font-weight:600}.quotaCard small,.quotaPlans small{color:var(--muted);font-size:11px}.quotaPlan{max-width:100%;min-width:0}.quotaPlan strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--muted)}.quotaPlan meter{min-width:20px;flex:1;max-width:136px;height:8px;accent-color:var(--green)}.quotaPlan>div{font-size:11px}.quotaHelp,.quotaPlans{font-size:12px;margin:10px 0}.quotaHelp summary{cursor:pointer}.quotaPlans{max-height:150px;overflow:auto}.quotaPlans>div,.quotaPlans>small{margin:5px 0;display:block}.nativeConsole{display:flex;flex-direction:column;flex:1;min-height:0;gap:8px;padding:10px}.nativeIntro{font-size:13px;line-height:1.6}.nativeIntro label{display:block}.nativeIntro input{width:auto}.nativeIntro button{margin-top:10px}.nativeStatus{display:flex;align-items:center;gap:7px;font-size:12px}.nativeStatus i{width:7px;height:7px;border-radius:50%;background:var(--green)}.nativeScreen{background:#171b20;border-radius:5px;min-width:0;min-height:130px;flex:1;padding:5px;overflow:hidden}.nativeScreen .xterm{height:100%}.dshDetails.dshTerminalPanel{flex-basis:min(46%,750px)}
+.quotaArea { flex: none; position: relative; min-width: 0; width: 100%; margin: 4px 0; }
+.dshShell .inkSidebar .quotaCard { display: grid; gap: 2px; width: 100%; padding: 6px 9px; text-align: left; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font-size: 12px; }
+.quotaTitle,.quotaWindow { display: flex; align-items: center; justify-content: space-between; gap: 7px; }
+.quotaTitle { font-weight: 600; }
+.quotaCard small,.quotaPlans small,.quotaPreview small { color: var(--muted); font-size: 11px; }
+.quotaPlan { display: block; min-width: 0; }
+.quotaPlan strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.quotaPlans .quotaPlan strong { white-space: normal; overflow-wrap: anywhere; font-size: 12px; color: var(--ink); }
+.quotaPlan meter { min-width: 20px; flex: 1; max-width: 136px; height: 8px; accent-color: var(--green); }
+.quotaWindow { font-size: 11px; }
+.quotaHelp,.quotaPlans { font-size: 12px; margin: 10px 0; }
+.quotaHelp summary { cursor: pointer; }
+.quotaPlans > div,.quotaPlans > small { margin: 5px 0; display: block; }
+.quotaPlans .quotaPlan,.quotaPreviewPlan + .quotaPreviewPlan { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.quotaTimes { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 4px 10px; margin: 6px 0 2px; font-size: 12px; line-height: 1.5; text-align: left; }
+.quotaTimes dt { color: var(--muted); font-size: 11px; }
+.quotaTimes dd { margin: 0; overflow-wrap: anywhere; }
+.quotaTimes time { font-variant-numeric: tabular-nums; }
+.quotaPreview { position: absolute; z-index: 30; bottom: 100%; left: 0; width: 348px; max-width: calc(100vw - 24px); max-height: min(380px, calc(100dvh - 200px)); overflow: auto; padding: 10px 12px; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 18px #0002; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.quotaPreview > small { display: block; margin-bottom: 5px; }
+.nativeConsole{display:flex;flex-direction:column;flex:1;min-height:0;gap:8px;padding:10px}.nativeIntro{font-size:13px;line-height:1.6}.nativeIntro label{display:block}.nativeIntro input{width:auto}.nativeIntro button{margin-top:10px}.nativeStatus{display:flex;align-items:center;gap:7px;font-size:12px}.nativeStatus i{width:7px;height:7px;border-radius:50%;background:var(--green)}.nativeScreen{background:#171b20;border-radius:5px;min-width:0;min-height:130px;flex:1;padding:5px;overflow:hidden}.nativeScreen .xterm{height:100%}.dshDetails.dshTerminalPanel{flex-basis:min(46%,750px)}
 
 /* One status row; both detail panels overlay the conversation instead of reflowing the composer. */
 .dshShell .compactFoot { position:relative; display:flex; gap:8px; flex-wrap:nowrap; min-width:0; align-items:center; margin:2px 2px 0; padding:0; min-height:22px; }

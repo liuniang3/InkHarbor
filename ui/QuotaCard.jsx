@@ -1,48 +1,108 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 const labels = { daily: "日", weekly: "周", monthly: "月" };
 const fmt = (n) =>
   Number.isFinite(n)
     ? new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 }).format(n)
     : "—";
-function Windows({ plan, compact = false }) {
+const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+  timeZoneName: "longOffset",
+});
+function validDate(value) {
+  const date = Number.isFinite(value) ? new Date(value) : null;
+  return date && Number.isFinite(date.getTime()) ? date : null;
+}
+function formatDate(date) {
+  const { year, month, day, hour, minute, second, timeZoneName } =
+    Object.fromEntries(dateFormat.formatToParts(date).map(({ type, value }) => [type, value]));
+  return `${year}-${month}-${day} ${hour}:${minute}:${second} ${timeZoneName}`;
+}
+function QuotaTime({ value, empty }) {
+  const date = validDate(value);
+  return date ? <time dateTime={date.toISOString()}>{formatDate(date)}</time> : empty;
+}
+function PlanTimes({ plan }) {
+  const weekly = plan.windows.find((w) => w.scope === "weekly");
   return (
-    <div className="quotaPlan">
+    <dl className="quotaTimes">
+      <dt>周额度下次刷新</dt>
+      <dd>
+        <QuotaTime
+          value={weekly?.resetAt}
+          empty={weekly ? "未报告有效刷新时间" : "该套餐未设置周额度"}
+        />
+      </dd>
+      <dt>套餐到期时间</dt>
+      <dd>
+        <QuotaTime value={plan.expiresAt} empty="未报告到期时间" />
+      </dd>
+    </dl>
+  );
+}
+function QuotaPlan({ plan, compact = false }) {
+  const Plan = compact ? "span" : "div";
+  return (
+    <Plan className="quotaPlan">
       <strong>{plan.name}</strong>
       {!plan.windows.length && <small>未报告周期额度</small>}
-      {plan.windows.map((w) => (
-        <div
-          key={w.scope}
-          title={
-            w.resetAt
-              ? `预计重置：${new Date(w.resetAt).toLocaleString()}`
-              : "未报告下次重置时间"
-          }
-        >
-          <span>{labels[w.scope]}额度</span>
-          <meter
-            aria-label={`${plan.name}${labels[w.scope]}额度已用`}
-            min="0"
-            max={w.limit}
-            value={w.used ?? 0}
-            hidden={w.used == null}
-          />
-          <small>
-            {compact
-              ? w.used == null
-                ? "—"
-                : `${fmt((100 * w.used) / w.limit)}%`
-              : `已用 $${fmt(w.used)} / $${fmt(w.limit)}`}
-          </small>
-        </div>
-      ))}
-    </div>
+      {plan.windows.map((w) => {
+        const reset = !compact && w.scope !== "weekly" ? validDate(w.resetAt) : null;
+        return (
+          <span
+            className="quotaWindow"
+            key={w.scope}
+            title={compact || w.scope === "weekly" ? undefined
+              : reset ? `预计重置：${formatDate(reset)}` : "未报告下次重置时间"}
+          >
+            <span>{labels[w.scope]}额度</span>
+            <meter
+              aria-label={`${plan.name}${labels[w.scope]}额度已用`}
+              min="0"
+              max={w.limit}
+              value={w.used ?? 0}
+              hidden={w.used == null}
+            />
+            <small>
+              {compact
+                ? w.used == null
+                  ? "—"
+                  : `${fmt((100 * w.used) / w.limit)}%`
+                : `已用 $${fmt(w.used)} / $${fmt(w.limit)}`}
+            </small>
+          </span>
+        );
+      })}
+      {!compact && <PlanTimes plan={plan} />}
+    </Plan>
   );
 }
 export function QuotaCard({ api, Modal }) {
   const [v, V] = useState(null),
     [open, O] = useState(false),
     [busy, B] = useState(false),
-    [err, E] = useState("");
+    [err, E] = useState(""),
+    [hovered, setHovered] = useState(false),
+    [focused, setFocused] = useState(false),
+    [dismissed, setDismissed] = useState(false);
+  const tooltip = useId();
+  const showPreview = (hovered || focused) && !dismissed && !open && v?.bound && v.plans?.length > 0;
+  useEffect(() => {
+    if (!showPreview) return;
+    function escape(e) {
+      if (e.key === "Escape" && !e.defaultPrevented && !e.target.closest?.("dialog[open]")) {
+        e.preventDefault();
+        setDismissed(true);
+      }
+    }
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [showPreview]);
   const a = useRef(),
     b = useRef(),
     version = useRef(0);
@@ -84,34 +144,66 @@ export function QuotaCard({ api, Modal }) {
   }
   return (
     <>
-      <button
-        type="button"
-        className="quotaCard"
-        aria-label="PingCodes Claude 额度"
-        onClick={() => {
-          E("");
-          O(true);
+      <div
+        className="quotaArea"
+        onPointerEnter={(e) => {
+          if (e.pointerType !== "touch") {
+            setHovered(true);
+            setDismissed(false);
+          }
         }}
+        onPointerLeave={() => setHovered(false)}
       >
-        <span className="quotaTitle">
-          PingCodes · Claude{" "}
-          <small>
-            {v?.note ? "上次数据" : v?.bound ? "已绑定" : "绑定额度 ›"}
-          </small>
-        </span>
-        {v?.bound && (
-          <>
-            {v.plans?.length ? (
-              <Windows compact plan={v.plans[0]} />
-            ) : (
-              <small>{v.note || "没有生效中的 Claude 订阅"}</small>
-            )}
-            {v.plans?.length > 1 && (
-              <small>另有 {v.plans.length - 1} 个套餐 ›</small>
-            )}
-          </>
+        <button
+          type="button"
+          className="quotaCard"
+          aria-label="PingCodes Claude 额度"
+          aria-haspopup="dialog"
+          aria-describedby={showPreview ? tooltip : undefined}
+          onFocus={(e) => {
+            if (e.currentTarget.matches(":focus-visible")) {
+              setFocused(true);
+              setDismissed(false);
+            }
+          }}
+          onBlur={() => setFocused(false)}
+          onClick={() => {
+            E("");
+            setDismissed(true);
+            O(true);
+          }}
+        >
+          <span className="quotaTitle">
+            PingCodes · Claude{" "}
+            <small>
+              {v?.note ? "上次数据" : v?.bound ? "已绑定" : "绑定额度 ›"}
+            </small>
+          </span>
+          {v?.bound && (
+            <>
+              {v.plans?.length ? (
+                <QuotaPlan compact plan={v.plans[0]} />
+              ) : (
+                <small>{v.note || "没有生效中的 Claude 订阅"}</small>
+              )}
+              {v.plans?.length > 1 && (
+                <small>另有 {v.plans.length - 1} 个套餐 ›</small>
+              )}
+            </>
+          )}
+        </button>
+        {showPreview && (
+          <div id={tooltip} className="quotaPreview" role="tooltip" tabIndex={-1}>
+            {v.note && <small>上次数据 · {v.note}</small>}
+            {v.plans.map((p, i) => (
+              <div className="quotaPreviewPlan" key={i}>
+                <strong>{p.name}</strong>
+                <PlanTimes plan={p} />
+              </div>
+            ))}
+          </div>
         )}
-      </button>
+      </div>
       {open && (
         <Modal
           title="PingCodes Claude 额度"
@@ -139,14 +231,11 @@ export function QuotaCard({ api, Modal }) {
           </details>
           {v?.bound && (
             <div className="quotaPlans">
-              {v.plans.map((p, i) => (
-                <Windows key={i} plan={p} />
-              ))}
-              {!v.plans.length && !v.note && "没有生效中的 Claude 套餐"}
               <small>
-                {v.at
-                  ? `上次成功：${new Date(v.at).toLocaleString()}`
-                  : "尚未刷新"}
+                {v.note && "上次数据 · "}
+                {v.at ? (
+                  <>上次成功：<QuotaTime value={v.at} empty="未知" /></>
+                ) : "尚未刷新"}
               </small>
               <div>
                 <button
@@ -164,6 +253,10 @@ export function QuotaCard({ api, Modal }) {
                   解除绑定
                 </button>
               </div>
+              {v.plans.map((p, i) => (
+                <QuotaPlan key={i} plan={p} />
+              ))}
+              {!v.plans.length && !v.note && "没有生效中的 Claude 套餐"}
             </div>
           )}
           <form

@@ -1,9 +1,13 @@
 """Real frontend and CLI; no remote account or model in these tests."""
 
 import json
+import re
+from datetime import datetime
+
 from playwright.sync_api import sync_playwright, expect
 from test_dsh_sessions import lab, new, run
-from test_dsh_browser import browser, window, btn, item
+from test_dsh_browser import browser, window, btn, item, emit
+from quota import plans
 
 
 def test_meter_sidebar_quota_and_terminal_panel(lab):
@@ -31,6 +35,8 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         btn(meter, "用量明细").click()
         q = btn(pg, "PingCodes Claude 额度")
         assert q.bounding_box()["y"] < btn(pg, "连接与设置").bounding_box()["y"]
+        q.hover()
+        expect(pg.locator(".quotaPreview")).to_have_count(0)
         q.click()
         dlg = pg.get_by_role("dialog", name="PingCodes Claude 额度")
         expect(dlg.get_by_text("打开官方订阅页，获取自己的凭证 ↗")).to_be_visible()
@@ -68,4 +74,131 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         )
         assert not lab.api("health")["terminalChat"]
         assert not errors
+        br.close()
+
+
+def test_quota_timing_details_and_hover(lab):
+    now = datetime.fromisoformat("2026-12-09T08:00:00Z").timestamp()
+    base = {
+        "status": "active",
+        "starts_at": "2026-12-01T00:00:00Z",
+        "group": {
+            "name": "测试套餐 A",
+            "platform": "anthropic",
+            "daily_limit_usd": 10,
+            "weekly_limit_usd": 50,
+            "monthly_limit_usd": 200,
+        },
+        "expires_at": "2026-12-20T04:15:16Z",
+        "daily_usage_usd": 2,
+        "daily_window_start": "2026-12-09T01:30:00Z",
+        "weekly_usage_usd": 15,
+        "weekly_window_start": "2026-12-06T16:30:00Z",
+        "monthly_usage_usd": 25,
+    }
+    data = {
+        "bound": True,
+        "note": "",
+        "at": int(now * 1000),
+        "plans": plans([
+            base,
+            {**base, "group": {**base["group"], "name": "测试套餐 B"},
+             "weekly_window_start": None, "expires_at": "2026-12-29T07:20:30Z"},
+            {**base, "group": {**base["group"], "name": "测试套餐 C", "weekly_limit_usd": None},
+             "expires_at": "2027-01-10T00:00:00Z"},
+        ], now),
+    }
+    calls, errors = [], []
+    week = "2026-12-14 00:30:00 GMT+08:00"
+    ends = ["2026-12-20 12:15:16 GMT+08:00", "2026-12-29 15:20:30 GMT+08:00",
+            "2027-01-10 08:00:00 GMT+08:00"]
+
+    def status(route):
+        calls.append(route.request.method)
+        route.fulfill(json=data)
+
+    def check_times(rows):
+        expect(rows).to_have_count(3)
+        for i, (name, reset, end) in enumerate(zip(
+            ("测试套餐 A", "测试套餐 B", "测试套餐 C"),
+            (week, "未报告有效刷新时间", "该套餐未设置周额度"), ends,
+        )):
+            row = rows.nth(i)
+            expect(row.locator("strong")).to_have_text(name)
+            expect(row.locator(".quotaTimes dt")).to_have_text(["周额度下次刷新", "套餐到期时间"])
+            expect(row.locator(".quotaTimes dd")).to_have_text([reset, end])
+        first = rows.first.locator(".quotaTimes time")
+        expect(first.nth(0)).to_have_attribute("datetime", "2026-12-13T16:30:00.000Z")
+        expect(first.nth(1)).to_have_attribute("datetime", "2026-12-20T04:15:16.000Z")
+
+    with sync_playwright() as pw:
+        br = browser(pw)
+        ctx = br.new_context(locale="zh-CN", timezone_id="Asia/Shanghai",
+                             viewport={"width": 1440, "height": 880}, reduced_motion="reduce")
+        ctx.route("**/api/quota", status)
+        ctx.route("**/api/quota/refresh", lambda route: route.fulfill(
+            json={**data, "note": "额度服务暂时不可用。"}))
+        pg = ctx.new_page()
+        pg.set_default_timeout(7000)
+        pg.on("pageerror", lambda e: errors.append(str(e)))
+        pg.goto(lab.origin + "/#key=" + lab.key)
+        q = btn(pg, "PingCodes Claude 额度")
+        preview = pg.get_by_role("tooltip").and_(pg.locator(".quotaPreview"))
+        settings = btn(pg, "连接与设置")
+        expect(q).to_contain_text("测试套餐 A")
+        expect(q).to_contain_text("另有 2 个套餐")
+        expect(q.locator("[title]")).to_have_count(0)
+        expect(preview).to_have_count(0)
+        before = q.bounding_box()
+        q.get_by_text("周额度", exact=True).hover()
+        expect(preview).to_be_visible()
+        check_times(preview.locator(".quotaPreviewPlan"))
+        expect(preview.get_by_text(ends[-1], exact=True)).to_be_in_viewport(ratio=1)
+        assert q.bounding_box() == before
+        emit(pg, "quota-timing-desktop-hover.png")
+        # Must stay open when the mouse moves from the compact card to the preview.
+        preview.hover()
+        expect(preview).to_be_visible()
+        pg.keyboard.press("Escape")
+        expect(preview).to_have_count(0)
+        assert calls == ["GET"]
+        pg.mouse.move(1000, 100)
+        settings.focus()
+        pg.keyboard.press("Shift+Tab")
+        expect(q).to_be_focused()
+        expect(preview).to_be_visible()
+        expect(q).to_have_accessible_description(re.compile("周额度下次刷新.*套餐到期时间"))
+        pg.keyboard.press("Escape")
+        expect(preview).to_have_count(0)
+        expect(q).to_be_focused()
+        pg.keyboard.press("Enter")
+        dlg = pg.get_by_role("dialog", name="PingCodes Claude 额度")
+        expect(dlg).to_be_visible()
+        expect(preview).to_have_count(0)
+        check_times(dlg.locator(".quotaPlan"))
+        expect(dlg.get_by_text(week, exact=True)).to_be_in_viewport(ratio=1)
+        expect(dlg.get_by_text(ends[-1], exact=True)).to_be_in_viewport(ratio=1)
+        emit(pg, "quota-timing-desktop-details.png")
+        btn(dlg, "刷新额度").click()
+        expect(dlg.get_by_text("上次数据", exact=False)).to_be_visible()
+        btn(dlg, "关闭弹窗").click()
+        pg.set_viewport_size({"width": 360, "height": 410})
+        btn(pg, "打开侧栏").click()
+        q.hover()
+        expect(preview.get_by_text("上次数据 · 额度服务暂时不可用。", exact=True)).to_be_visible()
+        box = preview.bounding_box()
+        assert 0 <= box["x"] and box["x"] + box["width"] <= 360 and 0 <= box["y"]
+        expect(preview.get_by_text(week, exact=True)).to_be_in_viewport(ratio=1)
+        emit(pg, "quota-timing-narrow-hover.png")
+        preview.hover()
+        pg.mouse.wheel(0, 500)
+        expect(preview.get_by_text(ends[-1], exact=True)).to_be_in_viewport(ratio=1)
+        pg.mouse.move(357, 405)
+        expect(preview).to_have_count(0)
+        q.click()
+        expect(dlg).to_be_visible()
+        expiry = dlg.get_by_text(ends[-1], exact=True)
+        expiry.scroll_into_view_if_needed()
+        expect(expiry).to_be_in_viewport(ratio=1)
+        assert calls == ["GET"] and not errors and not lab.mock.calls
         br.close()
