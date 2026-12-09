@@ -48,7 +48,10 @@ export function Activity({ value, running, awaitingApproval }) {
     }
   }
   const current = rows.find(row => row.id === value.current);
-  const step = awaitingApproval ? "等待工具审批" : current?.label || "等待 CLI 事件";
+  const step = awaitingApproval ? "等待工具审批"
+    : value.phase === "background" ? `后台任务运行中 · ${value.backgroundTasks} 项`
+    : value.phase === "finishing" ? "等待 Claude Code 退出"
+    : current?.label || "等待 CLI 事件";
   return <details className="turnActivity" key={running ? "live" : "settled"} open={running || undefined}>
     <summary>CLI 活动{running ? ` · ${step}` : ` · ${rows.length} 条事件`}{Number.isFinite(value.startedAt) && ` · ${seconds(running ? now - value.startedAt : value.elapsedMs ?? 0)}`}</summary>
     {value.truncated && <p>较早活动或较长输出已截断。</p>}

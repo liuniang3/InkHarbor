@@ -253,6 +253,7 @@ def test_live_switch_updates_foreground_ui_and_protects_native_history(tmp_path)
             # Two animation frames give React a render turn even with the paused clock.
             pg.clock.run_for(50)
             expect(label).to_contain_text("线路 · B")
+            assert "check" not in paths and "chats" not in paths  # wakeup itself fetches only health/catalogue
             second = lab.api("health"); assert second["routeId"] != first["routeId"]
             assert lab.api(f"chats/{old}")["routeChanged"]
             assert lab.finish(lab.api(f"chats/{old}/turn", "POST", {"text": "RECALL_MARKER", "expectedRoute": first["routeId"]})["run"])[0]["state"] == "done"
@@ -264,7 +265,8 @@ def test_live_switch_updates_foreground_ui_and_protects_native_history(tmp_path)
             pg.clock.fast_forward(3050)  # visible idle polling, no focus event
             expect(label).to_contain_text(first["route"])
             assert lab.api("health")["routeId"] == first["routeId"]
-            assert "check" not in paths and "chats" not in paths
+            # After external turns the run index legitimately refreshes the sidebar.
+            assert "check" not in paths
             browser.close()
         assert lab.finish(lab.turn(old, "RECALL_MARKER"))[0]["state"] == "done"
         assert lab.mock.calls[-1]["prior_marker"]

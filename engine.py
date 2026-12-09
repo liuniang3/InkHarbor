@@ -13,7 +13,6 @@ from cli_control import TOOL_NAME, discover_permissions
 WIN = os.name == "nt"
 HIDDEN = subprocess.CREATE_NO_WINDOW if WIN else 0
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-MAX_PROMPT = 24000
 # These are the built-in commands verified with safe-mode, --print and a
 # structured user message. Never infer a safe allowlist from CLI init/skills.
 NATIVE_SLASH = {
@@ -156,6 +155,8 @@ def cli_info(workspace, efforts=None, features=None, permissions=None):
                 efforts.extend(
                     x for x in EFFORTS if re.search(r"\b" + x + r"\b", found.group(1))
                 )
+        if features is not None:
+            features.update(flag for flag in ("--forward-subagent-text", "--include-hook-events") if flag in helptext)
         # The checkpoint switch is not listed in --help. Gate on the first
         # hermetically tested build as well as the public fork switch.
         if features is not None and tuple(map(int, version.group(0).split("."))) >= (2, 1, 185):
@@ -178,8 +179,8 @@ def user_turn(data):
     model = data.get("model", "default")
     if not model_id(model):
         raise Problem("模型选项无效。")
-    if not isinstance(text, str) or len(text) > MAX_PROMPT or "\x00" in text:
-        raise Problem("输入须为不超过 24,000 字符的文本。")
+    if not isinstance(text, str):
+        raise Problem("输入须为文本。")
     try:
         attachments = decode_attachments(files)
         text.encode("utf-8")
@@ -214,13 +215,11 @@ def cli_stdin(prompt, slash=None, blocks=(), user_id=None):
 
 
 def cli_env():
-    # No tool-search, plugin, MCP, hook, memory or filesystem policy overrides.
-    return {**os.environ, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_RETRY_WATCHDOG": "0",
-            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN": "0"}
+    # Honor the user's CLI environment, including its own retry and resume defaults.
+    return os.environ.copy()
 
 
-def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="manual", native_access="manual", literal_slash=False, attachment_dir=None):
+def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=None, *, slash=None, access="manual", native_access="manual", literal_slash=False, attachment_dir=None, stream_features=()):
     # CLI --fork-session is paired with a fixed assistant UUID from its own
     # stdout. Never resume a branch from a moving source or fall back to text.
     source, anchor = fork if fork else (native_id, None)
@@ -235,6 +234,7 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--resume" if resumed or fork else "--session-id",
             source,
         ]
+        + [flag for flag in ("--forward-subagent-text", "--include-hook-events") if flag in stream_features]
         + (["--add-dir", str(attachment_dir)] if attachment_dir else [])
         # An explicitly escaped command must reach the model as literal text, never execute as a command.
         + (["--disable-slash-commands"] if literal_slash else [])
@@ -251,6 +251,7 @@ class Transcript:
         self.meter = Meter()
         self.activity = Activity()
         self.parts = OrderedDict()
+        self.child_parts = OrderedDict()
         self.current = "_"
         self.result = None
         self.error = ""
@@ -261,6 +262,7 @@ class Transcript:
         self.tools = {}
         self.native_commands = set()
         self.manual_compact = False
+        self.result_count = 0
 
     def feed(self, item):
         if not isinstance(item, dict):
@@ -322,6 +324,9 @@ class Transcript:
                 if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
             }
             if blocks:
+                if item.get("parent_tool_use_id") is not None:
+                    self.child_parts[key] = blocks
+                    return
                 self.parts[key] = blocks
                 anchor = item.get("uuid")
                 if item.get("parent_tool_use_id") is None and isinstance(anchor, str) and re.fullmatch(
@@ -329,6 +334,7 @@ class Transcript:
                 ):
                     self.anchor = anchor.lower()
         elif typ == "result":
+            self.result_count += 1
             self.result = item
             self.sid = item.get("session_id")
             if item.get("is_error") or item.get("subtype") != "success":
@@ -343,7 +349,10 @@ class Transcript:
                 self.parts["_"] = {0: item["result"]}
 
     def forked_skill(self):
-        return bool(self.result and self.result.get("num_turns") == 0)
+        return bool(self.child_parts and self.result and self.result.get("num_turns") == 0)
+
+    def skill_text(self):
+        return "\n\n".join(text for blocks in self.child_parts.values() for text in blocks.values() if text)
 
     def slash_result(self, name):
         """Interpret only confirmed CLI output, never a regular model reply."""

@@ -67,11 +67,20 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         expect(panel.locator(".xterm")).to_be_visible(timeout=18000)
         expect(panel.get_by_text("结束终端连接")).to_be_visible()
         expect(pg.get_by_text("原生终端已接管 · 图形输入已锁定")).to_be_visible()
+        lease = lab.api(f"chats/{cid}/terminal")["lease"]
         pg.get_by_role("tab", name="详情", exact=True).click()
-        expect(pg.get_by_text("原生终端已接管 · 图形输入已锁定")).to_have_count(
-            0, timeout=12000
-        )
-        assert not lab.api("health")["terminalChat"]
+        expect(pg.get_by_text("原生终端已接管 · 图形输入已锁定")).to_be_visible()
+        assert lab.api(f"chats/{cid}/terminal")["lease"] == lease
+        btn(pg, "新建对话").click()
+        expect(pg.get_by_role("textbox", name="消息", exact=True)).to_be_enabled()
+        assert lab.api("health")["terminalChats"] == [cid]
+        btn(pg, "计量验收").click()
+        pg.get_by_role("tab", name="原生终端").click()
+        expect(panel.locator(".xterm")).to_be_visible(timeout=12000)
+        assert lab.api(f"chats/{cid}/terminal")["lease"] == lease
+        btn(panel, "结束终端连接").click()
+        expect(pg.get_by_text("原生终端已接管 · 图形输入已锁定")).to_have_count(0, timeout=12000)
+        assert not lab.api("health")["terminalChats"]
         assert not errors
         br.close()
 

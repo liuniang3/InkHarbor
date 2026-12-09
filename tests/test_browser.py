@@ -115,7 +115,7 @@ def test_browser_workflows(tmp_path):
                 timeout=14000
             )
             pg.get_by_role("button", name="停止", exact=True).click()
-            expect(pg.get_by_text("已停止。本轮可能只保存了部分回答。")).to_be_visible(
+            expect(pg.get_by_text("已停止，已收到的回复已保留。")).to_be_visible(
                 timeout=15000
             )
             if screenshots:

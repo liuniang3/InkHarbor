@@ -1542,3 +1542,6 @@ dialog::backdrop {
 .turnActivity dd { margin: 0; white-space: pre-wrap; }
 .turnActivity pre, .sendReceipt pre { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
 .notebox { overflow-wrap: anywhere; }
+
+.approvalQueueButton { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; white-space: nowrap; font-size: 12px; color: var(--ink); }
+.approvalQueueFooter { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; color: var(--muted); }

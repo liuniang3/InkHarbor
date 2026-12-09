@@ -191,3 +191,23 @@ def test_authenticated_preview_and_failed_submit_no_cli(tmp_path):
         )
     finally:
         lab.close()
+
+
+def test_more_than_twelve_links_and_four_full_excerpts(tmp_path):
+    from references import prepare_references
+
+    db = Store(tmp_path / "many.sqlite3")
+    text = "合成正文" * 1600
+    uris = []
+    for _ in range(14):
+        chat = db.create()
+        mid, sid, _ = db.begin(chat, "source", [], "default")
+        db.save(chat, mid, text, "done", "", sid)
+        uris.append(f"inkharbor://chat/{chat}/message/{mid}")
+    raw = "\n".join(uris)
+    sent, receipts, additions = prepare_references(db, raw, raw, {
+        "quotedReferences": [{"uri": uri, "start": 0, "end": len(text)} for uri in uris[:7]],
+    })
+    assert sent.count("墨港定位信息") == 14 and all(uri in sent for uri in uris)
+    assert len(receipts) == 7 and len(additions) == 21
+    assert sent.count(text) == 7

@@ -45,6 +45,8 @@ class Activity:
         self.started_at = int(time.time() * 1000)
         self.rows = OrderedDict()
         self.stream = OrderedDict()
+        # Do not tie process lifetime to the bounded UI projection.
+        self.tasks = set()
         self.counter = 0
         self.partial = False
         self.finished = None
@@ -127,6 +129,8 @@ class Activity:
                     self.thinking(f'think:{parent}:{mid}:{i}', parent, b.get('thinking'))
             if parent and (preview := text_content(msg.get('content'))):
                 self.add(None, 'progress', '子代理消息', parent, detail={'preview': preview})
+            if parent and not item.get('error') and (body := text_content(msg.get('content'))):
+                self.add(None, 'agent_reply', '子代理回复', parent, detail={'preview': body})
         elif typ == 'user':
             for b in seq(msg.get('content')):
                 b = obj(b)
@@ -152,15 +156,21 @@ class Activity:
                 status = {'hook_started': '开始', 'hook_progress': '进行中'}.get(sub, clean(item.get('outcome'), 32) or '结束')
                 self.add(None, 'system', 'Hook · ' + (clean(item.get('hook_name'), 100) or 'CLI'), parent, status,
                          {'preview': clean(item.get('output') or item.get('stderr') or item.get('stdout'), 650)})
+            elif sub == 'background_tasks_changed' and isinstance(item.get('tasks'), list):
+                self.tasks = {tid for task in item['tasks'] if (tid := ident(obj(task).get('task_id')))}
             elif sub in ('task_started', 'task_progress', 'task_notification'):
                 tid = ident(item.get('task_id'))
                 if not tid:
                     return
+                if sub == 'task_notification':
+                    self.tasks.discard(tid)
+                else:
+                    self.tasks.add(tid)
                 tool_id = ident(item.get('tool_use_id'))
                 group = 'tool:' + tool_id if tool_id else parent
                 # Keep the task as a nested node; progress/notification often omit tool_use_id.
                 key = 'task:' + tid
-                label = clean(item.get('description'), 140) or '后台任务'
+                label = clean(item.get('description'), 140) or self.rows.get(key, {}).get('label') or '后台任务'
                 status = {'task_started': '开始', 'task_progress': '进行中'}.get(sub)
                 status = status or {'completed': '已完成', 'failed': '失败', 'stopped': '已停止'}.get(item.get('status'), '结束')
                 self.add(key, 'task', label, group, status,
@@ -187,10 +197,11 @@ class Activity:
             self.add('progress:' + tid if tid else None, 'progress', '工具进度', 'tool:' + tid if tid else parent,
                      detail={'preview': clean(item.get('summary') or item.get('tool_name'), 300)})
 
-    def finish(self):
+    def finish(self, stopped=False):
         for key, row in self.rows.items():
             if row['kind'] == 'task' and row.get('status') in ('开始', '进行中'):
-                self.rows[key] = {**row, 'status': '本轮已结束 · 未收到任务终态'}
+                self.rows[key] = {**row, 'status': '用户停止 · 未收到任务终态' if stopped else '本轮已结束 · 未收到任务终态'}
+        self.tasks.clear()
         self.finished = int((time.monotonic() - self.started) * 1000)
 
     def snapshot(self):
@@ -201,4 +212,5 @@ class Activity:
                 break
             events.append(row)
         return {'events': events[::-1], 'current': self.current, 'startedAt': self.started_at,
+                'backgroundTasks': len(self.tasks),
                 'elapsedMs': self.finished, 'truncated': self.partial or len(events) < len(self.rows)}

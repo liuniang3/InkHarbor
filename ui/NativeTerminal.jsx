@@ -13,6 +13,9 @@ const kinds = {
 const statuses = {
   idle: "等待输入",
   running: "运行中",
+  generating: "运行中",
+  background: "后台任务运行中",
+  finishing: "等待 CLI 退出",
   working: "工作中",
   busy: "处理中",
   waiting: "等待确认",
@@ -37,7 +40,14 @@ export function NativeTerminal({ api, detail, health, changed }) {
   async function refresh() {
     try {
       const s = await api(base);
-      if (live.current) S(s);
+      if (live.current) {
+        S(s);
+        // Reattach the view, not another CLI writer, after navigating back.
+        if (s.kind === "owned" && s.lease && !lock.current) {
+          current.current = s.lease;
+          L(s.lease);
+        }
+      }
     } catch (e) {
       if (live.current) N(e.message);
     }
@@ -49,20 +59,10 @@ export function NativeTerminal({ api, detail, health, changed }) {
     live.current = true;
     refresh();
     const id = setInterval(refresh, 1800);
-    const pageExit = () => {
-      if (current.current) closeLease(current.current).catch(() => {});
-    };
-    window.addEventListener("pagehide", pageExit);
     return () => {
       live.current = false;
       clearInterval(id);
-      window.removeEventListener("pagehide", pageExit);
-      const l = current.current;
       current.current = null;
-      if (l)
-        closeLease(l)
-          .then(() => onChange.current())
-          .catch(() => {});
     };
   }, [base]);
   async function start() {
@@ -75,10 +75,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
         cols: 80,
         rows: 24,
       });
-      if (!live.current) {
-        await closeLease(r.lease);
-        return;
-      }
+      if (!live.current) return;
       current.current = r.lease;
       L(r.lease);
       S({ kind: "owned", status: "starting" });
@@ -209,9 +206,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
   const ready =
     ["idle", "background"].includes(kind) &&
     health?.cli &&
-    !detail.active &&
-    !health?.busy &&
-    !health?.terminalChat;
+    !detail.active;
   return (
     <section className="nativeConsole" aria-label="原生终端">
       <div className="nativeStatus" role="status">
@@ -240,7 +235,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
             </p>
           ) : kind === "owned" ? (
             <p>
-              此会话已在另一墨港窗口接管。请从原窗口结束；若窗口异常退出，无活动的终端将在两分钟后释放。
+              原生会话已由墨港中的另一个入口接管。请在原会话中管理终端。
             </p>
           ) : kind === "external" ? (
             <p>
@@ -256,7 +251,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
                 {kind === "background" ? "连接正在运行的后台" : "恢复同一个"}
                 会话。此处显示 CLI 自己的终端画面，不是消息日志。
               </p>
-              <p>使用当前 CLI 连接；图形输入将锁定。离开面板会结束此终端。</p>
+              <p>使用当前 CLI 连接，仅锁定此会话的图形输入。切换对话或关闭面板不会结束终端。</p>
               <button
                 type="button"
                 className="primary"

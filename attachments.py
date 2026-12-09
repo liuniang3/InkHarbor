@@ -8,10 +8,11 @@ import re
 import stat
 from tempfile import TemporaryDirectory
 
-MAX_FILES = 4
-MAX_FILE_BYTES = 5 * 1024 * 1024
-MAX_TOTAL_BYTES = 12 * 1024 * 1024
-MAX_TURN_BODY = (MAX_TOTAL_BYTES + 2) // 3 * 4 + 150_000
+# The local JSON transport buffers an upload in memory. No per-file or count
+# policy; model/CLI limits are independent. Large files can be read by path.
+MAX_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_TURN_BODY = (MAX_TOTAL_BYTES + 2) // 3 * 4 + 2 * 1024 * 1024
+UPLOAD_LIMIT = '本机附件上传合计上限为 32 MiB；更大的文件可用路径交给 Claude Code。'
 INVALID_COMPONENT = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]')
 DEVICE = re.compile(r'(?:CON|CONIN\$|CONOUT\$|CLOCK\$|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|$)', re.I)
 FILE_REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
@@ -59,8 +60,8 @@ class Attachment:
 
 
 def decode_attachments(value):
-    if not isinstance(value, list) or len(value) > MAX_FILES:
-        raise AttachmentError('一次最多添加 4 个附件。')
+    if not isinstance(value, list):
+        raise AttachmentError('附件格式无效。')
     items = []
     total = 0
     for row in value:
@@ -68,8 +69,10 @@ def decode_attachments(value):
             raise AttachmentError('附件名称无效。请选择本机文件，不支持路径或设备名。')
         if set(row) == {'name', 'data'}:
             payload = row['data']
-            if not isinstance(payload, str) or len(payload) > ((MAX_FILE_BYTES + 2) // 3) * 4:
-                raise AttachmentError('单个附件不能超过 5 MiB。')
+            if not isinstance(payload, str):
+                raise AttachmentError('附件编码无效。')
+            if len(payload) > ((MAX_TOTAL_BYTES - total + 2) // 3) * 4:
+                raise AttachmentError(UPLOAD_LIMIT)
             try:
                 data = base64.b64decode(payload, validate=True)
             except (ValueError, UnicodeError):
@@ -84,11 +87,9 @@ def decode_attachments(value):
                 raise AttachmentError('附件编码无效。') from None
         else:
             raise AttachmentError('附件格式无效。')
-        if len(data) > MAX_FILE_BYTES:
-            raise AttachmentError('单个附件不能超过 5 MiB。')
         total += len(data)
         if total > MAX_TOTAL_BYTES:
-            raise AttachmentError('附件合计不能超过 12 MiB。')
+            raise AttachmentError(UPLOAD_LIMIT)
         items.append(Attachment(row['name'], data))
     return items
 
@@ -122,7 +123,7 @@ class StagedAttachments:
             self.temporary.cleanup()
 
 
-def _clipboard_paths(limit):
+def _clipboard_paths():
     """Windows Explorer's CF_HDROP only. Never reads text, URLs or virtual files."""
     import ctypes as c
     from ctypes import wintypes as w
@@ -148,8 +149,6 @@ def _clipboard_paths(limit):
         if not hdrop:
             return []
         count = shell.DragQueryFileW(hdrop, 0xffffffff, None, 0)
-        if count > limit:
-            raise AttachmentError('一次最多添加 4 个附件。')
         paths = []
         for index in range(count):
             size = shell.DragQueryFileW(hdrop, index, None, 0)
@@ -180,25 +179,24 @@ def _no_reparse(s):
     return not (stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0) & FILE_REPARSE)
 
 
-def clipboard_attachments(limit, remaining):
+def clipboard_attachments(remaining):
     if os.name != 'nt':
         return []
     result = []
     try:
-        for raw in _clipboard_paths(limit):
+        for raw in _clipboard_paths():
             path = Path(raw)
             if not is_local_drive(path) or not path.name or not all(safe_component(p) for p in path.parts[1:]):
                 raise AttachmentError('剪贴板只支持本机普通文件。')
             s = path.lstat()
             if not stat.S_ISREG(s.st_mode) or not _no_reparse(s) or any(not _no_reparse(p.lstat()) for p in path.parents):
                 raise AttachmentError('不能粘贴文件夹、链接或尚未下载到本机的文件。')
-            cap = min(remaining, MAX_FILE_BYTES)
-            if s.st_size > cap:
-                raise AttachmentError('单个附件不能超过 5 MiB，合计不能超过 12 MiB。')
+            if s.st_size > remaining:
+                raise AttachmentError(UPLOAD_LIMIT)
             with path.open('rb') as f:
-                buf = f.read(cap + 1)
-            if len(buf) > cap:
-                raise AttachmentError('单个附件不能超过 5 MiB，合计不能超过 12 MiB。')
+                buf = f.read(remaining + 1)
+            if len(buf) > remaining:
+                raise AttachmentError(UPLOAD_LIMIT)
             remaining -= len(buf)
             result.append(Attachment(path.name, buf).transfer())
     except (OSError, RuntimeError):

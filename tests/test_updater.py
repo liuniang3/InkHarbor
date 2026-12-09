@@ -153,7 +153,7 @@ def test_preinstall_validation_preserves_old_exe_and_data(
     up = install.Updater(root, [])
     desk = SimpleNamespace(
         closing=False,
-        active=SimpleNamespace(state="running") if case == "busy" else None,
+        has_activity=lambda: case == "busy",
         lock=threading.RLock(),
     )
     monkeypatch.setattr(sys, "frozen", True, raising=False)

@@ -180,7 +180,7 @@ function NativeQuestions({input, respond, busy}) {
   return <form onSubmit={e=>{e.preventDefault();respond("allow", answers);}}>
     {qs.map((q,i)=><label className="nativeQuestion" key={i}><strong>{q.question}</strong>
       <small>{q.options?.map(o=>o.label).join(" / ")}</small>
-      <input required maxLength={8000} value={answers[q.question] || ""} onChange={e=>set({...answers,[q.question]:e.target.value})}/></label>)}
+      <input required value={answers[q.question] || ""} onChange={e=>set({...answers,[q.question]:e.target.value})}/></label>)}
     <div className="modalActions"><button type="button" disabled={busy} onClick={()=>respond("deny")}>拒绝</button><button disabled={busy || !qs.length}>提交回答</button></div>
   </form>;
 }
@@ -372,7 +372,9 @@ function App() {
     }),
     [fullConfirmed, setFullConfirmed] = useState(false),
     [fullRequest, setFullRequest] = useState(null),
-    [approvalBatch, setApprovalBatch] = useState(null),
+    [runIndex, setRunIndex] = useState(null),
+    [approvalFocus, setApprovalFocus] = useState(null),
+    [deferredApprovals, setDeferredApprovals] = useState(() => new Set()),
     [approvalBusy, setApprovalBusy] = useState(""),
     [query, Q] = useState(""),
     [modal, M] = useState(""),
@@ -402,6 +404,7 @@ function App() {
     navEpoch = useRef(0),
     healthEpoch = useRef(0),
     pendingHealth = useRef(0),
+    listEpoch = useRef(0),
     fileReads = useRef(new Set()),
     pasteFallback = useRef(null),
     sidebarWrites = useRef(new Set()),
@@ -439,7 +442,13 @@ function App() {
   useEffect(() => { saveSession("inkharbor-permission-selections", accessSelections); }, [accessSelections]);
   const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
   const skillCatalogue = skillCatalogs[skillKey];
-  const requestedApproval = approvalBatch?.items?.[0];
+  const runs = runIndex?.runs ?? health?.activeRuns ?? [];
+  const runningIds = new Set(runs.map(run => run.chat));
+  const terminalChats = runIndex?.terminalChats ?? health?.terminalChats ?? [];
+  const approvalQueue = runs.flatMap(run => (run.approvals || []).map(item => ({ ...item, run: run.id, chat: run.chat })))
+    .sort((a, b) => a.at - b.at);
+  const requestedApproval = !modal && (approvalQueue.find(item => item.id === approvalFocus) ||
+    approvalQueue.find(item => item.chat === cid && !deferredApprovals.has(item.id)));
   const sessionView = panelState[cid]?.view || "chat";
   const detailsMode = panelState[cid]?.details || "";
   const term = query.trim();
@@ -456,18 +465,20 @@ function App() {
   const refs = React.useMemo(() => draftRefs(draft.text), [draft.text]);
   const titles = React.useMemo(() => new Map(list.map(c => [c.id, c.title])), [list]);
   const readingFiles = readingKeys.has(dk);
-  const active = detail?.active;
+  const active = detail?.active || runs.find(run => run.chat === cid)?.id;
+  if (active && cid) runningIds.add(cid);
+  const hasActivity = runningIds.size > 0 || terminalChats.length > 0;
+  const otherRuns = runs.filter(run => run.chat !== cid);
   // Until the initial session/project and its detail are restored there is no
   // stable draft target. Do not let an early Enter silently drop a turn.
   const composerRestoring = !sidebar || (!!cid && detail?.id !== cid);
-  const terminalBusy = !!health?.terminalChat;
-  const otherBusy = health?.busy && health.busy !== cid;
+  const terminalBusy = !!cid && terminalChats.includes(cid);
   const notify = useCallback((s) => {
     T(s);
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
-  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !otherBusy && !terminalBusy && !modal && !requestedApproval;
+  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !terminalBusy && !modal && !requestedApproval;
   function fetchSkills(force = false) {
     if (!health?.cli || !health.skillsAvailable) return Promise.resolve(null);
     if (skillRequests.current.has(skillKey)) return skillRequests.current.get(skillKey);
@@ -526,8 +537,9 @@ function App() {
     } finally { --pendingHealth.current; }
   }, []);
   const listRefresh = useCallback(async () => {
+    const epoch = ++listEpoch.current;
     const r = await api("chats");
-    L(r.chats);
+    if (mounted.current && epoch === listEpoch.current) L(r.chats);
     return r.chats;
   }, []);
   const projectRefresh = useCallback(async () => { const p = await api("projects"); PS(p.projects); return p.projects; }, []);
@@ -591,10 +603,9 @@ function App() {
           res.projects.find((p) => p.id === remembered)?.id || null;
         const last = sessionStorage.getItem("inkharbor-chat");
         const id =
-          h.busy ||
           l.find((x) => x.id === last)?.id ||
           (last === null
-            ? l.find((c) => !c.archived && (c.project || null) === chosen)?.id
+            ? h.activeRuns?.[0]?.chat || l.find((c) => !c.archived && (c.project || null) === chosen)?.id
             : null);
         pick(
           id || null,
@@ -637,54 +648,63 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    const run = active || health?.activeRun;
-    if (!run) { setApprovalBatch(null); return; }
     const ctl = new AbortController();
-    let rev = -1;
+    let rev = -1, previous = [];
     (async () => {
       while (!ctl.signal.aborted) {
         try {
-          const r = await api(
-            "runs/" + run + "?after=" + rev,
-            "GET",
-            undefined,
-            ctl.signal,
-          );
+          const index = await api(`runs?after=${rev}`, "GET", undefined, ctl.signal);
+          if (ctl.signal.aborted) break;
+          rev = index.rev;
+          setRunIndex(index);
+          if (previous.map(row => row.id).join() !== index.runs.map(row => row.id).join()) {
+            listRefresh().catch(() => {});
+          }
+          previous = index.runs;
+        } catch {
+          if (!ctl.signal.aborted) await new Promise(resolve => setTimeout(resolve, 1200));
+        }
+      }
+    })();
+    return () => ctl.abort();
+  }, [listRefresh]);
+  useEffect(() => {
+    const run = active;
+    if (!run || !cid) return;
+    const ctl = new AbortController();
+    let rev = -1;
+    if (detail?.active !== run) load(cid).catch(() => {});
+    (async () => {
+      while (!ctl.signal.aborted) {
+        try {
+          const r = await api(`runs/${run}?after=${rev}`, "GET", undefined, ctl.signal);
           if (ctl.signal.aborted) break;
           rev = r.rev;
-          setApprovalBatch(r.state === "running" && r.approvals?.length ? { run, chat: r.chat, items: r.approvals } : null);
-          D((old) =>
-            !old || old.id !== r.chat || old.active !== run
-              ? old
-              : {
-                  ...old,
-                  messages: old.messages.map((m) =>
-                    m.id !== r.message
-                      ? m
-                      : { ...m, text: r.text, state: r.state, note: r.note, meta:{...m.meta,...r.meta, awaitingApproval: !!r.approvals?.length} },
-                  ),
-                },
-          );
+          D(old => !old || old.id !== r.chat || old.active !== run ? old : {
+            ...old,
+            messages: old.messages.map(m => m.id !== r.message ? m : {
+              ...m, text: r.text, state: r.state, note: r.note,
+              meta: { ...m.meta, ...r.meta, awaitingApproval: !!r.approvals?.length },
+            }),
+          });
           if (r.state !== "running") {
             ST(false);
-            await Promise.all([selected.current === r.chat ? load(r.chat) : null, listRefresh(), healthRefresh()]);
             if (selected.current === r.chat && document.visibilityState === "visible") await markRead(r.chat, false);
+            await Promise.allSettled([load(r.chat), listRefresh()]);
             break;
           }
         } catch (e) {
           if (ctl.signal.aborted) break;
           if (e.status === 404) {
-            setApprovalBatch(null);
-            Promise.allSettled([selected.current ? load(selected.current) : null, healthRefresh()]);
+            load(cid).catch(() => {});
             break;
           }
-          notify("连接暂时中断，正在恢复显示；不会重新发送问题。");
-          await new Promise((r) => setTimeout(r, 1200));
+          await new Promise(resolve => setTimeout(resolve, 1200));
         }
       }
     })();
     return () => ctl.abort();
-  }, [active, health?.activeRun, cid]);
+  }, [active, cid, load, listRefresh, markRead]);
   useEffect(() => { saveSession("inkharbor-dsh-views", panelState); }, [panelState]);
   useEffect(() => { saveSession("inkharbor-dsh-rail", sideCollapsed); }, [sideCollapsed]);
   useEffect(() => { saveSession("inkharbor-dsh-width", sideWidth); }, [sideWidth]);
@@ -728,8 +748,9 @@ function App() {
   // Commands are an enum from the local native shell, never text for Claude.
   const desktopHandler = useRef(null), updateSection = useRef(null);
   desktopHandler.current = cmd => {
-    if (requestedApproval || picking || updating || ["fullAccess", "confirmUpdate"].includes(modal)) return;
+    if (updating || picking || ["fullAccess", "confirmUpdate"].includes(modal)) return;
     if (cmd === "quit") { M("quit"); return; }
+    if (requestedApproval) return;
     if (cmd === "settings" || cmd === "updates") { M("setup"); MB(false); if (cmd === "updates") setUpdateFocus(v => v + 1); return; }
     if (busy.current) return;
     if (cmd === "project") { openProjects(); return; }
@@ -820,7 +841,6 @@ function App() {
   }
   function acceptQuote(start, end) {
     if (!health?.cli || preview?.key !== dk || !refs.some(r => r.uri === preview?.uri)) { M(""); return; }
-    if (Object.keys(draft.quotes).length >= 4) { notify("每轮最多附上 4 段引用原文。"); return; }
     patch({ quotes: { ...draft.quotes, [preview.uri]: { start, end } } });
     setPreview(null); M("");
   }
@@ -839,7 +859,7 @@ function App() {
     ]));
   }
   function chooseAccess(mode) {
-    if (composerRestoring || busy.current || active || otherBusy) return;
+    if (composerRestoring || busy.current || active) return;
     if (mode === "bypassPermissions" && !fullConfirmed) {
       setFullRequest({ key: dk }); M("fullAccess"); return;
     }
@@ -855,24 +875,41 @@ function App() {
     }
     setFullRequest(null); M("");
   }
+  function showApprovalQueue() {
+    if (!approvalQueue.length) return;
+    closePopup();
+    setApprovalFocus(approvalQueue[0].id);
+  }
+  function deferApproval() {
+    if (!requestedApproval || approvalPosting.current) return;
+    setDeferredApprovals(old => new Set([...old, requestedApproval.id]));
+    setApprovalFocus(null);
+  }
   async function respondApproval(decision, answers) {
     if (!requestedApproval || approvalPosting.current) return;
-    const item = requestedApproval, run = approvalBatch.run;
-    approvalPosting.current = item.id; setApprovalBusy(item.id);
+    const { id, run } = requestedApproval;
+    approvalPosting.current = id;
+    setApprovalBusy(id);
+    const remove = () => {
+      setApprovalFocus(old => old === id ? null : old);
+      setRunIndex(old => old && { ...old, runs: old.runs.map(row => row.id !== run ? row :
+        { ...row, approvals: row.approvals.filter(item => item.id !== id) }) });
+    };
     try {
-      await api(`runs/${run}/approval/${item.id}`, "POST", { decision, answers });
-      setApprovalBatch(old => old?.run === run ? { ...old, items: old.items.filter(q => q.id !== item.id) } : old);
+      await api(`runs/${run}/approval/${id}`, "POST", { decision, answers });
+      remove();
     } catch (e) {
       notify(e.message);
-      if (e.status === 409 || e.status === 404) setApprovalBatch(old => old?.run === run ? { ...old, items: old.items.filter(q => q.id !== item.id) } : old);
+      if (e.status === 409 || e.status === 404) remove();
     } finally {
-      approvalPosting.current = null; setApprovalBusy("");
+      approvalPosting.current = null;
+      setApprovalBusy("");
     }
   }
   async function send(slashDelivery = null) {
     if (composerRestoring || busy.current) return;
     if (terminalBusy) { notify("请先结束原生终端连接，草稿已保留。"); return; }
-    if (active || otherBusy) { notify("当前仍有任务在运行，草稿已保留；完成或停止后再发送。"); return; }
+    if (active) { notify("此会话仍在运行，草稿已保留。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim()) {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
@@ -963,16 +1000,13 @@ function App() {
       P(false);
     }
   }
-  function jumpToActive() {
-    const row = list.find((c) => c.id === health?.busy);
-    if (row) pick(row.id, row.project || null);
-    else
-      listRefresh()
-        .then((rows) => {
-          const r = rows.find((c) => c.id === health?.busy);
-          if (r) pick(r.id, r.project || null);
-        })
-        .catch((e) => notify(e.message));
+  async function jumpToActive() {
+    const target = otherRuns[0]?.chat;
+    if (!target) return;
+    try {
+      const row = list.find(c => c.id === target) || (await listRefresh()).find(c => c.id === target);
+      if (row) pick(row.id, row.project || null);
+    } catch (e) { notify(e.message); }
   }
   async function stop() {
     if (!active || stopping) return;
@@ -991,8 +1025,8 @@ function App() {
     try {
       const remaining = MAX_TOTAL - draft.files.reduce((n, f) => n + f.size, 0);
       const next = fromClipboard
-        ? (await api("attachments/paste", "POST", { count: draft.files.length, remaining })).files
-        : await readFiles(Array.from(items), draft.files.length, remaining);
+        ? (await api("attachments/paste", "POST", { remaining })).files
+        : await readFiles(Array.from(items), remaining);
       if (next.length) patch({ files: [...draft.files, ...next] }, key);
       else if (indicateEmpty) notify("剪贴板中没有本机文件。截图可直接在输入框按 Ctrl+V。");
     } catch (e) {
@@ -1074,7 +1108,7 @@ function App() {
     if (pid !== project) {
       const next =
         list.find(
-          (c) => c.id === health?.busy && (c.project || null) === pid,
+          (c) => runningIds.has(c.id) && (c.project || null) === pid,
         ) || list.find((c) => !c.archived && (c.project || null) === pid);
       pick(next?.id || null, pid);
     } else {
@@ -1163,7 +1197,7 @@ function App() {
   }
   async function archiveChat(chat, archived, stopActive = false) {
     if (busy.current) return;
-    if (archived && !stopActive && (chat.active || health?.busy === chat.id)) { setTask(chat); M("archiveActive"); return; }
+    if (archived && !stopActive && (chat.active || runningIds.has(chat.id))) { setTask(chat); M("archiveActive"); return; }
     try {
       await api(`chats/${chat.id}`, "PATCH", { archived, ...(stopActive ? { stopActive } : {}) });
       if (stopActive) M("");
@@ -1279,7 +1313,7 @@ function App() {
         </div>
         <WorkspaceSidebar
           projects={projects} chats={list} state={sidebar} pending={sidebarPending}
-          query={query} snippets={snippets} searching={!!term && matched?.term !== term} view={listView} openId={cid} activeProject={project} runningId={health?.busy}
+          query={query} snippets={snippets} searching={!!term && matched?.term !== term} view={listView} openId={cid} activeProject={project} runningIds={runningIds}
           posting={posting} onChange={changeSidebar} popup={popup} onSessionMenu={openChatMenu} onProjectMenu={openProjectMenu}
           onRename={chatActions.rename} onArchive={archiveChat} onReorder={reorder}
           onSelect={chat => { if (!busy.current) pick(chat.id, chat.project || null); }}
@@ -1330,6 +1364,7 @@ function App() {
             <b tabIndex={-1} ref={chatHeading}>{title}</b>
           </div>
           <div className="righthead">
+            {!!approvalQueue.length && <button type="button" className="approvalQueueButton" onClick={showApprovalQueue}>待审批 {approvalQueue.length}</button>}
             <button
               className={"status " + (health?.ready ? "ready" : "")}
               onClick={() => M("setup")}
@@ -1428,7 +1463,6 @@ function App() {
               <textarea
                 ref={input}
                 rows={1}
-                maxLength={24000}
                 aria-label="消息"
                 {...slash.textarea}
                 aria-describedby={[draft.files.length ? "attachment-hint" : "", commandHint ? "slash-command-hint" : ""].filter(Boolean).join(" ") || undefined}
@@ -1517,7 +1551,7 @@ function App() {
                     title={accessOptions[access]?.[1] || "遵循当前 Claude Code CLI 的原生权限模式。"}>
                     <ShieldCheck size={15}/>
                     <select aria-label="工具权限" value={active ? detail?.activeAccess || "manual" : access} onChange={e => chooseAccess(e.target.value)}
-                      disabled={composerRestoring || !!active || posting || !!otherBusy || !!requestedApproval}>
+                      disabled={composerRestoring || !!active || posting || !!requestedApproval}>
                       {!health?.permissionModes?.length && <option value="manual" disabled>等待 CLI 权限列表</option>}
                       {!!Object.keys(health?.nativePermissionModes || {}).length && <optgroup label="Claude Code 原生权限">
                         {Object.entries(health.nativePermissionModes).map(([key, native]) =>
@@ -1541,7 +1575,7 @@ function App() {
                     disabled={
                       posting || readingFiles ||
                       composerRestoring ||
-                      terminalBusy || !!otherBusy ||
+                      terminalBusy ||
                       !draft.text.trim()
                     }
                     className="send"
@@ -1562,9 +1596,9 @@ function App() {
               {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${detail.messages.length}:${!!active}:${modelNames[draft.model]}`} detail={detail} selection={draft.model} selectedLabel={modelNames[draft.model]} resolvedModel={modelRows?.key === modelKey ? modelRows.rows[draft.model] : null} canRead={health?.cli && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model})}/>}
               <span>
                 <ShieldCheck size={12} />
-                {terminalBusy ? <span>原生终端已接管 · 图形输入已锁定</span> : otherBusy ? (
+                {terminalBusy ? <span>原生终端已接管 · 图形输入已锁定</span> : otherRuns.length > 0 ? (
                   <button className="jumpActive" onClick={jumpToActive}>
-                    另一个对话正在生成 · 查看
+                    {otherRuns.length} 个其他会话在运行 · 查看
                   </button>
                 ) : (
                   <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接">Claude Code · {health?.cli ? health.route || "使用 CLI 配置" : "连接待设置"}</button>
@@ -1736,7 +1770,7 @@ function App() {
             <p>从公开的 GitHub 发布下载并验证签名，不需要 GitHub 登录、GitHub CLI 或模型 Key。网络不通时可手动下载便携包。</p>
             <p><a className="localnotice" href="https://github.com/liuniang3/InkHarbor/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
             {(updateNote || health?.lastUpdate) && <p className="updateNote" aria-live="polite">{updateNote || health.lastUpdate}</p>}
-            {release?.available && (release.installable ? <button className="launchSwitch" disabled={!!updateBusy || !!health?.busy} onClick={() => M("confirmUpdate")}><Download size={15}/>下载并安装 v{release.latest}</button> : <p>源码运行不支持原位安装，请下载便携版。</p>)}
+            {release?.available && (release.installable ? <button className="launchSwitch" disabled={!!updateBusy || hasActivity} onClick={() => M("confirmUpdate")}><Download size={15}/>下载并安装 v{release.latest}</button> : <p>源码运行不支持原位安装，请下载便携版。</p>)}
           </section>
           <h3>如何连接</h3>
           <ol className="steps"><li>先让原版 Claude Code 能正常对话：请使用自己的 API Key 或受支持云平台；订阅登录仅在未修改的官方 CLI 内完成。墨港不提供 Claude.ai 登录，也不代收或路由个人订阅凭证。</li><li>若使用 CC Switch，在它的 Claude 页选择你想用的配置、关闭自动故障转移，再回到这里点「重新检测」。使用官方或直连接入时不需要 CC Switch。</li></ol>
@@ -1778,7 +1812,7 @@ function App() {
           <details>
             <summary>支持的材料与隐私</summary>
             <p>
-              图片、PDF 和文件可拖入或粘贴；最多 4 份，单份 5 MiB、合计 12 MiB。附件仅在你输入并发送消息后随本轮进入 CLI。不要添加密钥或机密材料。
+              图片、PDF 和文件可拖入或粘贴；本机附件上传合计上限为 32 MiB，更大的文件可用路径交给 CLI。附件仅在你输入并发送消息后随本轮进入 CLI。不要添加密钥或机密材料。
             </p>
             <p>
               默认使用 CLI 手动审批，沿用用户、项目及组织的原生规则。请只打开可信项目，并在输入框下方检查当前权限。历史保存在本机；删除工作台记录不会删除 Claude Code
@@ -1844,7 +1878,7 @@ function App() {
         })}><GitFork size={14}/> 创建分叉</button></div>
       </Modal>}
       {modal === "archiveActive" && task && <Modal title="停止并归档这段会话？" close={() => M("")}>
-        <p className="desc">「{task.title}」正在生成。归档会先停止当前生成；恢复后不会自动重发。</p>
+        <p className="desc">「{task.title}」正在生成。归档会停止这段会话的任务，已收到的回复会保留。</p>
         <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" onClick={() => archiveChat(task, true, true)}>停止并归档</button></div>
       </Modal>}
       {modal === "removeProject" && task && <Modal title="从侧栏移除项目？" close={() => M("")}>
@@ -1857,7 +1891,7 @@ function App() {
       </Modal>}
       {modal === "delete" && task && <Modal title="删除这段本机记录？" close={() => M("")}>
         <p className="desc">「{task.title}」将从工作台移除，不可撤销。Claude Code 自己的原生记录不受影响。</p>
-        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" disabled={health?.busy === task.id} onClick={() => action(async () => {
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" disabled={runningIds.has(task.id)} onClick={() => action(async () => {
           await api(`chats/${task.id}`, "DELETE", {});
           const remaining = await listRefresh();
           if (selected.current === task.id) pick(remaining.find(c => !c.archived && (c.project || null) === project)?.id || null, project);
@@ -1869,7 +1903,7 @@ function App() {
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
-            {health?.busy ? "有回答正在生成。请取消退出，回到会话停止生成后再退出；也可以将窗口留在通知区。" : "这会关闭本机服务，保留对话。下次双击 InkHarbor 即可重新打开。"}
+            {hasActivity ? `退出会停止 ${runningIds.size} 个生成任务，并关闭 ${terminalChats.length} 个墨港终端连接。已收到的回复会保留；不退出可继续留在通知区。` : "这会关闭本机服务，保留对话。"}
           </p>
           <div className="modalactions">
             <button className="quiet" onClick={() => M("")}>
@@ -1877,15 +1911,14 @@ function App() {
             </button>
             <button
               className="primary"
-              disabled={!!health?.busy}
               onClick={() =>
                 action(async () => {
-                  await api("quit", "POST", {});
+                  await api("quit", "POST", hasActivity ? { stop: true } : {});
                   SD(true);
                 })
               }
             >
-              确认退出
+              {hasActivity ? "停止任务并退出" : "确认退出"}
             </button>
           </div>
         </Modal>
@@ -1896,13 +1929,16 @@ function App() {
         <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
       </Modal>}
       {requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
-        <p className="desc">会话：{titles.get(approvalBatch.chat) || "当前会话"} · 工具：<strong>{requestedApproval.tool}</strong></p>
+        <p className="desc">会话：{titles.get(requestedApproval.chat) || (requestedApproval.chat === cid ? title : "其他会话")} · 工具：<strong>{requestedApproval.tool}</strong></p>
         <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗会拒绝此次调用，墨港不会替你同意。</p>
         {requestedApproval.tool === "AskUserQuestion" ? <NativeQuestions key={requestedApproval.id} input={requestedApproval.input} respond={respondApproval} busy={!!approvalBusy}/> : <>
         <pre className="approvalInput" aria-label="工具调用参数">{requestedApproval.input}</pre>
-        {approvalBatch.items.length > 1 && <small>另有 {approvalBatch.items.length - 1} 项等待审批。</small>}
         <div className="modalactions"><button className="quiet" disabled={!!approvalBusy} onClick={() => respondApproval("deny")} autoFocus>拒绝</button><button className="primary" disabled={!!approvalBusy} onClick={() => respondApproval("allow")}>仅允许此次</button></div>
         </>}
+        <div className="approvalQueueFooter">
+          <small>{approvalQueue.length > 1 && `另有 ${approvalQueue.length - 1} 项待审批。`}</small>
+          <button type="button" className="quiet" onClick={deferApproval} disabled={!!approvalBusy}>稍后处理</button>
+        </div>
       </Modal>}
       {!modal && !requestedApproval && toast && (
         <div className="toast" role="status">

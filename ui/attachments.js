@@ -1,7 +1,5 @@
-export const MAX_FILES = 4;
-export const MAX_ONE = 5 * 1024 * 1024;
-export const MAX_TOTAL = 12 * 1024 * 1024;
-export const attachmentLimitLabel = "最多 4 个，单个 5 MiB，合计 12 MiB";
+export const MAX_TOTAL = 32 * 1024 * 1024;
+export const attachmentLimitLabel = "本机附件上传合计上限为 32 MiB";
 
 export function clipboardFiles(event) {
   const data = event.clipboardData;
@@ -9,14 +7,12 @@ export function clipboardFiles(event) {
   return Array.from(data?.items || []).filter(i => i.kind === "file").map(i => i.getAsFile()).filter(Boolean);
 }
 
-export function readFiles(files, count, remaining) {
-  if (count + files.length > MAX_FILES) throw Error("一次最多添加 4 个附件。");
+export function readFiles(files, remaining) {
   for (const file of files) {
     if (!file.name || file.name.length > 180) throw Error("附件名称无效。");
-    if (file.size > MAX_ONE) throw Error("单个附件不能超过 5 MiB。");
     remaining -= file.size;
   }
-  if (remaining < 0) throw Error("附件合计不能超过 12 MiB。");
+  if (remaining < 0) throw Error("本机附件上传合计上限为 32 MiB；更大的文件可用路径交给 Claude Code。");
   return Promise.all(files.map(f => new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve({ name: f.name, size: f.size, data: String(reader.result).split(",", 2)[1], mime: f.type });

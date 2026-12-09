@@ -52,11 +52,11 @@ def alive(pid):
         k.CloseHandle(wintypes.HANDLE(h))
 
 
-def native_status(sid, folder):
+def native_status(sid, folder=None):
     if not sid:
         return None
     d = config_home() / "sessions"
-    target = os.path.normcase(os.path.normpath(str(folder)))
+    target = os.path.normcase(os.path.normpath(str(folder))) if folder is not None else None
     if not local_entry(d, stat.S_ISDIR):
         return None
     for p in d.glob("*.json"):
@@ -73,7 +73,7 @@ def native_status(sid, folder):
                 or type(pid) != int
                 or str(pid) != p.stem
                 or not isinstance(cwd, str)
-                or os.path.normcase(os.path.normpath(cwd)) != target
+                or target is not None and os.path.normcase(os.path.normpath(cwd)) != target
                 or is_reader(pid)
                 or not alive(pid)
             ):
@@ -155,7 +155,6 @@ class Console:
         self.rev = self.size = 0
         self.finished = False
         self.released = False
-        self.touched = time.monotonic()
         try:
             self.pty = PTY(*dimensions(data), backend=Backend.ConPTY)
             env = {**cli_env(), "TERM": "xterm-256color"}
@@ -187,8 +186,7 @@ class Console:
                         while self.size > 524288:
                             _, old = self.buffer.popleft()
                             self.size -= len(old)
-                    stale = time.monotonic() - self.touched > 120
-                if not running and not data or stale:
+                if not running and not data:
                     break
                 time.sleep(0.015 if data else 0.045)
         except (OSError, RuntimeError, EOFError):
@@ -230,7 +228,6 @@ class Console:
 
     def poll(self, after):
         with self.lock:
-            self.touched = time.monotonic()
             lost = bool(self.buffer and after < self.buffer[0][0] - 1)
             packets = []
             size = 0
@@ -253,7 +250,6 @@ class Console:
         with self.lock:
             if self.finished:
                 raise Problem("终端已退出。", 409)
-            self.touched = time.monotonic()
             if (
                 set(data) == {"text"}
                 and isinstance(data["text"], str)

@@ -350,11 +350,18 @@ def test_terminal_print_exclusion_and_real_native_ui(lab):
     )
     run(lab, c, "PINE-27")
     sid = lab.api("chats/" + c + "/identity")["id"]
-    r = lab.api(path, "POST", {})
+    other = new(lab, "与终端并行的会话", p)
+    other_run = lab.turn(other, "SLOW_REQUEST")
+    r = lab.api(path, "POST", {})  # A different live print session does not block a terminal.
     term = path + "/" + r["lease"]
     assert r["mode"] == "resume"
     try:
-        assert lab.api("health")["terminalChat"] == c
+        assert lab.api("health")["terminalChats"] == [c]
+        assert {entry["id"] for entry in lab.api("runs")["runs"]} == {other_run}
+        lab.api(f"runs/{other_run}/stop", "POST", {})
+        assert lab.finish(other_run)[0]["state"] == "stopped"
+        assert lab.finish(lab.turn(other, "并行终端测试"))[0]["state"] == "done"
+        assert lab.api(path)["kind"] == "owned"
         reject(409, lambda: lab.turn(c, "NEVER_SENT"))
         reject(409, lambda: lab.api("chats/" + c, "PATCH", {"archived": True}))
         reject(400, lambda: lab.api(term + "/input", "POST", {"cols": 1, "rows": 9}))

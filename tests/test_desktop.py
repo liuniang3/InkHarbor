@@ -348,8 +348,7 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
         complete_file_dialog(file_dialog(lab), sample)
         invoke.result(timeout=8)
         control(app, "Button", "移除 桌面附件.txt")
-        control(app, "Edit", "消息").type_keys("FILE_MARKER")
-        app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
+        send_desktop_text(app, "FILE_MARKER")
         control(app, "Text", "材料摘要：南山样本。", 30)
         until(lambda: not lab.api("health")["busy"])
         # The WebView menu exposes keyboard activation (not always InvokePattern).
@@ -365,8 +364,7 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
         )
     gate = lab.mock.markdown_continue = threading.Event()
     try:
-        control(app, "Edit", "消息").type_keys("MARKDOWN_STREAM_QA")
-        app.child_window(title="发送", control_type="Button").wait("exists visible enabled", timeout=10).invoke()
+        send_desktop_text(app, "MARKDOWN_STREAM_QA")
         until(lambda: lab.api("health")["busy"])
         g.PostMessage(w, c.WM_CLOSE, 0, 0)
         until(lambda: not g.IsWindowVisible(w))
@@ -377,5 +375,36 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
         until(lambda: not lab.api("health")["busy"], 30)
         assert not g.IsWindowVisible(w) and lab.second("open") == 0
         control(app, "Text", "排版完成。", 20)
+    finally:
+        gate.set()
+
+
+def test_tray_exit_confirms_and_stops_all_live_sessions(desktop):
+    import threading
+    import win32gui as g, win32con as c
+    from pywinauto import Desktop as UI
+
+    lab = desktop
+    w = lab.window()
+    app = UI(backend="uia").window(handle=w)
+    until(lambda: lab.api("desktop/preferences")["ready"])
+    gate = lab.mock.markdown_continue = threading.Event()
+    ids = [lab.api("chats", "POST", {})["id"] for _ in range(2)]
+    runs = [lab.turn(cid, "MARKDOWN_STREAM_QA") for cid in ids]
+    try:
+        for rid in runs:
+            until(lambda: lab.api(f"runs/{rid}")["text"])
+        g.PostMessage(w, c.WM_CLOSE, 0, 0)
+        until(lambda: not g.IsWindowVisible(w))
+        # Same native dispatcher as the tray's Quit command (desktop/shell.h).
+        g.PostMessage(w, c.WM_APP + 41, 7, 0)
+        control(app, "Button", "停止任务并退出").invoke()
+        assert lab.proc.wait(timeout=25) == 0
+        gate.set()
+        lab.start()
+        assert lab.api("runs")["runs"] == []
+        for cid in ids:
+            saved = lab.api(f"chats/{cid}")["messages"][-1]
+            assert saved["state"] == "stopped" and "流式预览" in saved["text"]
     finally:
         gate.set()

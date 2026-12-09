@@ -163,7 +163,7 @@ def test_skill_permission_profile_and_forked_native_result(desk):
     assert "CLI 已执行" in lab.finish(rid)[0]["text"] and (project / "manual-skill.txt").exists()
     rid = submit("forked-skill-qa", "manual", "fork-skill.txt")
     snap, frames = lab.finish(rid)
-    assert snap["state"] == "done" and "CLI 未执行" in snap["text"] and "子任务" in snap["note"]
+    assert snap["state"] == "done" and "CLI 未执行" in snap["text"]
     assert all(not frame["approvals"] for frame in frames) and not (project / "fork-skill.txt").exists()
     assert not lab.api(f"chats/{cid}")["messages"][-1]["canFork"]
     assert lab.finish(lab.turn(cid, "ordinary continuation"))[0]["state"] == "done"

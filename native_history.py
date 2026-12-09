@@ -6,12 +6,16 @@ import re
 import stat
 from datetime import datetime
 from pathlib import Path
+from attachments import MAX_TURN_BODY
 from metrics import Meter, totals, model_id, number
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 LINE_LIMIT = 2 * 1024**2
 MAX_FILE = 256 * 1024**2
 MAX_VISIBLE = 12 * 1024**2
+# A persisted user row can include inline attachments. This budget is separate
+# from the small rows shown by native-history import.
+RECOVERY_LINE_LIMIT = MAX_TURN_BODY + 2 * 1024**2
 INTERNAL = (
     "<local-command-",
     "<command-name>",
@@ -323,23 +327,17 @@ def display_path(path):
 
 
 def confirmed_turn(folder, sid, user_id):
-    """Read a bounded tail, ignoring incomplete/oversized records and copied fork history."""
-    cwd = os.path.normcase(os.path.normpath(folder))
+    """Fallback for a stream without result; verify the exact persisted user UUID."""
+    needle = user_id.encode('ascii')
     for path in transcript_paths(folder, sid):
         try:
             with path.open('rb') as f:
-                f.seek(0, os.SEEK_END)
-                if f.tell() > 16 * 1024**2:
-                    f.seek(-16 * 1024**2, os.SEEK_END)
-                    f.readline(LINE_LIMIT)
-                else:
-                    f.seek(0)
-                while line := f.readline(LINE_LIMIT + 1):
+                while line := f.readline(RECOVERY_LINE_LIMIT + 1):
                     if not line.endswith(b'\n'):
                         while line and not line.endswith(b'\n'):
                             line = f.readline(LINE_LIMIT)
                         continue
-                    if len(line) > LINE_LIMIT or user_id.encode('ascii') not in line:
+                    if len(line) > RECOVERY_LINE_LIMIT or needle not in line:
                         continue
                     try:
                         r = json.loads(line)
@@ -347,7 +345,6 @@ def confirmed_turn(folder, sid, user_id):
                         continue
                     if (isinstance(r, dict) and r.get('type') == 'user' and r.get('uuid') == user_id
                             and r.get('sessionId') == sid and not r.get('isSidechain') and not r.get('isMeta')
-                            and isinstance(r.get('cwd'), str) and os.path.normcase(os.path.normpath(r['cwd'])) == cwd
                             and isinstance(r.get('message'), dict) and r['message'].get('role') == 'user'):
                         return True
         except OSError:

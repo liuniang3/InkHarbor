@@ -16,7 +16,7 @@ function sortRows(rows, order, pinnedAt = () => 0) {
     ? (a.manualRank ?? -1) - (b.manualRank ?? -1) || fallback(a, b)
     : sortAt(a, b) || fallback(a, b));
 }
-export function WorkspaceSidebar({ projects, chats, state, pending, view, query, snippets, searching, openId, activeProject, runningId, posting,
+export function WorkspaceSidebar({ projects, chats, state, pending, view, query, snippets, searching, openId, activeProject, runningIds, posting,
   onChange, onSelect, onNew, onSessionMenu, onProjectMenu, onRename, onArchive, onReorder, popup }) {
   const hover = useRef(false), nav = useRef(null), dragging = useRef(null), pinFocus = useRef(null);
   const [mark, setMark] = useState(null), [now, setNow] = useState(Date.now());
@@ -105,7 +105,7 @@ export function WorkspaceSidebar({ projects, chats, state, pending, view, query,
     const label = model.byProject.get(chat.project)?.name || chat.workspaceName || PERSONAL.name;
     return <li key={chat.id}>
       <SessionRow chat={chat} selected={chat.id === openId} posting={posting} pinned={pinned} pinKey={sidebarKey("chats", chat.id)}
-        running={runningId === chat.id} project={label} depth={depth} now={now} inFlat={view.group === "flat" || pinned} snippet={snippets[chat.id]}
+        running={runningIds.has(chat.id)} project={label} depth={depth} now={now} inFlat={view.group === "flat" || pinned} snippet={snippets[chat.id]}
         onSelect={() => onSelect(chat)} onMenu={e => onSessionMenu(e, chat)} menuOpen={popup?.kind === "chat" && popup.target === chat.id}
         onRename={() => onRename(chat)} onPin={e => pin(e, "chats", chat.id, !pinned, chat.project)}
         onArchive={() => onArchive(chat, !chat.archived)} hover={hover} drag={drag("chats", chat.id, `${pinned}:${view.group === "flat" ? "*" : chat.project}`)} />

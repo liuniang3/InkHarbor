@@ -2,6 +2,7 @@ import os
 from playwright.sync_api import expect, sync_playwright
 
 from offline_lab import Lab
+from test_dsh_sessions import lab
 
 
 def test_recovery_activity_locator_terminal_and_autosizing(tmp_path):
@@ -90,3 +91,89 @@ def test_recovery_activity_locator_terminal_and_autosizing(tmp_path):
             browser.close()
     finally:
         lab.close()
+
+
+def test_parallel_navigation_and_approval_queue(lab):
+    import json
+    from test_dsh_browser import browser as edge, window, btn
+    from test_dsh_sessions import new
+
+    cfg = lab.cfg / 'settings.json'
+    settings = json.loads(cfg.read_text('utf-8'))
+    cfg.write_text(json.dumps({**settings, 'permissions': {'ask': ['Write']}}), 'utf-8')
+    a, b = new(lab, '并行甲'), new(lab, '并行乙')
+    with sync_playwright() as pw:
+        br = edge(pw)
+        page, errors = window(br, lab)
+        box = page.get_by_role('textbox', name='消息', exact=True)
+        modal = page.get_by_role('dialog', name='Claude Code 请求工具权限')
+        btn(page, '并行甲').click()
+        box.fill('PERMISSION_QA_WRITE=parallel-a.txt')
+        box.press('Enter')
+        expect(modal).to_contain_text('parallel-a.txt', timeout=15000)
+        btn(modal, '稍后处理').click()
+        expect(btn(page, '待审批 1')).to_be_visible()
+        btn(page, '并行乙').click()
+        expect(box).to_be_enabled()
+        box.fill('PERMISSION_QA_WRITE=parallel-b.txt')
+        box.press('Enter')
+        expect(modal).to_contain_text('parallel-b.txt', timeout=15000)
+        expect(modal).to_contain_text('另有 1 项待审批')
+        assert {r['chat'] for r in lab.api('runs')['runs']} == {a, b}
+        btn(modal, '拒绝').click()
+        expect(btn(page, '待审批 1')).to_be_visible()
+        expect(page.get_by_text('权限验收：CLI 未执行。', exact=True)).to_be_visible(timeout=15000)
+        btn(page, '待审批 1').click()
+        expect(modal).to_contain_text('并行甲')
+        expect(modal).to_contain_text('parallel-a.txt')
+        btn(modal, '仅允许此次').click()
+        expect(modal).to_have_count(0)
+        btn(page, '并行甲').click()
+        expect(page.get_by_text('权限验收：CLI 已执行。', exact=True)).to_be_visible(timeout=15000)
+        assert not errors
+        assert (lab.root / 'workspace' / 'parallel-a.txt').is_file()
+        assert not (lab.root / 'workspace' / 'parallel-b.txt').exists()
+        br.close()
+
+
+def test_real_background_agent_activity_and_notification_approval(lab):
+    import json
+    import threading
+    from test_dsh_browser import browser as edge, window, btn
+    from test_dsh_sessions import new
+
+    cfg = lab.cfg / 'settings.json'
+    settings = json.loads(cfg.read_text('utf-8'))
+    cfg.write_text(json.dumps({**settings, 'permissions': {'ask': ['Write'], 'allow': ['Agent']}}), 'utf-8')
+    cid = new(lab, '后台任务验收')
+    gate = lab.mock.background_continue = threading.Event()
+    lab.mock.background_approval = True
+    try:
+        with sync_playwright() as pw:
+            br = edge(pw)
+            page, errors = window(br, lab)
+            btn(page, '后台任务验收').click()
+            box = page.get_by_role('textbox', name='消息', exact=True)
+            box.fill('INK_BG_AGENT_QA')
+            box.press('Enter')
+            activity = page.locator('details.turnActivity').last
+            expect(activity.locator('summary').first).to_contain_text('后台任务运行中', timeout=18000)
+            expect(page.get_by_text('主回复已产生，后台任务仍在执行。', exact=True)).to_be_visible()
+            # Keep the genuine Agent alive past the old two-second kill window.
+            assert not gate.wait(2.2)
+            assert lab.api('runs')['runs'][0]['phase'] == 'background'
+            gate.set()
+            modal = page.get_by_role('dialog', name='Claude Code 请求工具权限')
+            expect(modal).to_contain_text('after-child.txt', timeout=16000)
+            btn(modal, '仅允许此次').click()
+            expect(btn(page, '停止')).to_have_count(0, timeout=18000)
+            expect(page.get_by_text('主会话收到原生后台任务通知。', exact=False).first).to_be_visible()
+            activity.locator('summary').first.click()
+            expect(activity).to_contain_text('子代理结果：BLUE-19。')
+            assert (lab.root / 'after-child.txt').is_file()
+            reply = lab.api(f'chats/{cid}')["messages"][-1]
+            assert reply["state"] == "done" and reply["meta"]["nativeResults"] == 2
+            assert '子代理结果' not in reply["text"] and not errors
+            br.close()
+    finally:
+        gate.set()

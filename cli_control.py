@@ -68,6 +68,6 @@ def approval_preview(tool, tool_input):
         # Do not let terminal/control or bidi characters conceal the actual parameters.
         text = re.sub(r"[\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]",
                       lambda m: f"\\u{ord(m[0]):04x}", text)
-        return text if len(text.encode("utf-8")) <= 32768 else None
+        return text
     except (ValueError, UnicodeError, RecursionError):
         return None

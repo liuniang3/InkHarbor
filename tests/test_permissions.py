@@ -115,7 +115,7 @@ def test_stopping_retires_pending_approval(desk):
 
 def test_tool_approval_preview_never_truncates_and_exposes_invisible_characters():
     assert approval_preview("Write", {"path": "tool\u202eread"}) == '{\n  "path": "tool\\u202eread"\n}'
-    assert approval_preview("Write", {"content": "x" * 33000}) is None
+    assert json.loads(approval_preview("Write", {"content": "x" * 33000}))["content"] == "x" * 33000
     assert approval_preview("Write", ["not an object"]) is None
 
 

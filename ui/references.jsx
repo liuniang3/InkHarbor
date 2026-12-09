@@ -53,7 +53,7 @@ export function QuotePreview({ source, routeName, canAdd, accept, close }) {
   const length = Array.from(source.text).length;
   const [selection, setSelection] = useState(null);
   const [start, end] = selection || [0, length];
-  const valid = end > start && end - start <= 6000;
+  const valid = end > start;
   return <>
     <p className="desc"><b>{source.title}</b> · {source.role === "user" ? "你的消息" : "Claude 的回答"}</p>
     <label className="fieldlabel">引用原文（可选中其中一段）
@@ -63,7 +63,7 @@ export function QuotePreview({ source, routeName, canAdd, accept, close }) {
         setSelection(a < b ? [count(el.value.slice(0, a)), count(el.value.slice(0, b))] : null);
       }}/>
     </label>
-    <p className="quoteCount" aria-live="polite">{selection ? "已选" : "全文"} {end-start} 字{!valid ? " · 请选择不超过 6,000 字的一段" : ""}</p>
+    <p className="quoteCount" aria-live="polite">{selection ? "已选" : "全文"} {end-start} 字</p>
     <p className="desc">点击「发送」后，只有上面{selection ? "选中的文字" : "这段原文"}会随提问发给「<b>{routeName || "未连接"}</b>」。相邻消息、附件和项目文件不会随引用附上。</p>
     <div className="modalactions"><button className="quiet" onClick={close}>取消</button><button className="primary" disabled={!canAdd || !valid} onClick={() => accept(start, end)}>附到本轮草稿</button></div>
   </>;

@@ -41,6 +41,9 @@ class Mock(BaseHTTPRequestHandler):
             if m.get("role") == "user"
         ]
         last = user[-1] if user else ""
+        tail = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), [])
+        permission_result = next((b for b in tail if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(tail, list) else None
+        prior_input = user[-2] if permission_result and len(user) >= 2 else ""
         self.server.calls.append(
             {
                 "prompt": "\n".join(b['text'] for value in user for b in (
@@ -75,6 +78,23 @@ class Mock(BaseHTTPRequestHandler):
                     },
                 },
             )
+        finalize_retry = "RETRY_FINAL_QA" in prior_input
+        if "RETRY_TRANSIENT_QA" in last or finalize_retry:
+            transient = not finalize_retry
+            n = getattr(self.server, "retry_counts", {}).get(transient, 0) + 1
+            if not hasattr(self.server, "retry_counts"):
+                self.server.retry_counts = {}
+            self.server.retry_counts[transient] = n
+            self.server.retry_times = getattr(self.server, "retry_times", []) + [(transient, time.monotonic())]
+            if not transient or n == 1:
+                b = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "offline retry quota"}}).encode()
+                self.send_response(429)
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
         if "MOCK_429" in last:
             return self.sendjson(
                 429,
@@ -85,13 +105,52 @@ class Mock(BaseHTTPRequestHandler):
             )
         project_tool = None
         marker = next((m for m in reversed(user) if "NATIVE_READ_TARGET=" in m), None)
-        tail = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), [])
-        permission_result = next((b for b in tail if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(tail, list) else None
-        prior_input = user[-2] if permission_result and len(user) >= 2 else ""
         approval_marker = last if "PERMISSION_QA_" in last else prior_input if "PERMISSION_QA_" in prior_input else None
+        child_run = "INK_BG_CHILD_QA" in last
+        background = "INK_BG_AGENT_QA" in last or "INK_BG_COMMAND_QA" in last
+        notification = any("INK_BG_AGENT_QA" in m or "INK_BG_COMMAND_QA" in m for m in user) and (
+            "<task-notification>" in last or "<task-notification>" in prior_input
+        )
         # CLI may coalesce a previous local command and the next user block. A
         # prior command's arguments are context, not another requested write.
-        if isinstance(tail, list) and tail and isinstance(tail[-1], dict) and tail[-1].get("text") in ("ordinary continuation", "continue after a forked Skill"):
+        prelude = ""
+        if "RETRY_FINAL_QA" in last and not permission_result:
+            prelude = "429 之前已收到的正文。"
+            project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Read", "input": {
+                "file_path": str(self.server.retry_source)}}
+            txt = ""
+        elif child_run:
+            gate = getattr(self.server, "background_continue", None)
+            if gate is not None:
+                gate.wait(30)
+            txt = "子代理结果：BLUE-19。"
+        elif notification:
+            if getattr(self.server, "background_approval", False) and not permission_result:
+                project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Write", "input": {
+                    "file_path": str(self.server.fixture_root / "after-child.txt"), "content": "from the native notification turn"}}
+            txt = "主会话收到原生后台任务通知。"
+        elif background and not permission_result:
+            agent = "INK_BG_AGENT_QA" in last
+            project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Agent" if agent else "Bash", "input": (
+                {"description": "验收后台子代理", "subagent_type": "general-purpose", "prompt": "INK_BG_CHILD_QA", "run_in_background": True} if agent else
+                {"description": "验收后台命令", "command": "sleep 3; printf BG-SHELL-19", "run_in_background": True}
+            )}
+            txt = ""
+        elif permission_result and "INK_BG_" in prior_input:
+            txt = "主回复已产生，后台任务仍在执行。"
+        elif "LINK_READ_QA" in last or "LINK_READ_QA" in prior_input:
+            if permission_result:
+                txt = "已原生读取链接目标记录。" if "SYNTHETIC_LINK_FILE_BLUE_19" in json.dumps(permission_result) else "未找到链接目标记录。"
+            else:
+                import re
+                files = re.search(r'墨港定位信息：(.*?)〕', "\n".join(b.get('text', '') for b in tail if isinstance(b, dict) and b.get('type') == 'text'))
+                locator = json.loads(files[1]) if files else {}
+                sessions = locator.get("Claude Code 原生会话", [])
+                paths = [p for session in sessions for p in session.get("jsonl", [])]
+                if paths:
+                    project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Read", "input": {"file_path": paths[0]}}
+                txt = "缺少可用路径。"
+        elif isinstance(tail, list) and tail and isinstance(tail[-1], dict) and tail[-1].get("text") in ("ordinary continuation", "continue after a forked Skill"):
             txt = "收到。这里是本机验收回复，不消耗线上额度。"
         elif "OUTPUT_SHELL_QA" in last or "OUTPUT_SHELL_QA" in prior_input:
             if permission_result:
@@ -247,10 +306,16 @@ class Mock(BaseHTTPRequestHandler):
 
         try:
             emit("message_start", message=msg)
+            index = 0
             if project_tool:
+                if prelude:
+                    emit("content_block_start", index=0, content_block={"type": "text", "text": ""})
+                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": prelude})
+                    emit("content_block_stop", index=0)
+                    index = 1
                 emit(
                     "content_block_start",
-                    index=0,
+                    index=index,
                     content_block={
                         "type": "tool_use",
                         "id": project_tool["id"],
@@ -260,7 +325,7 @@ class Mock(BaseHTTPRequestHandler):
                 )
                 emit(
                     "content_block_delta",
-                    index=0,
+                    index=index,
                     delta={
                         "type": "input_json_delta",
                         "partial_json": json.dumps(project_tool["input"]),
@@ -289,7 +354,7 @@ class Mock(BaseHTTPRequestHandler):
                             delta={"type": "text_delta", "text": txt[i : i + 3]},
                         )
                         time.sleep(0.33 if "SLOW_REQUEST" in last else 0.10)
-            emit("content_block_stop", index=0)
+            emit("content_block_stop", index=index)
             emit(
                 "message_delta",
                 delta={
@@ -307,7 +372,7 @@ class Mock(BaseHTTPRequestHandler):
 
 
 class Lab:
-    def __init__(self, root, exe=None):
+    def __init__(self, root, exe=None, *, retries=0):
         self.root = pathlib.Path(root)
         # Keep native project discovery inside the synthetic checkout, even under a real user's TEMP.
         subprocess.run(["git", "init", "-q", str(self.root)], check=True, stdin=subprocess.DEVNULL)
@@ -388,7 +453,7 @@ class Lab:
                 "DISABLE_TELEMETRY": "1",
                 "DO_NOT_TRACK": "1",
                 "ANTHROPIC_AUTH_TOKEN": "offline-invalid-fixture",
-                "CLAUDE_CODE_MAX_RETRIES": "0",
+                "CLAUDE_CODE_MAX_RETRIES": str(retries),
                 "HTTP_PROXY": "http://127.0.0.1:1",
                 "HTTPS_PROXY": "http://127.0.0.1:1",
                 "ALL_PROXY": "http://127.0.0.1:1",
@@ -525,12 +590,20 @@ def fake_cli():
     user = json.loads(sys.stdin.readline())
     text = user['message']['content'][0]['text']
     emit({'type': 'system', 'subtype': 'init', 'session_id': sid if text != 'BAD_INIT' else str(uuid.uuid4()), 'permissionMode': 'plan'})
-    if text != 'NO_JOURNAL':
+    if text not in ('NO_JOURNAL', 'RESULT_NO_JOURNAL', 'ERROR_NO_JOURNAL'):
         with path.open('a', encoding='utf8') as f:
-            f.write(json.dumps({'type': 'user', 'sessionId': sid, 'cwd': str(folder),
-                                'uuid': user.get('uuid', str(uuid.uuid4())), 'message': user['message']}) + '\n')
+            row = {'type': 'user', 'sessionId': sid, 'cwd': str(folder),
+                   'uuid': user.get('uuid', str(uuid.uuid4())), 'message': user['message']}
+            if text == 'RESULT_NO_UUID':
+                row.pop('uuid')
+                row['cwd'] += '/different-spelling'
+            if text == 'STOP_LARGE_JOURNAL':
+                row['message']['content'].append({'type': 'image', 'source': {'data': 'a' * (3 * 1024**2)}})
+            f.write(json.dumps(row) + '\n')
+            if text == 'STOP_LARGE_JOURNAL':
+                f.write((' ' * (512 * 1024) + '\n') * 34)
     emit({'type': 'assistant', 'message': {'id': 'fixture', 'content': [{'type': 'text', 'text': '已生成的正文'}]}})
-    if text in ('STOP', 'NO_JOURNAL', 'BAD_INIT'):
+    if text in ('STOP', 'NO_JOURNAL', 'BAD_INIT', 'STOP_LARGE_JOURNAL'):
         time.sleep(30)
         return
     if text == 'HEARTBEAT':
@@ -559,7 +632,8 @@ def fake_cli():
         system('hook_response', hook_name='FixtureHook', outcome='success', output='key=not-personal')
     if text == 'IDLE':
         time.sleep(30)
-    if text == 'ERROR_LINGER':
+    has_error = text in ('ERROR_LINGER', 'ERROR_NO_JOURNAL')
+    if has_error:
         print('fixture stderr Authorization: Bearer sk-ant-fixture-secret', file=sys.stderr, flush=True)
         emit({'type': 'assistant', 'error': 'rate_limit', 'message': {'id': 'error', 'content': [
             {'type': 'text', 'text': 'API Error: Request rejected (429) · Upstream rate limit exceeded, please retry later'}]}})
@@ -567,11 +641,23 @@ def fake_cli():
     if linger:
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
         (folder / 'fixture-child.pid').write_text(str(child.pid))
-    emit({'type': 'result', 'subtype': 'error_during_execution' if text == 'ERROR_LINGER' else 'success',
-          'session_id': sid, 'is_error': text == 'ERROR_LINGER',
+        emit({'type': 'system', 'subtype': 'task_started', 'task_id': 'linger', 'description': 'Background fixture'})
+    emit({'type': 'result', 'subtype': 'error_during_execution' if has_error else 'success',
+          'session_id': str(uuid.uuid4()) if text == 'RESULT_WRONG_ID' else sid, 'is_error': has_error,
           'usage': {'input_tokens': 123, 'output_tokens': 45}, 'total_cost_usd': 0.25})
     if linger:
-        time.sleep(30)
+        until = time.monotonic() + 16
+        while not (folder / 'release-fixture-child').exists() and time.monotonic() < until:
+            time.sleep(.03)
+        child.terminate()
+        child.wait(5)
+        emit({'type': 'system', 'subtype': 'task_notification', 'task_id': 'linger',
+              'status': 'completed', 'summary': 'Fixture child completed'})
+        if not has_error:
+            emit({'type': 'system', 'subtype': 'init', 'session_id': sid})
+            emit({'type': 'assistant', 'message': {'id': 'follow', 'content': [{'type': 'text', 'text': '已收到后台结果'}]}})
+            emit({'type': 'result', 'subtype': 'success', 'session_id': sid, 'is_error': False,
+                  'usage': {'input_tokens': 123, 'output_tokens': 45}, 'total_cost_usd': 0.25})
 
 
 if __name__ == '__main__' and sys.argv[1:2] == ['--fake-cli']:

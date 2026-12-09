@@ -92,7 +92,10 @@ PingCodes 官方订阅页和 API 可达性单独检查，未发送个人登录�
 
 ## v1.10.3 回归
 
-- `tests/test_turn_recovery.py` 用 `offline_lab.py --fake-cli` 模拟实际进程和原生 JSONL：提前停止、记录缺失、init ID 不符、停止后的分叉续聊、带子进程的终态（含 429）、事件空闲超时，以及活动层次、输出裁剪和凭证过滤。
+- `tests/test_turn_recovery.py` 用 `offline_lab.py --fake-cli` 模拟实际进程和原生 JSONL：提前停止、记录缺失、init ID 不符、停止后的分叉续聊、带子进程的终态（含 429）、JSONL 不可用时由一致的 init/result 绑定，以及活动层次、输出裁剪和凭证过滤。
 - `tests/test_turn_browser.py` 使用 Edge 和隔离官方 CLI 验证链接回执（不含未选正文）、原生 ID 与复制续聊命令、活动在生成及重载后可查看，以及中文组合输入、防误发、文本增高、视口上限、面板变化与斜杠菜单。`tests/test_references.py`、`tests/test_dsh_sessions.py` 核对可见回执与实际发送定位信息。
-- `tests/test_routes.py` 检验供应商变化显示并继续原生会话，`tests/test_slash.py` 覆盖首轮原生命令附材料和链接、发送恢复归档；权限用例覆盖首次确认后无需重复确认。不使用线上模型额度。
+- `tests/test_routes.py` 检验供应商变化显示并继续原生会话，`tests/test_slash.py` 覆盖首轮原生命令附材料和链接、发送恢复归档；权限用例覆盖首次确认后无需重复确认。这些自动化用例不使用线上模型额度。
 - 本地候选用正常 NSIS 流程构建，不执行覆盖安装；可从安装包提取 `InkHarbor-install.tmp`，与 `InkHarbor.exe` 对比 SHA-256 后改名，用 `--data-dir` 启动隔离 EXE。不得打开真实会话、签名或发布候选。
+
+- 追加验证：官方 2.1.337 接回环模拟服务时，Agent 和 Bash 首个 `result` 后仍能运行，随后 `task_notification` 能触发原生后续轮。浏览器回归覆盖后续工具审批、子代理活动、停一轮不影响另一轮、跨会话审批、终端互斥，以及显式退出时保存各轮已收到的内容。
+- 对回环服务注入临时与持续 429，核对只有官方 CLI 按 `Retry-After` 再发模型请求；临时限流可恢复，持续限流能保留正文及原错误。显式挂起夹具确保墨港不会在首个 `result` 后强杀子进程。

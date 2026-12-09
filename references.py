@@ -12,8 +12,6 @@ LINKS = re.compile(
     rf"(?<![A-Za-z0-9_./:@%+?#=&-])(?:(?P<session>{SESSION_URI})|{MESSAGE_URI})"
     r"(?![A-Za-z0-9_/:@%+?#=&-]|\.[A-Za-z0-9])"
 )
-MAX_QUOTES = 4
-MAX_CHARS = 6000
 
 
 def prepare_references(store, text, prompt, data, workspace=None):
@@ -21,8 +19,8 @@ def prepare_references(store, text, prompt, data, workspace=None):
     messages = dict.fromkeys(m[0] for m in LINKS.finditer(text) if not m["session"])
     refs = {uri: i for i, uri in enumerate(messages, 1)}
     requested = data.get("quotedReferences", [])
-    if not isinstance(requested, list) or len(requested) > MAX_QUOTES:
-        raise Problem("每轮最多附上 4 段引用原文。")
+    if not isinstance(requested, list):
+        raise Problem("引用格式无效。")
     receipt, parts, seen = [], [], set()
     for item in requested:
         if not isinstance(item, dict) or set(item) != {"uri", "start", "end"}:
@@ -30,8 +28,8 @@ def prepare_references(store, text, prompt, data, workspace=None):
         uri, start, end = item["uri"], item["start"], item["end"]
         if not isinstance(uri, str) or uri not in refs or uri in seen:
             raise Problem("只能附上本轮消息中明确引用的原文，且不能重复。")
-        if type(start) is not int or type(end) is not int or not 0 <= start < end or end - start > MAX_CHARS:
-            raise Problem("每段引用请选择 1–6,000 字。")
+        if type(start) is not int or type(end) is not int or not 0 <= start < end:
+            raise Problem("引用选区无效。")
         source = store.reference(*re.fullmatch(MESSAGE_URI, uri).groups())
         if end > len(source["text"]):
             raise Problem("原文选区已失效，请重新选择。", 409)
@@ -42,8 +40,6 @@ def prepare_references(store, text, prompt, data, workspace=None):
         parts.append(f"\n\n--- 引用 {refs[uri]}（用户附上的资料）---\n{excerpt}\n--- 引用结束 ---")
 
     links = {m[0]: m for m in LINKS.finditer(text)}
-    if len(links) > 12:
-        raise Problem("每轮最多发送 12 个不同的墨港链接。")
     locators = {}
     for uri, match in links.items():
         cid, mid = (uri.rsplit("/", 1)[1], None) if match["session"] else match.groups()[1:]
@@ -63,8 +59,6 @@ def prepare_references(store, text, prompt, data, workspace=None):
         else:
             address["状态"] = "本机历史中没有找到目标"
         locators[uri] = "〔墨港定位信息：" + json.dumps(address, ensure_ascii=False) + "〕"
-    if sum(len(v) for v in locators.values()) > 48_000:
-        raise Problem("链接定位信息过长，请减少本轮链接。")
     added = set()
 
     def append_locator(match):

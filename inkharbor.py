@@ -266,6 +266,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem("无效的工具权限答复。")
                 d.approval(m[1], m[2], body["decision"], body.get("answers"))
                 return self.reply(200, {"ok": True})
+            if p == "/api/runs" and method == "GET":
+                try:
+                    after = int(parse_qs(u.query).get("after", ["-1"])[0])
+                except ValueError:
+                    raise Problem("版本无效。")
+                return self.reply(200, d.run_index(after))
             m = re.fullmatch("/api/runs/" + UUID + "(/stop)?", p)
             if m:
                 j = d.job(m[1])
@@ -280,10 +286,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise Problem("版本无效。")
                     return self.reply(200, j.snapshot(after))
             if p == "/api/quit" and method == "POST":
-                self.body()
+                options = self.body()
+                if options and (set(options) != {"stop"} or options["stop"] is not True):
+                    raise Problem("无效的退出请求。")
                 with d.lock:
-                    if d.active and d.active.state == "running" or d.terminal and not d.terminal.released:
-                        raise Problem("请先停止生成或关闭原生终端。", 409)
+                    if d.has_activity() and not options:
+                        raise Problem("仍有任务或终端在运行。", 409)
                     d.closing = True
                 self.reply(200, {"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -436,9 +444,7 @@ def main():
             while not d.closing:
                 time.sleep(30)
                 with d.lock:
-                    if time.monotonic() - server.touched > 15 * 60 and not (
-                        d.active and d.active.state == "running" or d.terminal and not d.terminal.released
-                    ):
+                    if time.monotonic() - server.touched > 15 * 60 and not d.has_activity():
                         d.closing = True
                     else:
                         continue

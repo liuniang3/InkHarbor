@@ -156,10 +156,10 @@ def test_web_access_boundaries(lab):
     [
         {},
         {"text": "a", "model": "--bad"},
-        {"text": "x" * (24001)},
+        {"text": "\ud800"},
         {"text": "x", "files": [{"name": "../note.md", "text": "a"}]},
         {"text": "x", "files": [{"name": "CON.txt", "text": "abc"}]},
-        {"text": "x", "files": [{"name": "n.txt", "text": "x" * (5 * 1024 * 1024 + 1)}]},
+        {"text": "x", "files": [{"name": "n.txt", "data": "%%%"}]},
         {"files": [{"name": "a.md", "text": "\0"}]},
         {"files": [{}] * 5},
     ],
@@ -175,6 +175,11 @@ def test_attachments_require_user_text(message):
         user_turn(
             {"text": message, "files": [{"name": "笔记.txt", "text": "附件内容"}]}
         )
+
+
+def test_long_prompt_keeps_exact_text():
+    text = "保持原文\n" * 6500
+    assert len(text) > 24_000 and user_turn({"text": text})[2] == text
 
 
 def test_native_attachment_stdin_has_no_inserted_instruction():

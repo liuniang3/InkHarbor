@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from attachments import AttachmentError, MAX_FILE_BYTES, StagedAttachments, decode_attachments
+from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, decode_attachments
 from engine import cli_stdin
 from offline_lab import Lab
 
@@ -39,9 +39,11 @@ def test_invalid_attachment_names(name):
 def test_attachment_size_and_encoding_rejected():
     with pytest.raises(AttachmentError, match='编码'):
         decode_attachments([{'name': 'x', 'data': 'data:not-base64'}])
-    huge = base64.b64encode(b'x' * MAX_FILE_BYTES).decode('ascii')
+    mb = base64.b64encode(b'x' * (1024 * 1024)).decode('ascii')
+    assert len(decode_attachments([{'name': 'x', 'data': mb}] * 6)) == 6
+    huge = base64.b64encode(b'x' * (MAX_TOTAL_BYTES // 2 + 1)).decode('ascii')
     with pytest.raises(AttachmentError, match='合计'):
-        decode_attachments([{'name': 'x', 'data': huge}] * 3)
+        decode_attachments([{'name': 'x', 'data': huge}] * 2)
 
 
 def test_true_cli_receives_image_document_and_native_file_reference(tmp_path):
