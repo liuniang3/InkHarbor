@@ -88,7 +88,13 @@ def test_projects_and_effort_in_browser(tmp_path):
             expect(msg).to_have_value("")
             pg.set_viewport_size({"width": 390, "height": 844})
             expect(button("切换项目")).to_be_visible()
-            expect(eff).to_be_visible()
+            more = button("更多输入选项")
+            if more.is_visible():
+                more.click()
+                expect(eff).to_be_visible()
+                pg.keyboard.press("Escape")
+            else:
+                expect(eff).to_be_visible()
             assert pg.evaluate("document.documentElement.scrollWidth <= innerWidth")
             proj()
             expect(field).to_be_visible()

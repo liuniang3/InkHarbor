@@ -153,6 +153,10 @@ __pycache__/
 !/diagnostics.py
 !/tests/test_turn_recovery.py
 !/ui/Activity.jsx
+!/ui/ComposerTools.jsx
+!/ui/responsive.css
 !/ui/ImagePreview.jsx
 .qa/
 !/tests/test_turn_browser.py
+
+!/tests/test_responsive_browser.py

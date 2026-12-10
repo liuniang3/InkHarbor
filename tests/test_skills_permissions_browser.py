@@ -145,7 +145,7 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             assert lab.api("chats/" + row["id"])["messages"][-2]["text"] == LITERAL_SKILL_DRAFT
 
             page.get_by_role("button", name="新建对话", exact=True).click()
-            expect(access).to_have_value("manual")
+            expect(access).to_have_value("bypassPermissions")  # Most recent choice, already confirmed globally.
             expect(box).to_have_value("")
             fixture_skill(project / ".claude", "new-skill-qa")
             box.fill("/reload-skills")
@@ -159,7 +159,14 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             box.press("Escape")
             box.fill("")
             page.set_viewport_size({"width": 390, "height": 844})
-            expect(access).to_be_in_viewport()
+            more = page.get_by_role("button", name="更多输入选项", exact=True)
+            if more.is_visible():
+                more.click()
+                expect(access).to_be_in_viewport()
+                expect(access).to_have_value("bypassPermissions")
+                page.keyboard.press("Escape")
+            else:
+                expect(access).to_be_in_viewport()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             trigger.click()
             expect(menu).to_be_visible()

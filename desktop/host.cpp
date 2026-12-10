@@ -16,6 +16,7 @@ using namespace ink;
 using Notify = int(WINAPI *)(int);
 namespace {
 constexpr UINT actionMsg = WM_APP + 41, trayMsg = WM_APP + 42, failMsg = WM_APP + 43, saveMsg = WM_APP + 44;
+constexpr UINT zoomMsg = WM_APP + 45;
 constexpr UINT startupTimer = 1, trayTimer = 2;
 constexpr PCWSTR title = L"墨港 InkHarbor";
 std::atomic<HWND> target{nullptr};
@@ -182,10 +183,31 @@ HRESULT configure(ICoreWebView2Controller *controller) {
     prefs->put_IsStatusBarEnabled(FALSE);
     prefs->put_AreDefaultContextMenusEnabled(FALSE);
     prefs->put_AreDefaultScriptDialogsEnabled(FALSE);
+    prefs->put_IsZoomControlEnabled(FALSE);  // The host handles the three explicit shortcuts below.
     ComPtr<ICoreWebView2Settings3> p3;
     if (SUCCEEDED(prefs.As(&p3)))
         p3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
     EventRegistrationToken reg{};
+    if (FAILED(hr = controller->add_AcceleratorKeyPressed(
+                   Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>([](auto *, auto *a) -> HRESULT {
+                       COREWEBVIEW2_KEY_EVENT_KIND kind{};
+                       UINT key = 0;
+                       if (FAILED(a->get_KeyEventKind(&kind)) || kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
+                           FAILED(a->get_VirtualKey(&key)) || !(GetKeyState(VK_CONTROL) & 0x8000) ||
+                           (GetKeyState(VK_MENU) & 0x8000))
+                           return S_OK;
+                       unsigned cmd = 0;
+                       if (key == VK_OEM_PLUS || key == VK_ADD) cmd = 1;
+                       if (key == VK_OEM_MINUS || key == VK_SUBTRACT) cmd = 2;
+                       if (key == '0' || key == VK_NUMPAD0) cmd = 3;
+                       if (cmd) {
+                           a->put_Handled(TRUE);
+                           // WebView callbacks are synchronous; call the controller after returning.
+                           PostMessageW(h.window, zoomMsg, cmd, 0);
+                       }
+                       return S_OK;
+                   }).Get(), &reg)))
+        return hr;
     if (FAILED(hr = v->add_NavigationStarting(
                    Callback<ICoreWebView2NavigationStartingEventHandler>([](auto *, auto *a) -> HRESULT {
                        Text url;
@@ -399,6 +421,20 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case zoomMsg:
+        if (h.ctl) {
+            constexpr double steps[]{.5, .67, .8, .9, 1., 1.1, 1.25, 1.5, 1.75, 2.};
+            double factor = 1.0;
+            if (SUCCEEDED(h.ctl->get_ZoomFactor(&factor))) {
+                double next = wp == 3 ? 1.0 : factor;
+                for (double step : steps) {
+                    if (wp == 1 && step > factor + .001) { next = step; break; }
+                    if (wp == 2 && step < factor - .001) next = step;
+                }
+                if (next != factor) h.ctl->put_ZoomFactor(next);
+            }
+        }
+        return 0;
     case saveMsg:
         if (h.save) {
             auto args = std::move(h.save);

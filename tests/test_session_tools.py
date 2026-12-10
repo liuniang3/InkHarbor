@@ -678,3 +678,35 @@ def test_terminal_stop_resume_and_native_clear(lab):
         gate.set()
         lab.api(term + "/close", "POST", {})
     assert run(lab, cid, "RECALL_MARKER")["text"] == "记得：PINE-27。"
+
+
+def test_terminal_queued_receipt_can_arrive_before_older_typed_prompt(tmp_path, monkeypatch):
+    from store import Store
+    from terminal_journal import TerminalJournal
+
+    sid = str(uuid.uuid4())
+    p = tmp_path / (sid + '.jsonl')
+    monkeypatch.setattr('terminal_journal.transcript_paths', lambda *_: [p] if p.exists() else [])
+    local = Store(tmp_path / 'history.sqlite3')
+    cid = local.create()
+    journal = TerminalJournal(tmp_path, sid, 'fixture')
+
+    def ingest(*items):
+        with p.open('a', encoding='utf-8') as out:
+            for item in items:
+                out.write(json.dumps({'sessionId': sid, 'uuid': str(uuid.uuid4()), **item}) + '\n')
+        local.save_terminal(cid, sid, 'fixture', journal.poll('busy'))
+        return local.detail(cid)['messages']
+
+    prefix = '2026-12-10T12:00:11.'
+    rows = ingest(dict(type='queue-operation', operation='enqueue', content='Q', timestamp=prefix+'269Z'))
+    queued = rows[0]['id']
+    assert rows[0]['state'] == 'queued'
+    rows = ingest(dict(type='user', message={'content':'A'}, promptSource='typed', timestamp=prefix+'018Z'),
+                  dict(type='assistant', message={'content':'A answer'}, timestamp=prefix+'293Z'),
+                  dict(type='system', subtype='turn_duration', timestamp=prefix+'307Z'),
+                  dict(type='user', message={'content':'Q'}, promptSource='queued', timestamp=prefix+'479Z'),
+                  dict(type='assistant', message={'content':'Q answer'}, timestamp=prefix+'907Z'))
+    assert [m['text'] for m in rows] == ['A', 'A answer', 'Q', 'Q answer']
+    assert rows[1]['meta']['replyTo'] == rows[0]['id']
+    assert rows[2]['id'] == rows[3]['meta']['replyTo'] == queued

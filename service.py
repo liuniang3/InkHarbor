@@ -426,8 +426,18 @@ class Desk:
         finally:
             self.clipboard_lock.release()
 
+    def checked_access(self, value, *, confirm=False):
+        if not isinstance(value, str) or not PERMISSION_NAME.fullmatch(value):
+            raise Problem("权限选项无效。")
+        access = canonical_access(value)
+        if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
+            if not confirm:
+                raise Problem("首次启用完全访问须确认。", 409)
+            self.store.set_prefs({"fullAccessConfirmed": "1"})
+        return access
+
     def prefs(self, data):
-        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed", "detailsWidth"}:
+        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed", "detailsWidth", "defaultAccess"}:
             raise Problem("设置字段无效。")
         if "defaultEffort" in data and (
             not isinstance(data["defaultEffort"], str)
@@ -440,6 +450,8 @@ class Desk:
             if data["fullAccessConfirmed"] is not True:
                 raise Problem("无效的完全访问确认。")
             data = {**data, "fullAccessConfirmed": "1"}
+        if "defaultAccess" in data:
+            data["defaultAccess"] = self.checked_access(data["defaultAccess"], confirm="fullAccessConfirmed" in data)
         return self.store.set_prefs(data)
 
     def add_project(self, path):
@@ -514,12 +526,9 @@ class Desk:
             route = self.guard.check()["routeId"]
             model = data.get("model", chat["model"])
             effort = data.get("effort", chat["effort"])
-            access = data.get("access", "manual")
-            if not model_id(model) or not isinstance(effort, str) or effort not in ("auto", *EFFORTS) or not isinstance(access, str) or not PERMISSION_NAME.fullmatch(access):
+            if not model_id(model) or not isinstance(effort, str) or effort not in ("auto", *EFFORTS):
                 raise Problem("无效的 CLI 启动选项。")
-            access = canonical_access(access)
-            if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
-                raise Problem("首次启用完全访问须确认。", 409)
+            access = self.checked_access(data.get("access", chat["access"] or "manual"))
             args = ["attach", attach_target(self.cmd, native, folder)] if ext else [
                 "--resume" if chat["native"] else "--session-id", native,
                 "--permission-mode", self.permissions.get(access, "default" if access == "manual" else access),
@@ -787,41 +796,45 @@ class Desk:
         key, value = data.get("key"), data.get("value")
         if key == "model" and not model_id(value) or key == "effort" and value not in ("auto", *EFFORTS):
             raise Problem("CLI 设置无效。")
-        native_mode = None
+        native_mode, saved = None, {}
         if key == "access":
-            if not isinstance(value, str) or not PERMISSION_NAME.fullmatch(value):
-                raise Problem("权限选项无效。")
-            value = canonical_access(value)
-            if value == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
-                raise Problem("首次启用完全访问须确认。", 409)
+            value = self.checked_access(value)
             native_mode = self.permissions.get(value, "default" if value == "manual" else value)
         elif key not in ("model", "effort"):
             raise Problem("未知设置。")
         with self.lock:
             chat = self.store.chat(cid)
             owner = self.writer(cid, chat["native"])
-            if key in ("model", "effort"):
+            if key == "access":
+                migrate = data.get("migrate") is True
+                saved["access"] = self.store.save_access(cid, value, migrate=migrate)
+                if migrate:
+                    return saved
+            else:
                 self.store.save_model_option(cid, key, value)
         if not owner or owner.chat != cid:
-            return {"applied": "next"}
+            return {"applied": "next", **saved}
         if isinstance(owner, Job):
-            return {"applied": owner.change_option(key, value, native_mode)}
+            return {"applied": owner.change_option(key, value, native_mode), **saved}
         # /model and /effort are the native commands. They may show a confirmation;
         # never press another key on behalf of a settings selection. There is no
         # native command that selects all possible TUI permission modes by name.
         if key == "access" and value != "plan":
-            return {"applied": "reconnect"}
+            return {"applied": "reconnect", **saved}
         command = "/plan" if key == "access" else f"/{key} {value}"
-        owner.submit(command)
-        return {"applied": "terminal"}
+        try:
+            owner.submit(command)
+        except Problem:
+            if key == "access":
+                return {"applied": "reconnect", **saved}
+            raise
+        return {"applied": "terminal", **saved}
 
     def submit(self, cid, data):
         text, files, prompt, model = user_turn(data)
         names = [item.name for item in files]
-        access = data.get("access", "manual")
-        if not isinstance(access, str):
+        if "access" in data and not isinstance(data["access"], str):
             raise Problem("工具权限选项无效。")
-        access = canonical_access(access)
         skill = data.get("skill")
         invocation = parse_native_slash(text, skill)
         slash = invocation[0] if invocation and invocation[0] in NATIVE_SLASH and skill is None else None
@@ -836,6 +849,8 @@ class Desk:
                 if not owner:
                     if native_status(chat["native"]):
                         raise Problem("此原生会话正在使用。", 409)
+                    access = self.checked_access(data.get("access", chat["access"] or "manual"),
+                                                 confirm=data.get("confirmFullAccess") is True)
                     return self._start_print(cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation)
                 if not isinstance(owner, Job) or owner.chat != cid:
                     raise Problem("此原生会话正在使用。", 409)
@@ -870,12 +885,6 @@ class Desk:
         effort = data.get("effort", chat["effort"])
         if not isinstance(effort, str) or effort not in ("auto", *EFFORTS):
             raise Problem("思考深度无效。")
-        if not PERMISSION_NAME.fullmatch(access):
-            raise Problem("工具权限选项无效。")
-        if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
-            if data.get("confirmFullAccess") is not True:
-                raise Problem("首次启用完全访问须确认。", 409)
-            self.store.set_prefs({"fullAccessConfirmed": "1"})
         if not self.cmd:
             raise Problem(self.version, 412)
         route = self.guard.check()["routeId"]

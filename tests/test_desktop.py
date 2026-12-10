@@ -408,3 +408,33 @@ def test_tray_exit_confirms_and_stops_all_live_sessions(desktop):
             assert saved["state"] == "stopped" and "流式预览" in saved["text"]
     finally:
         gate.set()
+
+
+def test_webview_zoom_shortcuts_resize_native_controls(desktop):
+    import win32gui as g, win32con as c
+    from pywinauto import Desktop as UI, keyboard
+
+    w = desktop.window()
+    app = UI(backend="uia").window(handle=w)
+    until(lambda: desktop.api("desktop/preferences")["ready"])
+    g.SetWindowPos(w, None, 0, 0, 930, 615, c.SWP_NOZORDER | c.SWP_NOMOVE)
+    UI(backend="win32").window(handle=w).set_focus()
+    control(app, "Edit", "消息").set_focus()
+    target = control(app, "Button", "添加材料")
+    original = target.rectangle().height()
+
+    def send(keys):
+        assert g.GetForegroundWindow() == w
+        keyboard.send_keys(keys, vk_packet=False, turn_off_numlock=False)
+
+    def height():
+        return target.rectangle().height()
+
+    send("^{VK_ADD}"); until(lambda: height() > original + 1)
+    first_step = height()
+    send("^{VK_ADD}"); until(lambda: height() > first_step + 1)
+    send("^{VK_SUBTRACT}"); until(lambda: abs(height() - first_step) <= 1)
+    send("^0"); until(lambda: abs(height() - original) <= 1)
+    send("^{VK_SUBTRACT}"); until(lambda: height() < original - 1)
+    send("^0"); until(lambda: abs(height() - original) <= 1)
+    assert not desktop.mock.calls

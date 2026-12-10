@@ -36,6 +36,19 @@ def order_messages(rows):
             replies.setdefault(target, []).append(row)
         else:
             base.append(row)
+    # CLI can flush a queue receipt before it writes the already-started typed
+    # prompt. Use native timestamps within each terminal run of rows, keeping
+    # print/history boundaries and insertion order for equal timestamps.
+    start = 0
+    while start < len(base):
+        if base[start].get("meta", {}).get("source") != "terminal":
+            start += 1
+            continue
+        end = start + 1
+        while end < len(base) and base[end].get("meta", {}).get("source") == "terminal":
+            end += 1
+        base[start:end] = sorted(base[start:end], key=lambda row: row["created"])
+        start = end
     return [item for row in base for item in (row, *replies.get(row["id"], ()))]
 
 
@@ -86,6 +99,7 @@ class Store:
                 )
             for name, sql in {
                 "created": "INTEGER", "archived": "INTEGER", "unread": "INTEGER NOT NULL DEFAULT 0",
+                "access": "TEXT",
                 "manual_rank": "INTEGER", "fork_source": "TEXT", "fork_native": "TEXT", "fork_anchor": "TEXT",
             }.items():
                 if name not in columns:
@@ -122,7 +136,7 @@ class Store:
                 "lastProject": None,
                 "fullAccessConfirmed": False,
                 **dict(self.db.execute(
-                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed', 'detailsWidth')"
+                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed', 'detailsWidth', 'defaultAccess')"
                 ).fetchall()),
             }
 
@@ -320,8 +334,9 @@ class Store:
         with self.lock, self.db:
             self.project(project, listed=True)
             self.db.execute(
-                "insert into chats(id,title,updated,project,effort,created) values(?,?,?,?,?,?)",
-                (cid, "新对话", stamp, project, self.prefs()["defaultEffort"], stamp),
+                "insert into chats(id,title,updated,project,effort,created,access) values(?,?,?,?,?,?,?)",
+                (cid, "新对话", stamp, project, self.prefs()["defaultEffort"], stamp,
+                 self.preference("defaultAccess") or "manual"),
             )
         return cid
 
@@ -338,10 +353,11 @@ class Store:
             if not tail:
                 raise Problem("没有可分叉的已完成回合。旧记录请先完成一次新回复。", 409)
             self.db.execute(
-                "insert into chats(id,title,updated,created,model,project,effort,route_key,fork_source,fork_native,fork_anchor) "
-                "values(?,?,?,?,?,?,?,?,?,?,?)",
+                "insert into chats(id,title,updated,created,model,project,effort,route_key,fork_source,fork_native,fork_anchor,access) "
+                "values(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new, (source["title"][:55] + "（分叉）"), stamp, stamp, source["model"], source["project"],
-                 source["effort"], source["route_key"], cid, source["native"], tail["native_anchor"]),
+                 source["effort"], source["route_key"], cid, source["native"], tail["native_anchor"],
+                 self.preference("defaultAccess") or "manual"),
             )
             self.db.executemany(
                 "insert into messages(id,chat,role,text,files,state,note,created,quotes,meta) values(?,?,?,?,?,?,?,?,?,?)",
@@ -453,6 +469,16 @@ class Store:
         column = {"model": "model", "effort": "effort"}[key]
         with self.lock, self.db:
             self.db.execute(f"update chats set {column}=? where id=?", (value, cid))
+
+    def save_access(self, cid, access, *, migrate=False):
+        with self.lock, self.db:
+            if migrate and (saved := self.chat(cid)["access"]) is not None:
+                return saved
+            self.db.execute("update chats set access=? where id=?", (access, cid))
+            if not migrate:
+                self.db.execute("insert into prefs(key,val) values('defaultAccess',?) "
+                                "on conflict(key) do update set val=excluded.val", (access,))
+        return access
 
     def stream_input_state(self, mid, state, note="", *, native=None, merged=None, anchor=None):
         with self.lock, self.db:

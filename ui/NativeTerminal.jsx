@@ -25,7 +25,7 @@ const statuses = {
   blocked: "等待处理",
   completed: "已完成",
 };
-export function NativeTerminal({ api, detail, health, options, changed, status }) {
+export function NativeTerminal({ api, detail, health, options, beforeStart, changed, status }) {
   const base = `chats/${detail.id}/terminal`;
   const [state, S] = useState(null),
     [lease, L] = useState(null),
@@ -71,6 +71,7 @@ export function NativeTerminal({ api, detail, health, options, changed, status }
     P(true);
     N("");
     try {
+      await beforeStart?.();
       const r = await api(base, "POST", {
         cols: 80,
         rows: 24,

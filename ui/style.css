@@ -131,16 +131,12 @@ textarea {
 .chips span,
 .modalactions button,
 .copy,
-.toolsleft,
-.attach,
 .composerfoot span,
-.modelpick,
 .send,
 .eyebrow,
 .loading,
 .popmenu button,
 .newchat span,
-.toolsleft label,
 .quiet {
   display: inline-flex;
   align-items: center;
@@ -205,8 +201,6 @@ textarea {
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: #c5d2c3 transparent;
   margin: 8px -3px 7px 0;
   padding: 2px 4px 7px 2px;
 }
@@ -381,8 +375,7 @@ textarea {
 .sidefoot i,
 .liveDot,
 .status i,
-.eyebrow i,
-.modeldot {
+.eyebrow i {
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -655,56 +648,6 @@ textarea {
 .composer textarea::placeholder {
   color: #818a81;
 }
-.composetools {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 5px;
-}
-.toolsleft {
-  gap: 9px;
-  min-width: 0;
-}
-.toolsleft > i {
-  width: 1px;
-  height: 15px;
-  background: #dce1d7;
-}
-.attach,
-.modelpick {
-  color: #596b5d;
-  font-size: 12px;
-}
-.attach {
-  padding: 6px;
-  border-radius: 6px;
-}
-.attach:hover {
-  background: #eff3ec;
-}
-.modelpick {
-  position: relative;
-  gap: 4px !important;
-}
-.modelpick select {
-  appearance: none;
-  background: none;
-  border: 0;
-  padding: 3px 16px 3px 4px;
-  font-size: 12px;
-  max-width: 107px;
-}
-.modelpick > svg {
-  position: absolute;
-  right: 0;
-  pointer-events: none;
-}
-.modeldot {
-  width: 6px;
-  height: 6px;
-  background: #829379;
-}
 .send {
   gap: 4px;
   padding: 7px 12px;
@@ -857,12 +800,7 @@ textarea {
   border: 1px solid var(--line);
   padding: 4px 8px;
 }
-.md table {
-  display: block;
-  max-width: 100%;
-  overflow: auto;
-  border-collapse: collapse;
-}
+.md table { border-collapse: collapse; }
 .md blockquote {
   margin: 10px 0;
   padding: 0 12px;
@@ -1255,9 +1193,6 @@ dialog::backdrop {
   .composer textarea {
     font-size: 16px;
   }
-  .toolsleft {
-    gap: 4px;
-  }
   .msg {
     margin-bottom: 18px;
   }
@@ -1397,13 +1332,6 @@ dialog::backdrop {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.effortpick > span {
-  font-size: 11px;
-  color: #617466;
-}
-.effortpick select {
-  padding-left: 0 !important;
-}
 .projectList {
   margin: 12px 0;
   max-height: 26vh;
@@ -1448,9 +1376,6 @@ dialog::backdrop {
 .projectHint {
   margin: 12px 0 0;
 }
-.effortpick select {
-  max-width: 65px;
-}
 .projectCrumb:hover {
   background: #e8eee2;
 }
@@ -1464,24 +1389,8 @@ dialog::backdrop {
   .crumb .projectCrumb svg {
     width: 13px;
   }
-  .toolsleft {
-    gap: 5px;
-  }
-  .toolsleft .attach {
-    gap: 3px;
-    padding-inline: 2px;
-  }
 }
 @media (max-width: 430px) {
-  .toolsleft .attach span {
-    display: none;
-  }
-  .toolsleft .attach {
-    padding-inline: 4px;
-  }
-  .toolsleft .modelpick {
-    gap: 2px !important;
-  }
   .crumb b {
     font-size: 12px;
   }

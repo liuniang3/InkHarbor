@@ -30,6 +30,7 @@ const duration = n => Number.isInteger(n) ? `${(n / 1000).toFixed(1)} 秒` : "�
 const stateLabel = { running: "进行中", done: "完成", error: "失败", stopped: "已停止" };
 const ReplyLinks = createContext(null);
 const EMPTY_OUTPUTS = [];
+const TURN_PITCH = 24;
 const streamPlugins = [remarkGfm, remarkInternalLinks];
 const settledPlugins = [remarkGfm, remarkReplyMath, remarkInternalLinks];
 const mathRender = [[rehypeKatex, { trust: false, maxExpand: 500, maxSize: 32 }]];
@@ -48,6 +49,8 @@ const mdComponents = {
     return image ? <ImageThumb image={image} className="markdownImage"/> : <span className="imagelabel">[图片：{alt || "不可用"}]</span>;
   },
   a: ReplyLink,
+  pre: ({ children }) => <pre tabIndex={0} aria-label="代码块">{children}</pre>,
+  table: ({ children }) => <div className="mdTableScroll" tabIndex={0} role="region" aria-label="表格横向滚动"><table>{children}</table></div>,
 };
 // Like DSH, defer TeX layout until the reply settles. Link actions read current
 // context separately so unrelated updates don't reparse settled replies.
@@ -78,10 +81,10 @@ function splitTurns(messages) {
 }
 function TurnNavigator({ turns, selected, go }) {
   const [preview, setPreview] = useState(null);
-  return <div className={rail.slot} aria-label="回合导航"><div className={cx(rail.frame, "dshTurnRail")}>
-    <div className={rail.scroller}><div className={rail.marks} style={{ height: turns.length * 14 }}>
+  return <div className={cx(rail.slot, "dshTurnSlot")} aria-label="回合导航"><div className={cx(rail.frame, "dshTurnRail")}>
+    <div className={rail.scroller}><div className={rail.marks} style={{ height: turns.length * TURN_PITCH }}>
       {turns.map((turn, i) => <button key={turn.id} type="button" className={cx(rail.mark, turn.id === selected && rail.markActive, turn.answer?.state === "running" && rail.markBusy, preview?.id === turn.id && rail.markPreview)}
-        style={{ top: i*14 }} aria-current={turn.id === selected ? "location" : undefined} aria-label={`第 ${i+1} 轮：${(turn.user?.text || "回复").slice(0, 72)}`}
+        style={{ top: i * TURN_PITCH }} aria-current={turn.id === selected ? "location" : undefined} aria-label={`第 ${i+1} 轮：${(turn.user?.text || "回复").slice(0, 72)}`}
         onFocus={() => setPreview(turn)} onBlur={() => setPreview(null)} onPointerEnter={() => setPreview(turn)} onPointerLeave={() => setPreview(null)}
         onClick={() => { setPreview(null); go(turn.id); }}/>)}</div></div>
     {preview && <div className={rail.preview} style={{ "--turn-preview-center": "50%" }} aria-hidden="true">

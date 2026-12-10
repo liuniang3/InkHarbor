@@ -68,10 +68,10 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         go.click()
         expect(panel.locator(".xterm")).to_be_visible(timeout=18000)
         expect(panel.get_by_text("结束终端连接")).to_be_visible()
-        expect(pg.get_by_text("通过原生终端 · 点击查看")).to_be_visible()
+        expect(btn(pg, "查看原生终端")).to_be_visible()
         lease = lab.api(f"chats/{cid}/terminal")["lease"]
         pg.get_by_role("tab", name="详情", exact=True).click()
-        expect(pg.get_by_text("通过原生终端 · 点击查看")).to_be_visible()
+        expect(btn(pg, "查看原生终端")).to_be_visible()
         assert lab.api(f"chats/{cid}/terminal")["lease"] == lease
         btn(pg, "新建对话").click()
         expect(pg.get_by_role("textbox", name="消息", exact=True)).to_be_enabled()
@@ -81,7 +81,7 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         expect(panel.locator(".xterm")).to_be_visible(timeout=12000)
         assert lab.api(f"chats/{cid}/terminal")["lease"] == lease
         btn(panel, "结束终端连接").click()
-        expect(pg.get_by_text("通过原生终端 · 点击查看")).to_have_count(0, timeout=12000)
+        expect(btn(pg, "查看原生终端")).to_have_count(0, timeout=12000)
         assert not lab.api("health")["terminalChats"]
         assert not errors
         br.close()
@@ -271,6 +271,14 @@ def test_terminal_same_process_with_live_journal_and_resize(lab):
             expect(send).to_have_attribute("data-terminal-ready", "true", timeout=15000)
             lease = lab.api(term)["lease"]
             before = lab.api(term)["cols"]
+            pg.set_viewport_size({"width": 550, "height": 300})
+            expect(panel.locator('.nativeScreen')).to_be_in_viewport(ratio=.99)
+            expect(btn(panel, "结束终端连接")).to_be_in_viewport(ratio=.99)
+            assert panel.evaluate("""(el) => { const r = el.getBoundingClientRect();
+              return el.contains(document.elementFromPoint(r.left + 9, r.top + 70)); }""")
+            pg.set_viewport_size({"width": 1440, "height": 880})
+            from test_turn_recovery import wait_for
+            wait_for(lambda: lab.api(term)["cols"] == before, 8)
             drag = handle.bounding_box()
             x, y = drag['x']+drag['width']/2, drag['y']+10
             pg.mouse.move(x, y); pg.mouse.down(); pg.mouse.move(x-103, y, steps=10); pg.mouse.up()
@@ -713,6 +721,7 @@ def test_active_print_options_attachments_and_same_resident_worker(lab):
             expect(pg.locator(".composerOptionNote")).to_contain_text("思考深度将在下一次模型请求生效")
             pg.get_by_label("工具权限", exact=True).select_option("plan")
             expect(pg.locator(".composerOptionNote")).to_contain_text("已将权限交给当前 CLI")
+            assert lab.api(chat)["access"] == "plan"
             box.fill("LIVE_METER_QA next model"); btn(pg, "发送").click()
             live_reply = pg.locator("article.fromClaude").filter(has_text="第一段实时计量。")
             expect(live_reply).to_be_visible(timeout=14000)
@@ -771,6 +780,8 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             lease = lab.api(term)["lease"]
             box.fill("LIVE_METER_QA PINE-27"); send.click()
             expect(btn(pg, "停止")).to_be_visible(timeout=12000)
+            from test_turn_recovery import wait_for
+            wait_for(lambda: any("LIVE_METER_QA" in call["prompt"] for call in lab.mock.calls), 12)
             pg.get_by_label("模型", exact=True).select_option("sonnet")
             expect(pg.locator(".composerOptionNote")).to_contain_text("已发送原生 /model")
             pg.get_by_label("思考深度", exact=True).select_option("max")
@@ -781,6 +792,7 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             box.fill("ATTACH_WIRE_QA terminal native image"); send.click()
             expect(box).to_have_value("")
             assert lab.api(term)["lease"] == lease and not lab.api("runs")["runs"]
+            expect(pg.locator("article.fromUser").last).to_contain_text("已送至 CLI · 排队中", timeout=12000)
             gate.set()
             expect(pg.locator("article.fromClaude").last.get_by_text("已收到原生附件验收请求。", exact=True)).to_be_visible(timeout=17000)
             thumb = btn(pg.locator("article.fromUser").last, "预览图片：终端 队列图.png")

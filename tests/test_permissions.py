@@ -206,3 +206,49 @@ def test_native_accept_edits_plan_dont_ask_and_auto(desk):
     submit('manual', 'PERMISSION_QA_WRITE=manual-native-rule-allows.txt', True)
     if 'auto' in settings['nativePermissionModes']:
         submit('auto', 'Simple offline automatic-mode connection check', True)
+
+
+
+def test_chat_permission_persists_independently_and_is_used_for_native_launch(desk):
+    lab, workspace, first = desk
+    # Simulate a pre-schema chat that still has an old WebView choice.
+    import sqlite3
+    with sqlite3.connect(lab.data / 'history.sqlite3') as db:
+        db.execute('update chats set access=NULL where id=?', (first,))
+    path = f"chats/{first}"
+    choose = lambda path, value, **more: lab.api(path + '/options', 'POST', {'key': 'access', 'value': value, **more})
+    assert choose(path, 'plan', migrate=True)['access'] == 'plan'
+    assert choose(path, 'manual', migrate=True)['access'] == 'plan'
+    assert lab.api('preferences').get('defaultAccess', 'manual') == 'manual'
+    with pytest.raises(HTTPError) as denied:
+        choose(path, 'bypassPermissions')
+    assert denied.value.code == 409 and lab.api(path)['access'] == 'plan'
+    lab.api('preferences', 'PATCH', {'fullAccessConfirmed': True})
+    assert choose(path, 'bypassPermissions')['access'] == 'bypassPermissions'
+    second = 'chats/' + lab.api('chats', 'POST', {})['id']
+    assert lab.api(second)['access'] == 'bypassPermissions'
+    assert choose(second, 'acceptEdits')['access'] == 'acceptEdits'
+    lab.halt(); lab.start()
+    assert lab.api(path)['access'] == 'bypassPermissions' and lab.api(second)['access'] == 'acceptEdits'
+    assert lab.api('chats/'+lab.api('chats','POST',{})['id'])['access'] == 'acceptEdits'
+    assert lab.finish(lab.api(path+'/turn', 'POST', {'text':'存储的完全访问测试'})['run'])[0]['access'] == 'bypassPermissions'
+    assert lab.finish(lab.api(second+'/turn', 'POST', {'text':'另一个会话的权限测试'})['run'])[0]['access'] == 'acceptEdits'
+    if os.name == 'nt':
+        native = {'hasCompletedOnboarding': True, 'projects': {workspace.as_posix(): {'hasTrustDialogAccepted': True}}}
+        (lab.cfg / '.claude.json').write_text(json.dumps(native), 'utf-8')
+        term = path + '/terminal'
+        lease = lab.api(term, 'POST', {})['lease']
+        try:
+            from test_turn_recovery import wait_for
+            import psutil
+            # Inspect only the owned fixture session's command line and permission flag.
+            def native_launch():
+                for child in psutil.Process(lab.proc.pid).children(recursive=True):
+                    try: line = child.cmdline()
+                    except psutil.NoSuchProcess: continue
+                    if '--permission-mode' in line:
+                        return line
+            line = wait_for(native_launch, 12)
+            assert line[line.index('--permission-mode')+1] == 'bypassPermissions'
+        finally:
+            lab.api(f'{term}/{lease}/close', 'POST', {})

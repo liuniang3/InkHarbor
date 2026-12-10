@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import css from "./SlashMenu.module.css";
+import { createPortal } from "react-dom";
 
 const listId = "composer-slash-list";
 const optionId = index => `${listId}-${index}`;
@@ -50,6 +51,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, m
   const [composing, setComposing] = useState(false);
   const [selection, setSelection] = useState(null);
   const [skillsAt, setSkillsAt] = useState(null);
+  const menuNode = useRef(null);
   const pendingCaret = useRef(null);
   const ime = useRef(false);
   const commands = [
@@ -124,6 +126,35 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, m
       input.current?.setSelectionRange(pending.start, pending.end);
     }
   }, [draftKey, input, text]);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const card = menuNode.current, anchor = input.current?.closest(".composewrap");
+    if (!card || !anchor) return;
+    const placeMenu = () => {
+      const r = anchor.getBoundingClientRect();
+      const w = Math.min(400, Math.max(0, Math.min(innerWidth - 16, r.width)));
+      card.style.width = `${w}px`;
+      card.style.left = `${Math.max(8, Math.min(r.left, innerWidth - w - 8))}px`;
+      const above = Math.max(0, r.top - 12);
+      if (above >= 126) {
+        card.style.maxHeight = `${above}px`;
+        card.style.bottom = `${innerHeight - r.top + 4}px`;
+      } else {
+        // A tall draft on a short/zoomed window can leave no room above it.
+        // Float inside the viewport while keeping the editor focused.
+        card.style.maxHeight = `${Math.min(250, Math.max(85, innerHeight * .64), innerHeight - 16)}px`;
+        card.style.bottom = "auto";
+        card.style.top = "8px";
+        return;
+      }
+      card.style.top = "auto";
+    };
+    const observer = new ResizeObserver(placeMenu);
+    observer.observe(anchor);
+    window.addEventListener("resize", placeMenu);
+    placeMenu();
+    return () => { observer.disconnect(); window.removeEventListener("resize", placeMenu); };
+  }, [open, input]);
   useEffect(() => {
     if (open && index >= 0) document.getElementById(optionId(index))?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [open, index]);
@@ -209,7 +240,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, m
       "aria-controls": open ? listId : undefined,
       "aria-activedescendant": open && index >= 0 ? optionId(index) : undefined,
     },
-    menu: open ? <div className={css.menu}>
+    menu: open ? createPortal(<div className={css.menu} ref={menuNode}>
       <div className={css.title}><div className={css.filters} aria-label="命令分类">
         <button type="button" aria-label="全部斜杠命令" aria-pressed={!skillsOnly} onMouseDown={e => e.preventDefault()} onClick={() => filterSkills(false)}>全部</button>
         <button type="button" aria-label="仅显示 Skills" aria-pressed={skillsOnly} onMouseDown={e => e.preventDefault()} onClick={() => filterSkills(true)}>Skills {skillRows?.length || 0}</button>
@@ -228,6 +259,6 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, m
       </ul>
       {!rows.length && <div className={css.empty}>{skillsOnly && !place.term ? "当前没有已加载的 Skills；可点击刷新。" : inline ? "无匹配项；按 Esc 关闭，不改动草稿。" : "无匹配项；按字面发送时，在 / 前加空格。"}</div>}
       <div className={css.keys}>↑ ↓ 选择 · Tab 补全 · Esc 关闭{inline && " · 仅补全，不会执行"}</div>
-    </div> : null,
+    </div>, document.body) : null,
   };
 }

@@ -96,6 +96,9 @@ def test_composer_slash_keyboard_mouse_drafts_and_native_result(tmp_path):
             expect(page.get_by_role("heading", name="Context Usage")).to_be_visible(timeout=20000)
             expect(page.get_by_text("Claude Code · /context", exact=True)).to_be_visible()
             assert len(lab.mock.calls) == sent
+            # The read-only native process cannot accept a follow-up while it exits.
+            from test_turn_recovery import wait_for
+            wait_for(lambda: not lab.api("runs")["runs"], 12)
 
             box.fill(" /compact SLASH_LITERAL_QA")
             expect(menu).to_have_count(0)

@@ -71,6 +71,7 @@ tests/test_permissions.py
 tests/test_project_browser.py
 tests/test_projects.py
 tests/test_reference_browser.py
+tests/test_responsive_browser.py
 tests/test_references.py
 tests/test_routes.py
 tests/test_session_tools.py
@@ -84,6 +85,7 @@ tests/test_turn_browser.py
 tests/test_turn_recovery.py
 tests/test_updater.py
 ui/Activity.jsx
+ui/ComposerTools.jsx
 ui/ImagePreview.jsx
 ui/Metrics.jsx
 ui/NativeTerminal.jsx
@@ -115,6 +117,7 @@ ui/dsh/design-platform.css
 ui/dsh/mathCompatibility.ts
 ui/dsh/scrollbar.css
 ui/permissions.js
+ui/responsive.css
 ui/references.jsx
 ui/sidebar.jsx
 ui/style.css

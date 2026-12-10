@@ -1,7 +1,6 @@
 import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  ArrowUp,
   ArrowUpRight,
   ArrowRight,
   Archive,
@@ -12,14 +11,12 @@ import {
   BookOpen,
   Check,
   CheckCheck,
-  ChevronDown,
   ChevronRight,
   CircleHelp,
   Copy,
   Download,
   Feather,
   FileText,
-  ClipboardPaste,
   FolderOpen,
   FolderPlus,
   Layers,
@@ -28,7 +25,6 @@ import {
   LoaderCircle,
   Menu,
   MoreHorizontal,
-  Paperclip,
   PenLine,
   Plus,
   Power,
@@ -36,7 +32,6 @@ import {
   Search,
   Settings2,
   ShieldCheck,
-  Square,
   Waypoints,
   X,
 } from "lucide-react";
@@ -45,6 +40,7 @@ import {
 } from "./references.jsx";
 import { WorkspaceSidebar, sidebarKey, DEFAULT_VIEW } from "./sidebar.jsx";
 import { captureMenu, PopupMenu, sessionMenu, projectMenu, viewMenu } from "./dsh/SessionMenu.jsx";
+import { ComposerTools } from "./ComposerTools.jsx";
 import { Metrics } from './Metrics.jsx';
 import { QuotaCard } from './QuotaCard.jsx';
 import { NativeTerminal } from './NativeTerminal.jsx';
@@ -64,11 +60,16 @@ import "./dsh/scrollbar.css";
 import "./style.css";
 import "./dsh/adapter.css";
 import "./desktop-sidebar.css";
+import "./responsive.css";
 const readSession = (key, fallback) => {
   try { return JSON.parse(sessionStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 };
 const saveSession = (key, value) => { try { sessionStorage.setItem(key, JSON.stringify(value)); } catch {} };
 const cx = (...parts) => parts.filter(Boolean).join(" ");
+const prefersDark = matchMedia("(prefers-color-scheme: dark)");
+function syncTheme() { document.body.toggleAttribute("data-ds-dark-theme", prefersDark.matches); }
+syncTheme();
+prefersDark.addEventListener("change", syncTheme);
 const hash = new URLSearchParams(location.hash.slice(1));
 if (hash.has("key")) {
   sessionStorage.setItem("inkharbor-access", hash.get("key"));
@@ -118,7 +119,17 @@ function orderMessages(rows) {
     if (users.has(replyTo)) after.set(replyTo, [...(after.get(replyTo) || []), row]);
     else base.push(row);
   }
-  return base.flatMap(row => [row, ...(after.get(row.id) || [])]);
+  // A queued terminal receipt may be published before the prior typed prompt.
+  // Mirror the persisted ordering for the live view before attaching replies.
+  const ordered = [];
+  for (let i = 0; i < base.length;) {
+    if (base[i].meta?.source !== "terminal") { ordered.push(base[i++]); continue; }
+    let end = i + 1;
+    while (end < base.length && base[end].meta?.source === "terminal") end++;
+    for (const row of base.slice(i, end).sort((a, b) => a.created - b.created)) ordered.push(row);
+    i = end;
+  }
+  return ordered.flatMap(row => [row, ...(after.get(row.id) || [])]);
 }
 const samples = [
   {
@@ -386,9 +397,8 @@ function App() {
     [detail, D] = useState(null),
     [drafts, W] = useState(() => Object.fromEntries(Object.entries(readSession("inkharbor-drafts", {})).map(([key, row]) => [key, { ...row, files: [] }]))),
     [skillCatalogs, setSkillCatalogs] = useState({}),
-    [accessSelections, setAccessSelections] = useState(() => {
-      try { return JSON.parse(sessionStorage.getItem("inkharbor-permission-selections") || "{}"); } catch { return {}; }
-    }),
+    [baseAccess, setBaseAccess] = useState("manual"),
+    [pendingAccess, setPendingAccess] = useState({}),
     [fullConfirmed, setFullConfirmed] = useState(false),
     [fullRequest, setFullRequest] = useState(null),
     [runIndex, setRunIndex] = useState(null),
@@ -428,6 +438,7 @@ function App() {
     pasteFallback = useRef(null),
     sidebarWrites = useRef(new Set()),
     optionWrites = useRef(new Map()),
+    permissionWrite = useRef(null),
     detailsDrag = useRef(null),
     tref = useRef(null),
     searchInput = useRef(null),
@@ -458,9 +469,9 @@ function App() {
     return () => { live = false; };
   }, [modelKey, health?.cli]);
   const modelNames = React.useMemo(() => modelLabels(modelRows?.key === modelKey ? modelRows.rows : fallbackModels, draft.model), [modelRows, modelKey, draft.model]);
-  const chosenAccess = accessSelections[dk];
-  const access = chosenAccess?.mode || "manual";
-  useEffect(() => { saveSession("inkharbor-permission-selections", accessSelections); }, [accessSelections]);
+  const access = pendingAccess[dk]?.value || (cid ? detail?.access || "manual" : baseAccess);
+  const permissionModes = health?.permissionModes?.length ? health.permissionModes : ["manual"];
+  const legacyPermissions = permissionModes.includes(access) ? [] : [access];
   const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
   const skillCatalogue = skillCatalogs[skillKey];
   const runs = runIndex?.runs ?? health?.activeRuns ?? [];
@@ -590,6 +601,14 @@ function App() {
   const load = useCallback(async (id) => {
     if (!id) return;
     const d = await api("chats/" + id);
+    const legacy = readSession("inkharbor-permission-selections", {});
+    if (legacy?.[id]) {
+      if (d.access == null && typeof legacy[id].mode === "string") {
+        try { d.access = (await api(`chats/${id}/options`, "POST", { key: "access", value: legacy[id].mode, migrate: true })).access; }
+        catch {} // An old per-window choice is optional, including unconfirmed full access.
+      }
+      delete legacy[id]; saveSession("inkharbor-permission-selections", legacy);
+    }
     if (mounted.current && selected.current === id) D(d);
     return d;
   }, []);
@@ -634,7 +653,7 @@ function App() {
         ]);
         if (!alive) return;
         PS(res.projects);
-        BE(prefs.defaultEffort); setFullConfirmed(!!prefs.fullAccessConfirmed);
+        BE(prefs.defaultEffort); setBaseAccess(prefs.defaultAccess || "manual"); setFullConfirmed(!!prefs.fullAccessConfirmed);
         setDetailsWidth(old => old ?? (Number(prefs.detailsWidth) || 0));
         setSidebar(layout); setListView(mode);
         const pref = prefs.lastProject || "",
@@ -979,24 +998,58 @@ function App() {
     if (key === "access" && value === "bypassPermissions" && !fullConfirmed) {
       setFullRequest({ key: dk }); M("fullAccess"); return;
     }
-    if (key === "access") setAccessSelections(old => ({ ...old, [dk]: { mode: value } }));
-    else patch({ [key]: value });
-    applyOption(key, value);
+    if (key === "access") saveAccess(value);
+    else { patch({ [key]: value }); applyOption(key, value); }
+  }
+  function saveAccess(value) {
+    const id = cid, target = dk;
+    const selection = { value };
+    setPendingAccess(old => ({ ...old, [target]: selection }));
+    const previous = [permissionWrite.current, optionWrites.current.get(id)];
+    const change = Promise.all(previous).then(async () => {
+      try {
+        if (!id) {
+          const prefs = await api("preferences", "PATCH", { defaultAccess: value });
+          setBaseAccess(prefs.defaultAccess);
+          return;
+        }
+        const result = await api(`chats/${id}/options`, "POST", { key: "access", value });
+        setBaseAccess(result.access);
+        D(old => old?.id === id ? { ...old, access: result.access } : old);
+        if (terminalBusy && result.applied === "terminal") revealTerminal();
+        if (active || terminalBusy) {
+          const text = { terminal: "已发送原生 /plan。", reconnect: "所选权限下次连接终端生效；当前可在终端按 Shift+Tab 切换。",
+            live: "已将权限交给当前 CLI。", next: "权限在下一轮新建 CLI 进程时生效。" }[result.applied];
+          setOptionNotes(old => ({ ...old, [id]: { key: "access", text } }));
+        }
+      } catch (e) { notify(e.message); }
+      finally {
+        setPendingAccess(old => {
+          if (old[target] !== selection) return old;
+          const next = { ...old }; delete next[target]; return next;
+        });
+      }
+    });
+    permissionWrite.current = change;
+    if (id) optionWrites.current.set(id, change);
+    change.finally(() => {
+      if (permissionWrite.current === change) permissionWrite.current = null;
+      if (optionWrites.current.get(id) === change) optionWrites.current.delete(id);
+    });
   }
   function applyOption(key, value) {
     const id = cid;
     if (!id || !(active || terminalBusy)) return;
-    const field = { model: "模型", effort: "思考深度", access: "权限" }[key];
+    const field = { model: "模型", effort: "思考深度" }[key];
     const previous = optionWrites.current.get(id) || Promise.resolve();
     const note = text => setOptionNotes(old => ({ ...old, [id]: { key, text } }));
     note(`正在应用${field}…`);
     const change = previous.then(async () => {
-      if (terminalBusy && (key !== "access" || value === "plan")) revealTerminal();
+      if (terminalBusy) revealTerminal();
       try {
         const { applied } = await api(`chats/${id}/options`, "POST", { key, value });
-        if (applied === "terminal") note(key === "model" ? "已发送原生 /model；如果终端要求确认，请在右侧操作。" : key === "effort" ? "已发送原生 /effort。" : "已发送原生 /plan。" );
-        else if (applied === "reconnect") note("所选权限下次连接终端生效；当前可在终端按 Shift+Tab 切换。");
-        else if (applied === "live") note(key === "access" ? "已将权限交给当前 CLI。" : `${field}将在下一次模型请求生效。`);
+        if (applied === "terminal") note(key === "model" ? "已发送原生 /model；如果终端要求确认，请在右侧操作。" : "已发送原生 /effort。");
+        else if (applied === "live") note(`${field}将在下一次模型请求生效。`);
         else note(`${field}在下一轮新建 CLI 进程时生效。`);
       } catch (e) {
         note(`${e.message} ${field}选择已保留。`);
@@ -1010,8 +1063,7 @@ function App() {
       try {
         await api("preferences", "PATCH", { fullAccessConfirmed: true });
         setFullConfirmed(true);
-        setAccessSelections(old => ({ ...old, [dk]: { mode: "bypassPermissions" } }));
-        applyOption("access", "bypassPermissions");
+        saveAccess("bypassPermissions");
       } catch (e) { notify(e.message); }
     }
     setFullRequest(null); M("");
@@ -1119,7 +1171,6 @@ function App() {
       text: draft.text,
       model: draft.model,
       effort: draft.effort,
-      access,
       ...(skill ? { skill } : {}),
       ...(printWorking ? { supplement: true } : {}),
       project,
@@ -1128,16 +1179,12 @@ function App() {
     };
     try {
       if (!id) {
+        await permissionWrite.current;
         id = (await api("chats", "POST", { project })).id;
         selected.current = id;
         C(id);
         sessionStorage.setItem("inkharbor-chat", id);
         W((old) => ({ ...old, [id]: old[src] || EMPTY }));
-        const newId = id;
-        setAccessSelections(old => {
-          if (!old[src]) return old;
-          const next = { ...old, [newId]: old[src] }; delete next[src]; return next;
-        });
       }
       await optionWrites.current.get(id);
       await api("chats/" + id + "/turn", "POST", body);
@@ -1312,7 +1359,6 @@ function App() {
   }
   function newChatIn(pid) {
     if (busy.current) return;
-    setAccessSelections(old => { const next = { ...old }; delete next[`_new:${pid || "personal"}`]; return next; });
     Q("");
     pick(null, pid);
     focusComposerSoon();
@@ -1406,6 +1452,7 @@ function App() {
     setPopup(captureMenu(e, p.id, "project", "项目选项", projectMenu(p, projectActions, sidebar?.projects[p.id]?.pinnedAt != null)));
   }
   const title = detail?.title || list.find((i) => i.id === cid)?.title || "新对话";
+  const connectionLabel = !health ? "正在检测" : health.ready ? "CLI 已就绪" : "连接待设置";
   let quoteNumber = 0;
   if (updating) return <main className="locked"><Mark/><h1>正在重启工作台</h1><p>新版本会在新的页面打开，可以关闭此页。若未自动打开，请稍后双击原来的启动文件。</p></main>;
   if (fatal || shutdown)
@@ -1521,27 +1568,20 @@ function App() {
               onClick={openProjects}
               disabled={posting}
               aria-label="切换项目"
-              title={thisProject?.path || "选择项目或使用普通对话"}
+              title={thisProject ? `${thisProject.name} · ${thisProject.path}` : "选择项目或使用普通对话"}
             >
               <FolderOpen size={16} />
               <span>{projectName}</span>
             </button>
             <span className="sep">/</span>
-            <b tabIndex={-1} ref={chatHeading}>{title}</b>
+            <b tabIndex={-1} ref={chatHeading} title={title}>{title}</b>
           </div>
           <div className="righthead">
-            {!!approvalQueue.length && <button type="button" className="approvalQueueButton" onClick={showApprovalQueue}>待审批 {approvalQueue.length}</button>}
+            {!!approvalQueue.length && <button type="button" className="approvalQueueButton" aria-label={`待审批 ${approvalQueue.length}`} title={`待审批 ${approvalQueue.length}`} onClick={showApprovalQueue}><ShieldCheck size={15}/><span className="approvalLabel">待审批 </span>{approvalQueue.length}</button>}
             <button
               className={"status " + (health?.ready ? "ready" : "")}
-              onClick={() => M("setup")}
-            >
-              <i />
-              {!health
-                ? "正在检测"
-                : health.ready
-                  ? "CLI 已就绪"
-                  : "连接待设置"}
-            </button>
+              aria-label={connectionLabel} title={connectionLabel} onClick={() => M("setup")}
+            ><i /><span className="connectionLabel">{connectionLabel}</span></button>
             {cid && detail && <>
               <button type="button" className="icon" aria-expanded={!!detailsMode} aria-label="会话详情" title="会话详情" onClick={() => showDetails(detailsMode ? "" : "open")}><PanelRight size={18}/></button>
               <button type="button" className="icon" aria-label="对话选项" aria-haspopup="menu" aria-expanded={popup?.kind === "header"} onClick={e => openChatMenu(e, detail, true)}><MoreHorizontal /></button>
@@ -1550,7 +1590,7 @@ function App() {
           {cid && detail && <SessionTabs view={sessionView} setView={setView} />}
         </header>
         <div className={cx("dshConversationBody", !cid && "dshBlankBody")}>
-        <div className="content">
+        <div className="content" inert={detailsMode === "full" || undefined}>
           {!!trail.length && <div className="refNav" role="navigation" aria-label="引用导航"><span><Link2 size={15}/> {anchor ? "正在查看引用原文" : "已打开链接中的会话"}</span><button type="button" disabled={posting} onClick={() => visitRef(trail.at(-1), null, true)}><Undo2 size={14}/> 返回引用处</button></div>}
           {cid && !detail ? (
             <div className="loading">
@@ -1656,107 +1696,19 @@ function App() {
                 {indentedSkill && <button type="button" className="slashLiteral" disabled={!canEditSlash}
                   onClick={() => send("literal")}>按原文发送</button>}
               </div>}
-              <div className="composetools">
-                <div className="toolsleft">
-                  <input
-                    type="file"
-                    multiple
-                    hidden
-                    ref={attach}
-                    onChange={(e) => addFiles(e.target.files)}
-                    aria-label="选择图片或文件"
-                  />
-                  <button
-                    className="attach"
-                    onClick={() => attach.current?.click()}
-                    disabled={composerRestoring || posting || readingFiles}
-                    title={"可选择、拖入或粘贴图片和文件；" + attachmentLimitLabel}
-                  >
-                    <Paperclip size={16} />
-                    <span>{readingFiles ? "读取材料中…" : "添加材料"}</span>
-                  </button>
-                  {health?.fileClipboard && <button className="attach pasteFiles" type="button" aria-label="粘贴剪贴板中的文件"
-                    title="粘贴从文件资源管理器复制的本机文件" disabled={composerRestoring || posting || readingFiles}
-                    onClick={() => addFiles(null, true, true)}><ClipboardPaste size={16} /></button>}
-                  <i />
-                  <label className="modelpick concreteModel" title={terminalBusy ? "使用原生 /model；CLI 可能保存为新会话默认值。" : modelNames[draft.model]}>
-                    <span className="modeldot" />
-                    <select
-                      aria-label="模型"
-                      value={draft.model}
-                      onChange={(e) => editOption("model", e.target.value)}
-                      disabled={composerRestoring}
-                    >
-                      {Object.entries(modelNames).map(([k, v]) => (
-                        <option key={k} value={k}>
-                          {v}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown size={13} />
-                  </label>
-                  <i />
-                  <label
-                    className="modelpick effortpick"
-                    title="思考深度；非自动选项通过原生 --effort 发送。部分模型可能限制较高档位。"
-                  >
-                    <span>思考</span>
-                    <select
-                      aria-label="思考深度"
-                      value={draft.effort}
-                      onChange={(e) => editOption("effort", e.target.value)}
-                      disabled={composerRestoring}
-                    >
-                      {["auto", ...(health?.efforts || [])].map((k) => (
-                        <option key={k} value={k}>
-                          {effortNames[k]}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown size={13} />
-                  </label>
-                  <i className="accessDivider" />
-                  <label className={cx("modelpick", "accesspick", access === "bypassPermissions" && "fullAccessPick")}
-                    title={accessOptions[access]?.[1] || "遵循当前 Claude Code CLI 的原生权限模式。"}>
-                    <ShieldCheck size={15}/>
-                    <select aria-label="工具权限" value={access} onChange={e => editOption("access", e.target.value)}
-                      disabled={composerRestoring}>
-                      {!health?.permissionModes?.length && <option value="manual" disabled>等待 CLI 权限列表</option>}
-                      {!!Object.keys(health?.nativePermissionModes || {}).length && <optgroup label="Claude Code 原生权限">
-                        {Object.entries(health.nativePermissionModes).map(([key, native]) =>
-                          <option key={key} value={key} title={accessOptions[key]?.[1]}>{accessName(key)}{accessOptions[key] ? ` · ${native}` : ""}</option>)}
-                      </optgroup>}
-                    </select>
-                    <ChevronDown size={13}/>
-                  </label>
-                </div>
-                <div className="composerSendActions">
-                {(printGenerating || terminalRunning) && (
-                  <button
-                    className="send stop"
-                    disabled={stopping}
-                    onClick={stop}
-                  >
-                    <Square size={14} fill="currentColor" />
-                    {stopping ? "停止中" : "停止"}
-                  </button>
-                )}
-                  <button
-                    disabled={posting || readingFiles || composerRestoring || (!draft.text.trim() && !(terminalBusy && draft.files.length))}
-                    className="send"
-                    onClick={() => send(indentedSkill ? "skill" : null)}
-                    data-terminal-ready={terminalBusy ? !!terminalPromptReady : undefined}
-                    aria-label={terminalBusy ? "发送到原生终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
-                  >
-                    {posting ? (
-                      <LoaderCircle className="spin" size={16} />
-                    ) : (
-                      <ArrowUp size={18} />
-                    )}
-                    {terminalBusy ? "发送至终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
-                  </button>
-                </div>
-              </div>
+              <ComposerTools model={draft.model} modelNames={modelNames}
+                modelTitle={terminalBusy ? `使用原生 /model；CLI 可能保存为新会话默认值。当前：${modelNames[draft.model]}` : undefined}
+                effort={draft.effort} efforts={Object.fromEntries(["auto", ...(health?.efforts || [])].map(k => [k, effortNames[k] || k]))}
+                access={access} accessNames={accessName} accessChoices={permissionModes} legacyAccess={legacyPermissions}
+                accessTitle={accessOptions[access]?.[1] || "遵循原生 Claude Code 权限模式。"} firstFullAccess={!fullConfirmed}
+                edit={editOption} fileInput={attach} files={addFiles} reading={readingFiles} restoring={composerRestoring}
+                add={{ title: "可选择、拖入或粘贴图片和文件；" + attachmentLimitLabel, click: () => attach.current?.click() }}
+                pasteAvailable={health?.fileClipboard} paste={() => addFiles(null, true, true)} posting={posting}
+                showStop={printGenerating || terminalRunning} stopping={stopping} stop={stop}
+                sending={posting || readingFiles || composerRestoring || (!draft.text.trim() && !(terminalBusy && draft.files.length))}
+                send={() => send(indentedSkill ? "skill" : null)} terminalReady={terminalBusy ? !!terminalPromptReady : undefined}
+                sendName={terminalBusy ? "发送到原生终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
+                sendLabel={terminalBusy ? "发送至终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"} />
             </div>
             {(active || terminalBusy) && optionNotes[cid]?.text && <div className="composerOptionNote" role="status">{optionNotes[cid].text}</div>}
             {background.length > 0 && <details className="backgroundStatus">
@@ -1772,23 +1724,22 @@ function App() {
                 resolvedModel={!terminalBusy && modelRows?.key === modelKey ? modelRows.rows[draft.model] : null}
                 contextChannel={terminalBusy ? "terminal" : active ? "print" : null}
                 canRead={!terminalBusy && !active && health?.cli && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model})}/>}
-              <span>
-                <ShieldCheck size={12} />
-                {terminalBusy ? <button type="button" className="routeHint" onClick={revealTerminal}>
-                  {nativeTerminal?.sessionChanged ? "原生终端已切换会话" : "通过原生终端 · 点击查看"}</button> : otherRuns.length > 0 ? (
-                  <button className="jumpActive" onClick={jumpToActive}>
-                    {otherRuns.length} 个其他会话在运行 · 查看
+              <div className="routeIndicator">
+                {terminalBusy ? <button type="button" className="routeHint" onClick={revealTerminal} aria-label="查看原生终端"
+                  title={nativeTerminal?.sessionChanged ? "原生终端已切换会话" : "通过原生终端 · 点击查看"}><ShieldCheck size={13}/><span>{nativeTerminal?.sessionChanged ? "原生终端已切换会话" : "通过原生终端 · 点击查看"}</span></button> : otherRuns.length > 0 ? (
+                  <button className="jumpActive" title={`${otherRuns.length} 个其他会话在运行 · 查看`} aria-label={`${otherRuns.length} 个其他会话在运行 · 查看`} onClick={jumpToActive}>
+                    <Layers size={13}/><span>{otherRuns.length} 个其他会话在运行 · 查看</span>
                   </button>
                 ) : (
-                  <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接">Claude Code · {health?.cli ? health.route || "使用 CLI 配置" : "连接待设置"}</button>
+                  <button className="routeHint" onClick={() => M("setup")} title={health?.route || "查看连接"} aria-label="查看当前 CLI 连接"><ShieldCheck size={13}/><span>Claude Code · {health?.cli ? health.route || "使用 CLI 配置" : "连接待设置"}</span></button>
                 )}
-              </span>
-              <span>
+              </div>
+              <div className="footActions">
                 <button type="button" className="slashTrigger" aria-label="斜杠命令" title="输入 / 查看命令"
                   aria-haspopup="listbox" aria-expanded={slash.open} aria-controls={slash.open ? slash.listId : undefined}
-                  onMouseDown={e => e.preventDefault()} onClick={slash.show} disabled={!canEditSlash}>/ 命令</button>
+                  onMouseDown={e => e.preventDefault()} onClick={slash.show} disabled={!canEditSlash}>/<span> 命令</span></button>
                 <span className="composerKeys">Enter 发送 · Shift + Enter 换行</span>
-              </span>
+              </div>
             </div>
           </div>
         </div>
@@ -1797,7 +1748,7 @@ function App() {
             aria-orientation="vertical" tabIndex={0} onPointerDown={resizeDetails} onPointerMove={resizeDetails}
             onPointerUp={resizeDetails} onPointerCancel={resizeDetails} onDoubleClick={() => persistDetailsWidth(0)} onKeyDown={resizeDetailsKeys}/>}
           <SessionDetails copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
-            terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort, access }}
+            terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort }} beforeStart={() => optionWrites.current.get(cid)}
               status={nativeTerminal} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}
             key={cid} detail={detail} width={detailsWidth} tab={detailsTab} setTab={showDetailsTab}
             onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}

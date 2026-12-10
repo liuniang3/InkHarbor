@@ -93,8 +93,6 @@ body {
 .dshShell .composer textarea { padding: 4px 10px 0; }
 .dshShell :is(.send, .primary) { background: var(--green); color: white; }
 .dshShell .composerfoot { padding: 5px 0; }
-.dshShell .modeldot { background: var(--green); }
-.dshShell .composewrap :is(.modelpick,.attach) { border-radius: 6px; }
 .dshShell .thread, .dshShell .stream { min-width: 0; }
 .dshShell .stream { padding-inline: clamp(19px,7%,55px); }
 .dshShell .messagegroup { width: 100%; padding: 12px 0; min-height: 100%; }
@@ -199,19 +197,7 @@ body {
   .composerfoot .slashTrigger { min-height: 24px; }
 }
 
-.dshShell .toolsleft .accesspick { padding-inline-start: 4px; }
-.dshShell .toolsleft .accesspick > svg:first-child { position: static; flex: none; }
-.dshShell .accesspick select { max-width: 122px; }
-.dshShell .fullAccessPick, .dshShell .fullAccessPick select { color: #a94723; }
 .approvalInput { margin: 10px 0; padding: 10px; max-height: min(50vh, 420px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font: 12px/1.55 ui-monospace, Consolas, monospace; user-select: text; }
-@media (max-width: 720px) {
-  .dshShell .composetools { align-items: flex-end; }
-  .dshShell .toolsleft { flex-wrap: wrap; gap: 5px; }
-  .dshShell .toolsleft .accessDivider { display: none; }
-  .dshShell .toolsleft .accesspick { padding-inline-start: 0; }
-  .dshShell .toolsleft .accesspick select { max-width: 90px; }
-  .dshShell .composetools > .send { flex: 0 0 auto; }
-}
 
 .dshShell .slashHint { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 9px; }
 .dshShell .slashLiteral { font: inherit; color: var(--green); text-decoration: underline; text-underline-offset: 2px; padding: 2px 4px; }
@@ -227,8 +213,6 @@ body {
 .dshOutputLink { background: none; border: 0; padding: 0; font: inherit; text-decoration: underline; vertical-align: baseline; }
 .dshOutputLink:focus-visible, .dshOutputCard:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .chips > span { max-width: 100%; min-width: 0; }
-.pasteFiles { padding-inline: 6px; }
-.accesspick select { max-width: 9rem; text-overflow: ellipsis; }
 
 /* One resize preference for details, files and terminal; full-width mode is independent. */
 .dshConversationBody { --details-max: min(1100px, calc(100% - 258px)); }
@@ -239,13 +223,4 @@ body {
 .nativeScreen { min-width: 0; }
 @media (max-width: 720px) { .dshDetailsResize { display: none; } }
 
-.dshShell .composerTerminal .toolsleft { flex-wrap: wrap; gap: 4px; }
-.composerTerminal .toolsleft > i { display: none; }
 .composerOptionNote { font-size: 12px; color:var(--muted); padding:2px 6px; }
-.composerTerminal .send { white-space: nowrap; }
-@media (max-width: 720px) {
-  .dshConversationBody:has(> .dshTerminalPanel:not(.dshDetailsFull)) { flex-direction: column; }
-  .dshConversationBody:has(> .dshTerminalPanel:not(.dshDetailsFull)) > .content { min-height: 0; }
-  .dshDetails.dshTerminalPanel:not(.dshDetailsFull) { position: relative; inset: auto; flex: 0 0 44%; border-left: 0; border-top: 1px solid var(--line); }
-  .dshTerminalPanel .nativeScreen { min-height: 46px; }
-}
