@@ -61,3 +61,5 @@
 @media(max-width:460px){.inkMeter .meterCost{display:none}.dshShell .concreteModel select{max-width:125px}}
 
 .nativeQuestion {display:grid;gap:4px;margin-bottom:10px}.nativeQuestion input{width:100%}
+
+.composerSendActions{display:flex;align-items:center;gap:6px;flex-shrink:0}.backgroundStatus{font-size:12px;color:var(--muted);margin:3px 4px}.backgroundStatus summary{cursor:pointer}.backgroundStatus>div{display:flex;align-items:center;gap:8px}.backgroundStatus>div span{overflow-wrap:anywhere}

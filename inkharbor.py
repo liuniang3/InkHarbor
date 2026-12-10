@@ -194,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 'snapshot' and type(data.get('after')) is int:
                     return self.reply(200, t.snapshot(data['after']))
                 if op == 'send':
-                    t.submit(data.get('text')); return self.reply(202, {'ok': True})
+                    return self.reply(202, d.terminal_send(t, data))
                 if op == 'interrupt':
                     t.interrupt(); return self.reply(200, {'ok': True})
                 if op == 'material':
@@ -282,6 +282,10 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise Problem("版本无效。")
                 return self.reply(200, d.run_index(after))
+            m = re.fullmatch("/api/runs/" + UUID + "/background", p)
+            if m and method == "POST":
+                d.job(m[1]).stop_task(self.body().get("task"))
+                return self.reply(202, {"ok": True})
             m = re.fullmatch("/api/runs/" + UUID + "(/stop)?", p)
             if m:
                 j = d.job(m[1])

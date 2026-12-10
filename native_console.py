@@ -15,6 +15,7 @@ from native_history import UUID, config_home, local_entry
 from native_models import is_reader
 from store import uid
 
+INPUT_STATUS = {"idle", "busy", "running", "working"}
 STATUS = {
     "idle",
     "busy",
@@ -291,8 +292,10 @@ class Console:
             r = registration(self.writer_pid)
             if self.finished or not r or r["native"] != self.native:
                 raise Problem("终端已退出或切换会话。", 409)
-            if not self.bracketed or r["status"] != "idle" or time.monotonic() - self.submitted_at < .4:
-                raise Problem("原生终端尚未等候输入。", 409)
+            # The 2.1.337 editor stays open during work and owns its queue.
+            # Its registration marks native menus and approvals as waiting.
+            if not self.bracketed or r["status"] not in INPUT_STATUS:
+                raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A
             # terminal Enter submits it; no command, prefix or prompt is added.
             self.pty.write("\x1b[200~" + text + "\x1b[201~\r")

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Directory,[string]$Python="python")
+param([Parameter(Mandatory)][string]$Directory,[string]$Python="python",[string]$NotesFile)
 $ErrorActionPreference='Stop';$project=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path;$dir=(Resolve-Path -LiteralPath $Directory).Path
 $ver=([IO.File]::ReadAllText((Join-Path $dir 'update.json')) | ConvertFrom-Json).version
 if($ver -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'){throw 'Invalid tag'}
@@ -10,7 +10,8 @@ try {
   $visibility=gh repo view $repo --json visibility --jq .visibility;if($LASTEXITCODE -ne 0 -or $visibility -ne 'PUBLIC'){throw 'Expected the public InkHarbor repository.'}
   & $Python (Join-Path $PSScriptRoot 'audit-release.py') --source $project --assets $dir
   if($LASTEXITCODE -ne 0){throw 'Publish audit failed.'}
-  $assets=@('InkHarbor.exe','update.json','update.sig',$zip,"InkHarbor-Setup-$ver-x64.exe") | ForEach-Object { $p=Join-Path $dir $_;if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw "Missing $_"};$p }
-  gh release create $tag --repo $repo --verify-tag --draft --title "InkHarbor $ver" --notes "Windows x64 中文工作台。双击 Setup 安装并创建桌面快捷方式，也可完整解压便携包；墨港 1.3 及以上可在连接与设置中检查签名更新。" @assets
+  $assets=@('InkHarbor.exe','update.json','update.sig','downloads.json','downloads.sig',$zip,"InkHarbor-Setup-$ver-x64.exe") | ForEach-Object { $p=Join-Path $dir $_;if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw "Missing $_"};$p }
+  $notes=if($NotesFile){ @('--notes-file',(Resolve-Path -LiteralPath $NotesFile).Path) } else { @('--notes','Windows x64 中文工作台。双击 Setup 安装并创建桌面快捷方式，也可完整解压便携包；已安装用户可在连接与设置中检查签名更新。') }
+  gh release create $tag --repo $repo --verify-tag --draft --title "InkHarbor $ver" @notes @assets
   if($LASTEXITCODE -ne 0){throw 'Release was not published.'}
 } finally {Pop-Location}

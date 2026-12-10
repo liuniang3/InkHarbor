@@ -204,8 +204,8 @@ class TerminalJournal:
         self.changed.update(metered)
 
     @property
-    def has_background(self):
-        return any(t.activity.tasks for t in self.tasks.values())
+    def background_count(self):
+        return len({task for t in self.turns_by_id.values() for task in t.activity.tasks})
 
     def take(self, row, child=None):
         typ = row.get("type")
@@ -256,7 +256,7 @@ class TerminalJournal:
                     turn.activity.feed({"type":"system", "subtype":"task_notification", "task_id": task,
                         "tool_use_id": tag(blocks, "tool-use-id"), "summary": tag(blocks, "result") or tag(blocks, "summary"),
                         "status": tag(blocks, "status")})
-                    if turn is not self.turn and not turn.activity.tasks:
+                    if not turn.activity.tasks and (turn is not self.turn or turn.state != "running"):
                         turn.finish()
                     self.changed.add(turn)
                 return
@@ -274,6 +274,10 @@ class TerminalJournal:
                 ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly")) and isinstance(msg, dict):
             is_result = isinstance(blocks, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
             if not is_result and (text := visible(blocks)):
+                if turn and text in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+                    turn.finish("stopped")
+                    self.changed.add(turn)
+                    return
                 self.new(row, text)
                 return
         if not turn:
@@ -295,7 +299,10 @@ class TerminalJournal:
         elif typ == "system" and subtype == "turn_duration":
             turn.duration = row.get("durationMs") if type(row.get("durationMs")) is int else None
             turn.end_time = stamp(row.get("timestamp"))
-            if not turn.activity.tasks:
+            if turn.activity.tasks:
+                if turn.state == "running":
+                    turn.state = "done"  # The foreground reply ended; keep its task timeline open.
+            else:
                 turn.finish()
         elif typ == "system" and subtype in ("task_started", "task_progress", "task_notification", "compact_boundary"):
             fields = ("task_id", "tool_use_id", "status", "description", "summary", "last_tool_name")
@@ -321,7 +328,7 @@ class TerminalJournal:
         busy = status in ("busy", "running", "working", "waiting", "waiting_for_input", "needs_attention", "blocked")
         if closing:
             for turn in self.turns_by_id.values():
-                if turn.state == "running":
+                if turn.state == "running" or turn.activity.tasks:
                     turn.finish("stopped")
                     self.changed.add(turn)
                 if not turn.unreported and turn.meter.snapshot().get("unsettledUsage"):

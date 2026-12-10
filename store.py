@@ -403,6 +403,21 @@ class Store:
                                 (sid, title, max(t[2] for t in turns), route, cid))
         return projected
 
+    def stream_row(self, cid, role, text="", *, mid=None, state="running", files=(), meta=None):
+        row = dict(id=mid or uid(), role=role, text=text, state=state, note="", created=now(),
+                   files=list(files), quotes=[], meta=meta or {}, canFork=False)
+        with self.lock, self.db:
+            self.db.execute("""insert into messages(id,chat,role,text,files,state,note,created,quotes,meta)
+                values(?,?,?,?,?,?,'',?,'[]',?)""", (row['id'], cid, role, text, json.dumps(row['files']),
+                state, row['created'], json.dumps(row['meta'])))
+        return row
+
+    def stream_input_state(self, mid, state, note="", native=None):
+        with self.lock, self.db:
+            self.db.execute("update messages set state=?,note=? where id=?", (state, note, mid))
+            if native:
+                self.mark_user_native(mid, native)
+
     def output(self, cid, mid, oid):
         with self.lock:
             row = self.db.execute("select meta from messages where chat=? and id=? and role='assistant' and state='done'",

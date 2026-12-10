@@ -359,15 +359,18 @@ def test_terminal_attachment_skill_and_background_meter(lab):
             box.fill("ATTACH_WIRE_QA")
             pg.locator("input[type=file]").set_input_files({"name": "项目 验收 data.txt", "mimeType": "text/plain",
                 "buffer": b"NATIVE-ONLY-ATTACH-FIXTURE"})
-            btn(pg, "插入原生附件路径").click()
-            expect(box).to_have_value(re.compile(r'^ATTACH_WIRE_QA\n@".+/项目 验收 data\.txt"$'))
-            visible_input = box.input_value()
+            expect(box).to_have_value("ATTACH_WIRE_QA")
+            expect(btn(pg, "移除 项目 验收 data.txt")).to_be_visible()
             send.click()
             expect(pg.locator("article").last.get_by_text("已收到原生附件验收请求。", exact=True)).to_be_visible(timeout=15000)
             wire = next(c for c in reversed(lab.mock.calls) if "attachment_native_read" in c)
             assert wire["attachment_native_read"] and not wire["attachment_app_instruction"]
-            assert lab.api(conversations)["messages"][-2]["text"] == visible_input
+            visible_input = lab.api(conversations)["messages"][-2]["text"]
+            assert re.fullmatch(r'^ATTACH_WIRE_QA\n@".+/项目 验收 data\.txt"$', visible_input)
             ready()
+            box.fill("/terminal-sk")
+            pg.get_by_role("option", name=re.compile("terminal-skill-qa")).click(timeout=15000)
+            expect(box).to_have_value("/terminal-skill-qa ")
             box.fill("/terminal-skill-qa ARG_VALUE_17"); send.click()
             expect(pg.locator("article").last.get_by_text("原生技能验收：已加载技能。", exact=True)).to_be_visible(timeout=15000)
             assert lab.mock.calls[-1]["skill_argument"] and lab.mock.calls[-1]["native_skill_expanded"]
@@ -392,4 +395,150 @@ def test_terminal_attachment_skill_and_background_meter(lab):
             assert not errors
         finally:
             gate.set()
+            br.close()
+
+
+def test_print_accepts_multiple_verbatim_supplements_in_same_native_run(lab):
+    from test_turn_recovery import wait_for
+
+    cid = new(lab, "打印期间补充")
+    chat = f"chats/{cid}"
+    gate = lab.mock.meter_continue = threading.Event()
+    try:
+        rid = lab.turn(cid, "LIVE_METER_QA PINE-27")
+        wait_for(lambda: (r := lab.api(f"runs/{rid}"))["text"] and r["state"] == "running", 12)
+        second = "  RECALL_MARKER native supplemental\n中文  第二行  "
+        third = " THIRD-QUEUE "
+        assert lab.turn(cid, second) == rid
+        assert lab.turn(cid, third) == rid
+        rows = lab.api(chat)["messages"]
+        assert [(m["text"], m["state"]) for m in rows[-2:]] == [(second, "queued"), (third, "queued")]
+        assert len(lab.api("runs")["runs"]) == 1
+        assert not any("THIRD-QUEUE" in c["prompt"] for c in lab.mock.calls)
+        gate.set()
+        done, _ = lab.finish(rid)
+        assert done["state"] == "done" and done["meta"]["nativeResults"] == 2
+        rows = lab.api(chat)["messages"]
+        assert [m["role"] for m in rows] == ["user", "assistant", "user", "user", "assistant"]
+        assert [m["text"] for m in rows[2:4]] == [second, third] and all(m["state"] == "done" for m in rows)
+        assert "第一段实时计量" in rows[1]["text"] and rows[-1]["text"] == "记得：PINE-27。"
+        wire = next(c for c in lab.mock.calls if "THIRD-QUEUE" in c["prompt"])
+        assert second in wire["prompt"] and third in wire["prompt"] and "墨港定位信息" not in wire["prompt"]
+        sid = lab.api(f"{chat}/identity")["id"]
+        assert rows[1]["meta"]["nativeSession"] == rows[-1]["meta"]["nativeSession"] == sid
+    finally:
+        gate.set()
+
+
+def test_terminal_hidden_send_busy_queue_and_native_prompts(lab):
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    gate = lab.mock.meter_continue = threading.Event()
+    cid = new(lab, "终端原生排队")
+    chat = f"chats/{cid}"
+    term = chat + "/terminal"
+    with sync_playwright() as pw:
+        br = browser(pw)
+        pg, errors = window(br, lab)
+        try:
+            btn(pg, "终端原生排队").click()
+            btn(pg, "会话详情").click()
+            tab = pg.get_by_role("tab", name="原生终端")
+            tab.click(); btn(pg, "打开原生终端").click()
+            send = btn(pg, "发送到原生终端")
+            box = pg.get_by_role("textbox", name="消息", exact=True)
+            panel = pg.get_by_role("region", name="原生终端")
+            def ready(value="true"):
+                expect(send).to_have_attribute("data-terminal-ready", value, timeout=15000)
+            ready()
+            lease = lab.api(term)["lease"]
+            endpoint = f"{term}/{lease}"
+            box.fill("LIVE_METER_QA PINE-27"); send.click()
+            expect(btn(pg, "停止")).to_be_visible(timeout=15000)
+            pg.get_by_role("tab", name="详情", exact=True).click()
+            expect(panel).to_have_count(0)
+            queued = "RECALL_MARKER 提前发送\n中文第二行"
+            box.fill(queued)
+            send.click()  # A single click both reveals the terminal and delivers the raw draft.
+            expect(tab).to_have_attribute("aria-selected", "true")
+            expect(box).to_have_value("")
+            expect(panel.locator(".xterm-rows")).to_contain_text("Queued", timeout=10000)
+            assert not lab.api("runs")["runs"] and lab.api(term)["lease"] == lease
+            gate.set()
+            expect(pg.locator("article").last.get_by_text("记得：PINE-27。", exact=True)).to_be_visible(timeout=15000)
+            assert lab.api(chat)["messages"][-2]["text"] == queued
+            ready()
+            box.fill("/model"); send.click()
+            expect(panel.locator(".xterm-rows")).to_contain_text("Enter to save", timeout=10000)
+            ready("false")
+            box.fill("DO NOT SELECT MODEL"); send.click()
+            expect(box).to_have_value("DO NOT SELECT MODEL")
+            expect(pg.locator(".toast")).to_contain_text("先处理右侧终端")
+            lab.api(endpoint + "/input", "POST", {"text": "\x1b"})
+            ready()
+            box.fill("PERMISSION_QA_WRITE=not-approved.txt"); send.click()
+            expect(panel.locator(".xterm-rows")).to_contain_text("Do you want to create", timeout=12500)
+            ready("false")
+            box.fill("DO NOT APPROVE FILE"); send.click()
+            expect(box).to_have_value("DO NOT APPROVE FILE")
+            expect(pg.locator(".toast")).to_contain_text("先处理右侧终端")
+            assert not (cwd / "not-approved.txt").exists()
+            assert not any("DO NOT" in c["prompt"] for c in lab.mock.calls)
+            lab.api(endpoint + "/input", "POST", {"text": "\x1b"})
+            ready()
+            btn(pg, "结束终端连接").click()
+            expect(btn(pg, "发送")).to_be_visible(timeout=15000)
+            assert not errors
+        finally:
+            gate.set()
+            # Release only this fixture's isolated terminal if an assertion failed.
+            info = lab.api(term)
+            if info.get("lease"):
+                lab.api(f"{term}/{info['lease']}/close", "POST", {})
+            br.close()
+
+
+def test_print_browser_can_send_during_foreground_then_stop_only_background_task(lab):
+    settings = lab.cfg / "settings.json"
+    settings.write_text(json.dumps({**json.loads(settings.read_bytes()), "permissions": {"allow": ["Agent"]}}), "utf-8")
+    cid = new(lab, "前后台独立")
+    chat = f"chats/{cid}"
+    gate = lab.mock.background_continue = threading.Event()
+    foreground_gate = lab.mock.meter_continue = threading.Event()
+    with sync_playwright() as pw:
+        br = browser(pw)
+        pg, errors = window(br, lab)
+        try:
+            btn(pg, "前后台独立").click()
+            box = pg.get_by_role("textbox", name="消息", exact=True)
+            send = btn(pg, "发送")
+            box.fill("INK_BG_AGENT_QA PINE-27"); send.click()
+            badge = pg.locator(".backgroundStatus summary")
+            expect(badge).to_have_text("后台任务 1 项运行中", timeout=15000)
+            expect(pg.locator("article .typing")).to_have_count(0)
+            expect(btn(pg, "停止")).to_have_count(0)
+            original = lab.api("runs")["runs"][0]["id"]
+            box.fill("LIVE_METER_QA next main"); send.click()
+            expect(pg.locator("article .typing")).to_have_count(1, timeout=15000)
+            expect(btn(pg, "停止")).to_be_visible()
+            box.fill("RECALL_MARKER after background stop"); send.click()
+            expect(pg.get_by_text("已送至 CLI · 排队中", exact=True)).to_be_visible()
+            assert lab.api("runs")["runs"][0]["id"] == original
+            badge.click()
+            pg.get_by_role("button", name=re.compile("^停止后台任务：")).click()
+            expect(badge).to_have_count(0, timeout=12000)
+            expect(btn(pg, "停止")).to_be_visible()  # Do not interrupt the blocked foreground fixture.
+            foreground_gate.set()
+            final, _ = lab.finish(original)
+            assert final["state"] == "done"
+            assert len(lab.api(chat)["messages"]) >= 6
+            expect(pg.get_by_text("第一段实时计量。第二段实时计量。", exact=True)).to_be_visible(timeout=15000)
+            # CLI owns scheduling the notification relative to the queued user message.
+            replies = [m for m in lab.api(chat)["messages"] if m["role"] == "assistant"]
+            assert all(m["state"] == "done" for m in replies)
+            assert any(e.get("status") == "已停止" for e in replies[0]["meta"]["activity"]["events"])
+            assert any("after background stop" in c["prompt"] for c in lab.mock.calls) and not errors
+        finally:
+            foreground_gate.set(); gate.set()
             br.close()

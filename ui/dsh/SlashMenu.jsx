@@ -42,7 +42,7 @@ function completionAt(text, caret, intent) {
   return null;
 }
 
-export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, models, efforts, onChange, notify,
+export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, models, efforts, onChange, notify, nativeOnly, terminal,
                                skillRows, skillStatus, skillNote, refreshSkills }) {
   const [focused, focus] = useState(false);
   const [dismissed, dismiss] = useState(null);
@@ -55,12 +55,14 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, m
   const commands = [
     ...nativeCommands.map(c => ({ ...c, kind: "native", acceptsArgs: c.name === "compact",
       blocked: "" })),
-    shortcut("new", "在当前项目开始新对话，保留已有历史"),
+    ...(terminal ? ["model", "effort", "clear", "resume", "tasks", "help", "skills", "reload-plugins"].filter(name => !nativeCommands.some(c => c.name === name))
+      .map(name => ({ name, kind: "native", description: "由原生终端处理" })) : []),
+    ...(!nativeOnly ? [shortcut("new", "在当前项目开始新对话，保留已有历史"),
     shortcut("model", "设置本草稿的模型", models),
     shortcut("effort", "设置本草稿的思考深度", efforts),
     shortcut("help", "打开斜杠命令列表"),
     shortcut("skills", "查看 Claude Code 的本机 Skills"),
-    shortcut("reload-skills", "重新发现已安装和当前项目的 Skills"),
+    shortcut("reload-skills", "重新发现已安装和当前项目的 Skills")] : []),
     ...(skillRows || []).map(row => ({ ...row, kind: "skill", acceptsArgs: true,
       hint: row.argument ? `参数：${row.argument} · 由 Claude Code 原生加载 Skill。可换行输入。` : "由 Claude Code 原生加载 Skill；可在名称后空格或换行输入参数。" })),
   ];

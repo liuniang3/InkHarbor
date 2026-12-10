@@ -4,6 +4,7 @@ import json, os, queue, re, subprocess, threading, time, traceback
 from pathlib import Path
 from diagnostics import clean
 from collections import deque
+from types import SimpleNamespace
 from app_version import VERSION
 from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments, decode_attachments
 from cli_control import (
@@ -31,7 +32,7 @@ from engine import (
 from native_models import model_catalogue, session_context
 from metrics import model_id
 from native_history import confirmed_turn, discover
-from native_console import Console, native_status, attach_target, registration
+from native_console import Console, INPUT_STATUS, native_status, attach_target, registration
 from terminal_journal import TerminalJournal
 from quota import Quota
 from folders import local_folder, choose_folder
@@ -66,6 +67,14 @@ class Job:
         self.pending = {}
         self.accepting = True
         self.input_lock = threading.Lock()
+        self.input_ready = threading.Event()
+        self.input_open = True
+        self.replay = self.read_only = False
+        self.deliveries = {}  # Receipt metadata only: user frames go straight to CLI stdin.
+        self.updates = {}
+        self.background = {}
+        self.control_tasks = {}
+        self.background_note = ""
         self.stop_reason = None
         self.cond = threading.Condition()
         self.done = threading.Event()
@@ -85,25 +94,29 @@ class Job:
                 text=self.text,
                 note=self.note,
                 model=self.model, meta=self.meta,
-                access=self.access,
+                access=self.access, background=list(self.background.values()), backgroundNote=self.background_note,
+                messages=[row for rev, row in self.updates.values() if rev > after],
                 approvals=[entry[0] for entry in self.pending.values()],
             )
 
     def index(self):
         with self.cond:
-            return {"id": self.id, "chat": self.chat, "phase": self.phase,
+            return {"id": self.id, "chat": self.chat, "phase": self.phase, "backgroundCount": len(self.background),
                     "approvals": [entry[0] for entry in self.pending.values()]}
 
     def approval_changed(self):
         self.publish()
         self.index_changed()
 
-    def publish(self, **changes):
+    def publish(self, row=None, **changes):
         with self.cond:
             moved = "phase" in changes and changes["phase"] != self.phase
             for k, v in changes.items():
                 setattr(self, k, v)
             self.rev += 1
+            if row:
+                old = self.updates.get(row["id"])
+                self.updates[row["id"]] = (self.rev, {**(old[1] if old else {}), **row})
             self.cond.notify_all()
             if moved:
                 self.index_changed()
@@ -113,9 +126,77 @@ class Job:
             send_json(self.proc.stdin, frame)
 
     def close_input(self):
-        with self.input_lock:
+        with self.cond, self.input_lock:
+            self.input_open = False
             if self.proc and self.proc.stdin:
                 self.proc.stdin.close()
+
+    def submit(self, store, text, files, staged, slash, skill):
+        with self.cond:
+            if not self.input_open or not self.accepting or self.stop_reason:
+                return False
+            row = store.stream_row(self.chat, "user", text, state="queued", files=files)
+            mid = row["id"]
+            self.deliveries[mid] = (staged, slash, skill)
+            try:
+                with self.input_lock:
+                    self.proc.stdin.write(cli_stdin(text, True, staged.blocks, user_id=mid))
+                    self.proc.stdin.flush()
+            except (OSError, ValueError):
+                self.deliveries.pop(mid, None)
+                store.stream_input_state(mid, "error", "未能写入 Claude Code。")
+                self.publish(row={**row, "state": "error", "note": "未能写入 Claude Code。"})
+                raise Problem("未能写入 Claude Code。", 409) from None
+            self.publish(row=row)
+            return True
+
+    def task_event(self, event):
+        kind = event.get("subtype")
+        with self.cond:
+            old = self.background.copy()
+            if kind == "background_tasks_changed" and isinstance(event.get("tasks"), list):
+                tasks = event["tasks"]
+                self.background = {}
+            elif kind == "task_notification":
+                task = event.get("task_id")
+                if isinstance(task, str):
+                    self.background.pop(task, None)
+                tasks = ()
+            elif kind in ("task_started", "task_progress", "task_updated"):
+                tasks = (event,)
+            else:
+                tasks = ()
+            for item in tasks:
+                task = item.get("task_id") if isinstance(item, dict) else None
+                if isinstance(task, str) and CONTROL_ID.fullmatch(task):
+                    self.background[task] = {"id": task,
+                        "label": clean(item.get("description"), 130) or old.get(task, {}).get("label") or "后台任务"}
+            if self.background != old:
+                self.publish()
+                self.index_changed()
+
+    def stop_task(self, task):
+        with self.cond:
+            if not isinstance(task, str) or task not in self.background or not self.input_open:
+                raise Problem("后台任务已结束。", 409)
+            rid = uid()
+            self.control_tasks[rid] = task
+            self.background_note = ""
+            try:
+                self.write({"type": "control_request", "request_id": rid,
+                            "request": {"subtype": "stop_task", "task_id": task}})
+            except (OSError, ValueError):
+                self.control_tasks.pop(rid, None)
+                raise Problem("后台任务已结束。", 409) from None
+
+    def task_control_result(self, reply):
+        with self.cond:
+            key = reply.get("request_id") if isinstance(reply, dict) else None
+            if not isinstance(key, str) or not self.control_tasks.pop(key, None):
+                return
+            if reply.get("subtype") != "success":
+                self.background_note = clean(reply.get("error"), 200) or "CLI 未能停止此后台任务。"
+                self.publish()
 
     def retire(self):
         with self.cond:
@@ -406,7 +487,8 @@ class Desk:
         # (or /resume selection) as a turn in this chat.
         turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
-        t.update_view(changes, status=status, sessionChanged=switched, background=not switched and t.journal.has_background, done=closing)
+        t.update_view(changes, status=status, sessionChanged=switched, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
+                      background=0 if switched else t.journal.background_count, done=closing)
 
     def _watch_terminal(self, t):
         while not t.monitor_end.wait(.2):
@@ -441,6 +523,26 @@ class Desk:
                 raise Problem(str(exc)) from None
             t.staged.append(local)
             return {"paths": [b["text"] for b in local.blocks]}
+
+    def terminal_send(self, t, data):
+        text = data.get("text", "")
+        if not isinstance(text, str):
+            raise Problem("输入须为文本。")
+        # The actual submitted text (including native file paths) is recorded
+        # in the CLI journal as a visible user message, not hidden metadata.
+        with t.lock:
+            staged_before = len(t.staged)
+            try:
+                if data.get("files"):
+                    paths = self.terminal_material(t, data)["paths"]
+                    text += ("\n" if text else "") + "\n".join(paths)
+                t.submit(text)
+            except Exception:
+                for item in t.staged[staged_before:]:
+                    item.close()
+                del t.staged[staged_before:]
+                raise
+        return {"text": text}
 
     def terminal_lease(self, cid, lease):
         with self.lock:
@@ -541,12 +643,12 @@ class Desk:
             r["terminalLease"] = terminal.id if terminal and not terminal.released else None
             r["active"] = j.id if j else None
             r["activeAccess"] = j.access if j else None
+            r["activePhase"] = j.phase if j else None
             if j:
                 snap = j.snapshot()
-                for m in r["messages"]:
-                    if m["id"] == j.mid:
-                        m["text"] = snap["text"]
-                        m["meta"] = snap["meta"]
+                updates = {m["id"]: m for m in snap["messages"]}
+                for row in r["messages"]:
+                    row.update(updates.get(row["id"], {}))
             return r
 
     def model_names(self, folder):
@@ -618,69 +720,96 @@ class Desk:
         slash = invocation[0] if invocation and invocation[0] in NATIVE_SLASH and skill is None else None
         if invocation:
             prompt = invocation[1]
-        with self.lock:
-            if self.closing:
-                raise Problem("工作台正在退出。", 409)
-            chat, folder = self.context(cid)
-            if self.writer(cid, chat["native"]) or native_status(chat["native"]):
-                raise Problem("此原生会话正在使用。", 409)
-            effort = data.get("effort", chat["effort"])
-            if not isinstance(effort, str) or effort not in ("auto", *EFFORTS):
-                raise Problem("思考深度无效。")
-            if not PERMISSION_NAME.fullmatch(access):
-                raise Problem("工具权限选项无效。")
-            if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
-                if data.get("confirmFullAccess") is not True:
-                    raise Problem("首次启用完全访问须确认。", 409)
-                self.store.set_prefs({"fullAccessConfirmed": "1"})
-            if not self.cmd:
-                raise Problem(self.version, 412)
-            route = self.guard.check()["routeId"]
-            prompt, quotes, additions = prepare_references(self.store, text, prompt, data, self.workspace)
-            fork = None
-            if not chat["native"] and chat.get("fork_native"):
-                fork = (chat["fork_native"], chat["fork_anchor"])
-            try:
-                staged = StagedAttachments(self.root, files)
-            except AttachmentError as exc:
-                raise Problem(str(exc)) from None
-            if staged.folder:
-                additions += [b['text'] for b in staged.blocks if b.get('type') == 'text' and
-                              b.get('text', '').startswith('@"' + staged.folder.as_posix() + '/')]
-            try:
-                mid, native, resume = self.store.begin(
-                    cid, text, names, model, effort, route, quotes, slash=slash,
-                    skill=skill, access=access, additions=additions
-                )
-            except Exception:
-                staged.close()
-                raise
-            j = Job(cid, mid, access, route, self.index_changed)
-            j.native = native
-            j.model_selection = model
-            self.jobs[j.id] = j
-            self.active[cid] = j
-            # Keep recent completed runs for clients already polling them, never evict a live run.
-            completed = [rid for rid, old in self.jobs.items() if old.done.is_set()]
-            for rid in completed[:-32]:
-                self.jobs.pop(rid)
-            self.index_changed()
-            args = cli_args(
-                self.cmd,
-                native,
-                resume,
-                model,
-                effort,
-                project=chat["project"] is not None,
-                fork=fork,
-                slash=slash,
-                access=j.access, native_access=self.permissions.get(j.access, "default" if j.access == "manual" else j.access), literal_slash=not invocation and prompt.lstrip().startswith("/"),
-                attachment_dir=staged.folder, stream_features=self.features,
+        while True:
+            with self.lock:
+                if self.closing:
+                    raise Problem("工作台正在退出。", 409)
+                chat, folder = self.context(cid)
+                owner = self.writer(cid, chat["native"])
+                if not owner:
+                    if native_status(chat["native"]):
+                        raise Problem("此原生会话正在使用。", 409)
+                    return self._start_print(cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation)
+                if not isinstance(owner, Job) or owner.chat != cid:
+                    raise Problem("此原生会话正在使用。", 409)
+            if not owner.input_ready.wait(12):
+                raise Problem("Claude Code 尚未打开输入。", 409)
+            if owner.replay and not owner.read_only:
+                try:
+                    staged = StagedAttachments(self.root, files)
+                except AttachmentError as exc:
+                    raise Problem(str(exc)) from None
+                keep = False
+                try:
+                    keep = owner.submit(self.store, text, names, staged, slash, skill)
+                    if keep:
+                        return owner.id
+                finally:
+                    if not keep:
+                        staged.close()
+            if not owner.done.wait(2):
+                raise Problem("Claude Code 尚未开放后续输入。", 409)
+
+    def _start_print(self, cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation):
+        effort = data.get("effort", chat["effort"])
+        if not isinstance(effort, str) or effort not in ("auto", *EFFORTS):
+            raise Problem("思考深度无效。")
+        if not PERMISSION_NAME.fullmatch(access):
+            raise Problem("工具权限选项无效。")
+        if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
+            if data.get("confirmFullAccess") is not True:
+                raise Problem("首次启用完全访问须确认。", 409)
+            self.store.set_prefs({"fullAccessConfirmed": "1"})
+        if not self.cmd:
+            raise Problem(self.version, 412)
+        route = self.guard.check()["routeId"]
+        prompt, quotes, additions = prepare_references(self.store, text, prompt, data, self.workspace)
+        fork = None
+        if not chat["native"] and chat.get("fork_native"):
+            fork = (chat["fork_native"], chat["fork_anchor"])
+        try:
+            staged = StagedAttachments(self.root, files)
+        except AttachmentError as exc:
+            raise Problem(str(exc)) from None
+        if staged.folder:
+            additions += [b['text'] for b in staged.blocks if b.get('type') == 'text' and
+                          b.get('text', '').startswith('@"' + staged.folder.as_posix() + '/')]
+        try:
+            mid, native, resume = self.store.begin(
+                cid, text, names, model, effort, route, quotes, slash=slash,
+                skill=skill, access=access, additions=additions
             )
-            threading.Thread(
-                target=self._run, args=(j, args, prompt, native, folder, slash, skill, staged), daemon=True
-            ).start()
-            return j.id
+        except Exception:
+            staged.close()
+            raise
+        j = Job(cid, mid, access, route, self.index_changed)
+        j.native = native
+        j.model_selection = model
+        j.replay = "--replay-user-messages" in self.features
+        j.read_only = slash == "context"
+        self.jobs[j.id] = j
+        self.active[cid] = j
+        # Keep recent completed runs for clients already polling them, never evict a live run.
+        completed = [rid for rid, old in self.jobs.items() if old.done.is_set()]
+        for rid in completed[:-32]:
+            self.jobs.pop(rid)
+        self.index_changed()
+        args = cli_args(
+            self.cmd,
+            native,
+            resume,
+            model,
+            effort,
+            project=chat["project"] is not None,
+            fork=fork,
+            slash=slash,
+            access=j.access, native_access=self.permissions.get(j.access, "default" if j.access == "manual" else j.access), literal_slash=not invocation and prompt.lstrip().startswith("/"),
+            attachment_dir=staged.folder, stream_features=self.features,
+        )
+        threading.Thread(
+            target=self._run, args=(j, args, prompt, native, folder, slash, skill, staged), daemon=True
+        ).start()
+        return j.id
 
     def job(self, rid):
         with self.lock:
@@ -718,57 +847,89 @@ class Desk:
 
     def _run(self, j, args, prompt, native, folder, slash=None, skill=None, staged=None):
         proc = tree = stderr_thread = drain = None
-        out = Transcript(j.access)
         err = deque(maxlen=20)
-        state, note, command_text = "error", "Claude Code 未完成。", ""
-        goodnative = None
-        last_save = last_emit = 0
         reader_done = threading.Event()
         frames = queue.Queue(256)
+        replies, foreground, ownership, staged_inputs = [], None, {}, []
+        total_results = 0
+        last_init = None
+        last_save = last_emit = 0
+        goodnative = None
         phase = "generating"
         initialized = False
-        main_in_flight = True
         user_id = None
-        tracker = OutputTracker(folder, WIN and j.access != "plan")
-        outputs = []
-        blocks = staged.blocks if staged else ()
 
-        def answer():
-            if slash:
-                return command_text or out.text
-            return out.text or (out.skill_text() if out.forked_skill() else "")
+        def reply(mid, slash=None, skill=None):
+            turn = SimpleNamespace(mid=mid, out=Transcript(j.access), slash=slash, skill=skill,
+                state="running", note="", users=[], outputs=[], changed=True,
+                tracker=OutputTracker(folder, WIN and j.access != "plan"))
+            if last_init:
+                turn.out.feed(last_init)
+            replies.append(turn)
+            return turn
 
-        def run_metadata():
-            meta = out.metadata
-            if slash:
-                meta["slash"] = slash
-            if skill:
-                meta["skill"] = skill
-            meta["access"] = j.access
-            meta["modelSelection"] = j.model_selection
-            meta["metricRoute"] = j.route
-            if out.result_count:
-                meta["nativeResults"] = out.result_count
-            if not main_in_flight:
-                meta["activity"]["phase"] = "background" if out.activity.tasks else "finishing"
-            if goodnative:
+        def open_reply(slash=None, skill=None):
+            row = self.store.stream_row(j.chat, "assistant")
+            turn = reply(row["id"], slash, skill)
+            # Subsequent turns may not have a usable before-snapshot for shell
+            # inference. Write/Edit cards still come from exact native tool results.
+            j.publish(row=row, mid=turn.mid, phase="generating")
+            return turn
+
+        def answer(turn):
+            out = turn.out
+            if not turn.slash:
+                return out.text or (out.skill_text() if out.forked_skill() else "")
+            if out.result:
+                return out.slash_result(turn.slash)[0] or out.text
+            return ""
+
+        def run_metadata(turn):
+            out = turn.out
+            meta = {**out.metadata, "access": j.access, "modelSelection": j.model_selection, "metricRoute": j.route}
+            for key in ("slash", "skill", "outputs"):
+                if value := getattr(turn, key):
+                    meta[key] = value
+            if total_results and turn is foreground:
+                meta["nativeResults"] = total_results
+            if goodnative and turn.slash != "context":
                 meta["nativeSession"] = goodnative
-            if outputs:
-                meta["outputs"] = outputs
             return meta
+
+        def emit_frame(force=False):
+            nonlocal last_save, last_emit
+            t = time.monotonic()
+            if not force and t - last_emit < .12:
+                return False
+            for turn in replies:
+                if not turn.changed:
+                    continue
+                out = turn.out
+                text, meta = answer(turn), run_metadata(turn)
+                anchor = out.anchor if goodnative and not out.forked_skill() else None
+                row = dict(id=turn.mid, text=text, state=turn.state, note=turn.note, meta=meta, canFork=bool(anchor))
+                if force or t - last_save >= 1:
+                    self.store.save(j.chat, turn.mid, text, turn.state, turn.note,
+                                    goodnative, anchor if turn.state != "running" else None, meta)
+                changes = dict(mid=turn.mid, text=text, note=turn.note, model=out.model, meta=meta, phase=phase) if turn is foreground else {}
+                j.publish(row=row, **changes)
+                turn.changed = False
+            last_emit = t
+            if force or t - last_save >= 1:
+                last_save = t
+            return True
 
         def stderr_tail():
             return clean("\n".join(list(err)[-5:]), 1600)
 
-        def details(summary, code=None):
-            diagnostic = out.error or stderr_tail()
+        def details(turn, summary, code=None):
+            diagnostic = turn.out.error or stderr_tail()
             if diagnostic and diagnostic not in summary:
                 summary += "\n" + diagnostic
-            if out.error and (tail := stderr_tail()) and tail not in summary:
+            if turn.out.error and (tail := stderr_tail()) and tail not in summary:
                 summary += "\nstderr：" + tail
-            if code:
-                if f"退出码 {code}" not in summary:
-                    summary += f"（退出码 {code}）"
+            if code and f"退出码 {code}" not in summary:
+                summary += f"（退出码 {code}）"
             return summary
 
         def stderr_read():
@@ -782,53 +943,25 @@ class Desk:
             try:
                 j.close_input()
             except (OSError, ValueError):
-                pass  # The child may have closed its end already.
+                pass
 
-        def update_drain(typ, subtype, event, had_tasks):
-            nonlocal drain, main_in_flight
-            # A CLI notification can start another turn without a second user message.
-            # Leave stdin available for that turn's permission prompts.
-            followup = (
-                typ in ("assistant", "stream_event") and not event.get("parent_tool_use_id")
-                or typ == "system" and (subtype == "init" or subtype == "status" and event.get("status") == "requesting")
-                or typ == "command_lifecycle" and event.get("state") == "started"
-            )
+        def drain_input(delay):
+            nonlocal drain
             with j.cond:
-                if followup:
-                    main_in_flight = True
-                if (followup or out.activity.tasks or typ == "result") and drain:
+                if drain:
                     drain.cancel()
                     drain = None
-                if typ == "result":
-                    main_in_flight = False
-                    if not out.activity.tasks and not j.pending:
-                        eof_input()
-                elif had_tasks and not out.activity.tasks and not main_in_flight:
-                    # If no notification turn follows (older CLI/terminal task), EOF is
-                    # just a one-turn input boundary, not a deadline for the process.
+                if delay is not None and not j.background and not j.deliveries and not j.pending and not j.stop_reason:
                     def quiet_eof():
                         with j.cond:
-                            if drain is timer and not main_in_flight and not j.pending and not j.stop_reason:
+                            # If a frame was written since scheduling, acknowledge
+                            # and run it before sending EOF, even if the CLI merged it.
+                            if drain is timer and foreground.state != "running" and not j.background and not j.deliveries and not j.pending:
                                 eof_input()
-                    timer = threading.Timer(NOTIFICATION_DRAIN_SECONDS, quiet_eof)
+                    timer = threading.Timer(delay, quiet_eof)
                     timer.daemon = True
                     drain = timer
                     timer.start()
-
-        def emit_frame(force=False):
-            nonlocal last_save, last_emit
-            t = time.monotonic()
-            if not force and t - last_emit < .12:
-                return False
-            live_text = "" if slash else answer()
-            meta = run_metadata()
-            if (live_text, out.model, meta, phase) != (j.text, j.model, j.meta, j.phase):
-                j.publish(text=live_text, model=out.model, meta=meta, phase=phase)
-                last_emit = t
-                if force or t - last_save >= 1:
-                    self.store.save(j.chat, j.mid, live_text, "running", "", goodnative, meta=meta)
-                    last_save = t
-            return True
 
         def read_frames():
             def put(line):
@@ -846,15 +979,38 @@ class Desk:
             finally:
                 put(None)
 
+        def settle(turn):
+            out = turn.out
+            if out.error:
+                turn.state = "error"
+                turn.note = details(turn, explain_error(out.error))
+            elif out.sid != native or out.init_sid != native:
+                turn.state, turn.note = "error", "CLI 返回的会话编号不匹配。"
+            elif turn.slash:
+                _, turn.note = out.slash_result(turn.slash)
+                turn.state = "error" if turn.note else "done"
+            else:
+                turn.state = "done"
+                if turn.tracker.can_write:
+                    turn.outputs = turn.tracker.finish(answer(turn))
+            if not out.activity.tasks:
+                out.activity.finish()
+            turn.changed = True
+
+        def confirm_inputs(turn):
+            if goodnative:
+                for mid in turn.users:
+                    self.store.mark_user_native(mid, goodnative)
+
+        foreground = reply(j.mid, slash, skill)
         try:
             user_id = self.store.turn_user(j.chat, j.mid)
-            j.publish(meta=run_metadata())
-            if tracker.can_write:
-                tracker.baseline = file_snapshot(folder)
-            proc = subprocess.Popen(
-                args, cwd=folder, env=cli_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, creationflags=HIDDEN, start_new_session=not WIN,
-            )
+            foreground.users.append(user_id)
+            emit_frame()
+            if foreground.tracker.can_write:
+                foreground.tracker.baseline = file_snapshot(folder)
+            proc = subprocess.Popen(args, cwd=folder, env=cli_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, creationflags=HIDDEN, start_new_session=not WIN)
             tree = ProcessTree(proc)
             with j.cond:
                 j.tree, j.proc = tree, proc
@@ -864,7 +1020,6 @@ class Desk:
             stderr_thread = threading.Thread(target=stderr_read, daemon=True)
             stderr_thread.start()
             j.write(initialize())
-            # A result is a turn boundary, not a process boundary. Drain to stdout EOF.
             threading.Thread(target=read_frames, daemon=True).start()
             dirty = False
             while True:
@@ -874,8 +1029,6 @@ class Desk:
                     dirty = not emit_frame()
                     continue
                 if line is None:
-                    if dirty:
-                        emit_frame(force=True)
                     break
                 try:
                     ev = json.loads(line)
@@ -887,60 +1040,95 @@ class Desk:
                 if init is not None and not initialized:
                     if j.stop_reason:
                         break
-                    with j.input_lock:
-                        proc.stdin.write(cli_stdin(prompt, True, blocks, user_id=user_id))
+                    with j.cond, j.input_lock:
+                        proc.stdin.write(cli_stdin(prompt, True, staged.blocks if staged else (), user_id=user_id))
                         proc.stdin.flush()
-                    initialized = True
+                        initialized = True
+                        j.input_ready.set()
                     continue
                 typ, subtype = ev.get("type"), ev.get("subtype")
-                had_tasks = bool(out.activity.tasks)
-                out.feed(ev)
-                tracker.feed(ev)
+                child = ev.get("parent_tool_use_id")
+                if typ == "system" and subtype == "init" and not child:
+                    last_init = ev
+                with j.cond:
+                    # Replays identify which submitted UUIDs the CLI actually consumed.
+                    # A CLI turn can acknowledge several inputs after combining them.
+                    replay = ev.get("uuid") if typ == "user" and ev.get("isReplay") and not child else None
+                    delivery = j.deliveries.pop(replay, None) if isinstance(replay, str) else None
+                    followup = not child and (typ in ("assistant", "stream_event") or typ == "system" and subtype == "init")
+                    if foreground.state != "running" and (delivery or followup):
+                        drain_input(None)
+                        foreground = open_reply(*(delivery[1:] if delivery else ()))
+                    if delivery:
+                        staged_inputs.append(delivery[0])
+                        if not foreground.users:
+                            foreground.slash, foreground.skill = delivery[1:]
+                        foreground.users.append(replay)
+                        self.store.stream_input_state(replay, "done", native=goodnative)
+                        j.publish(row={"id": replay, "state": "done"})
+                prev_tasks = bool(j.background or foreground.out.activity.tasks)
+                dest = foreground
+                if typ == "system":
+                    task, tool = ev.get("task_id"), ev.get("tool_use_id")
+                    if isinstance(task, str):
+                        if subtype == "task_started":
+                            ownership[task] = foreground
+                        if isinstance(tool, str) and subtype == "task_started":
+                            ownership[tool] = foreground
+                        if subtype in ("task_notification", "task_progress", "task_updated"):
+                            dest = ownership.get(task, foreground)
+                    j.task_event(ev)
+                if isinstance(child, str) and (owner := ownership.get(child)) is not None and owner is not foreground:
+                    owner.out.activity.feed(ev)
+                    owner.changed = True
+                    # Current output owns unsettled usage; the original timeline owns activity.
+                    foreground.out.meter.observe(ev)
+                else:
+                    dest.out.feed(ev)
+                    dest.tracker.feed(ev)
+                dest.changed = foreground.changed = True
+                if dest is not foreground and dest.state != "running" and not dest.out.activity.tasks:
+                    dest.out.activity.finish()
                 if typ in ("control_request", "control_cancel_request"):
                     j.control(ev)
-                if typ == "result" and slash != "context" and out.init_sid == out.sid == native:
-                    goodnative = native
-                update_drain(typ, subtype, ev, had_tasks)
-                phase = ("generating" if main_in_flight else
-                         "background" if out.activity.tasks else "finishing")
-                # Coalesce text and usage together; a lone usage event is still
-                # published before the next token or tool event arrives.
-                dirty = not emit_frame(force=typ == "result")
+                elif typ == "control_response":
+                    j.task_control_result(ev.get("response"))
+                if typ == "result":
+                    total_results += 1
+                    out = foreground.out
+                    if foreground.slash != "context" and out.init_sid == out.sid == native:
+                        goodnative = native
+                    confirm_inputs(foreground)
+                    settle(foreground)
+                    drain_input(.25)
+                elif prev_tasks and not j.background and not foreground.out.activity.tasks and foreground.state != "running":
+                    drain_input(NOTIFICATION_DRAIN_SECONDS)
+                phase = ("generating" if foreground.state == "running" else
+                         "background" if j.background else "finishing")
+                dirty = not emit_frame(force=typ == "result" or subtype == "task_notification")
             eof_input()
-            code = proc.wait()  # A quiet CLI is still stoppable; no implicit process-tree kill.
-            stderr_thread.join(0.3)
-            if out.error or code or out.result is None:
-                diagnostics = out.error + " " + stderr_tail()
-                if "--fork-session" in args and any(p in diagnostics.lower() for p in (
-                    "no message found", "unknown option", "no conversation found", "session not found",
-                )):
-                    note = "Claude Code 找不到这个分叉位置。"
-                else:
-                    note = explain_error(diagnostics, code)
-                note = details(note, code)
-            elif out.sid != native or out.init_sid != native:
-                note = "CLI 返回的会话编号不匹配。"
-            elif slash:
-                command_text, note = out.slash_result(slash)
-                if not note:
-                    state = "done"
-            else:
-                state, note = "done", ""
-                outputs = tracker.finish(answer()) if tracker.can_write else []
-                if out.forked_skill():
-                    out.anchor = None  # Child output is not a main-session checkpoint.
+            code = proc.wait()
+            stderr_thread.join(.3)
+            if foreground.state == "running":
+                diagnostics = foreground.out.error + " " + stderr_tail()
+                summary = explain_error(diagnostics, code)
+                if "--fork-session" in args and any(p in diagnostics.lower() for p in
+                        ("no message found", "unknown option", "no conversation found", "session not found")):
+                    summary = "Claude Code 找不到这个分叉位置。"
+                foreground.note = details(foreground, summary, code)
+                foreground.state = "error"
         except Exception as exc:
             frame = traceback.extract_tb(exc.__traceback__)[-1]
             where = f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
-            note = details(f"CLI 处理异常（{type(exc).__name__}，{where}）。", proc.poll() if proc else None)
+            if foreground.state == "running":
+                foreground.state = "error"
+                foreground.note = details(foreground, f"CLI 处理异常（{type(exc).__name__}，{where}）。", proc.poll() if proc else None)
         finally:
             reader_done.set()
-            with j.cond:
-                if drain:
-                    drain.cancel()
-                j.retire()
+            drain_input(None)
+            j.retire()
+            j.input_ready.set()
             if proc and proc.poll() is None:
-                # Only an explicit stop or broken host transport reaches this branch.
                 if tree:
                     tree.terminate()
                 else:
@@ -953,36 +1141,44 @@ class Desk:
                 proc.stdout.close()
                 if stderr_thread is None or not stderr_thread.is_alive():
                     proc.stderr.close()
-            # The authoritative init+result pair bypasses JSONL heuristics completely.
-            # For an interrupted stream, bind only when our exact user turn was saved.
-            if (slash != "context" and out.result is None and initialized and out.init_sid == native
-                    and user_id and confirmed_turn(folder, native, user_id)):
-                goodnative = native
-            if staged:
-                staged.close()
+            out = foreground.out
+            if foreground.slash != "context" and out.result is None and initialized and out.init_sid == native:
+                if any(mid and confirmed_turn(folder, native, mid) for mid in foreground.users):
+                    goodnative = native
+            for mid, delivery in j.deliveries.items():
+                staged_inputs.append(delivery[0])
+                status = "stopped" if j.stop_reason else "error"
+                note = "CLI 未确认接收；正文已保留。"
+                self.store.stream_input_state(mid, status, note)
+                j.publish(row={"id": mid, "state": status, "note": note})
+            for item in [staged, *staged_inputs]:
+                if item:
+                    item.close()
             with self.lock:
-                if j.stop_reason:
-                    state, outputs = "stopped", []
-                    note = {"archive": "已停止并归档。", "exit": "已停止并退出工作台。"}.get(j.stop_reason, "已停止，已收到的回复已保留。")
-                    note = details(note)
-                if slash != "context" and state != "done":
+                if j.stop_reason and (foreground.state != "done" or not j.background):
+                    foreground.state = "stopped"
+                    summary = {"archive": "已停止并归档。", "exit": "已停止并退出工作台。"}.get(j.stop_reason, "已停止，已收到的回复已保留。")
+                    foreground.note = details(foreground, summary)
+                if foreground.slash != "context" and foreground.state != "done":
                     if goodnative:
-                        note += "\n下条消息将接续原生会话。"
+                        foreground.note += "\n下条消息将接续原生会话。"
                     elif "--fork-session" in args:
-                        note += "\n下条消息将从原位置分叉。"
+                        foreground.note += "\n下条消息将从原位置分叉。"
                     elif "--session-id" in args:
-                        note += "\n未确认原生记录；下条消息将开启新上下文。"
-                out.activity.finish(stopped=bool(j.stop_reason))
-                txt, meta = answer(), run_metadata()
-                meta["activity"].pop("phase", None)
+                        foreground.note += "\n未确认原生记录；下条消息将开启新上下文。"
+                for turn in replies:
+                    if turn.out.activity.finished is None or turn.out.activity.tasks:
+                        turn.out.activity.finish(stopped=bool(j.stop_reason))
+                        turn.changed = True
+                foreground.changed = True
                 try:
-                    if goodnative:
-                        self.store.mark_user_native(user_id, native)
-                    self.store.save(j.chat, j.mid, txt, state, note, goodnative,
-                                    out.anchor if goodnative else None, meta)
+                    confirm_inputs(foreground)
+                    emit_frame(force=True)
                 finally:
-                    j.publish(text=txt, state=state, note=note, model=out.model, meta=meta)
-                    j.done.set()
                     if self.active.get(j.chat) is j:
                         del self.active[j.chat]
                         self.index_changed()
+                    with j.cond:
+                        j.background.clear()
+                        j.publish(state="stopped" if j.stop_reason else foreground.state)
+                    j.done.set()

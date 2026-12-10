@@ -1,7 +1,8 @@
 # Publisher workstation only. Never exports secret material; no signing key file or GitHub secret.
 [CmdletBinding(DefaultParameterSetName='Sign')]
 param([Parameter(Mandatory,ParameterSetName='Initialize')][switch]$Initialize,
-      [Parameter(Mandatory,ParameterSetName='Sign')][string]$ReleaseDirectory)
+      [Parameter(Mandatory,ParameterSetName='Sign')][string]$ReleaseDirectory,
+      [Parameter(ParameterSetName='Sign')][switch]$Packages)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $name='InkHarbor.liuniang3.stable.p256.v1'; $provider=[Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
@@ -24,9 +25,21 @@ try {
   $version=[regex]::Match([IO.File]::ReadAllText((Join-Path $root 'app_version.py')),'(?m)^VERSION = "(\d+\.\d+\.\d+)"').Groups[1].Value
   if(!$version){throw 'Invalid version'}
   $dir=(Resolve-Path -LiteralPath $ReleaseDirectory).Path; $f=Get-Item -LiteralPath (Join-Path $dir 'InkHarbor.exe')
-  $manifest=[ordered]@{schema=1;product='InkHarbor';repository='liuniang3/InkHarbor';channel='stable';platform='windows-x64';version=$version;asset='InkHarbor.exe';bytes=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()}
+  if ($Packages) {
+    # Keep update.json schema 1 unchanged so existing installations still verify it.
+    $stem='downloads'
+    $bundles = [ordered]@{}
+    foreach ($file in @("InkHarbor-Setup-$version-x64.exe","InkHarbor-$version-Windows.zip")) {
+      $p=Get-Item -LiteralPath (Join-Path $dir $file)
+      $bundles[$file]=[ordered]@{bytes=$p.Length;sha256=(Get-FileHash -LiteralPath $p.FullName).Hash.ToLowerInvariant()}
+    }
+    $manifest=[ordered]@{schema=1;product='InkHarbor';repository='liuniang3/InkHarbor';platform='windows-x64';version=$version;assets=$bundles}
+  } else {
+    $stem='update'
+    $manifest=[ordered]@{schema=1;product='InkHarbor';repository='liuniang3/InkHarbor';channel='stable';platform='windows-x64';version=$version;asset='InkHarbor.exe';bytes=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()}
+  }
   $raw=[Text.Encoding]::UTF8.GetBytes(($manifest | ConvertTo-Json -Compress)); $alg=[Security.Cryptography.ECDsaCng]::new($key)
   try { $alg.HashAlgorithm=[Security.Cryptography.CngAlgorithm]::Sha256; $sig=$alg.SignData($raw); if($sig.Length -ne 64 -or !$alg.VerifyData($raw,$sig)){throw 'Signature self-check failed'}
-    [IO.File]::WriteAllBytes((Join-Path $dir 'update.json'),$raw);[IO.File]::WriteAllBytes((Join-Path $dir 'update.sig'),$sig)
-  } finally {$alg.Dispose()}; "Signed InkHarbor $version; public manifest and detached signature only."
+    [IO.File]::WriteAllBytes((Join-Path $dir "$stem.json"),$raw);[IO.File]::WriteAllBytes((Join-Path $dir "$stem.sig"),$sig)
+  } finally {$alg.Dispose()}; "Signed InkHarbor $version $stem manifest. Public signature only."
 } finally {$key.Dispose()}

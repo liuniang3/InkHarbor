@@ -25,7 +25,7 @@ const statuses = {
   blocked: "等待处理",
   completed: "已完成",
 };
-export function NativeTerminal({ api, detail, health, options, changed, prompt, status }) {
+export function NativeTerminal({ api, detail, health, options, changed, status }) {
   const base = `chats/${detail.id}/terminal`;
   const [state, S] = useState(null),
     [lease, L] = useState(null),
@@ -142,13 +142,6 @@ export function NativeTerminal({ api, detail, health, options, changed, prompt, 
         })
         .finally(() => queued--);
     }
-    function inspectPrompt() {
-      const buf = term.buffer.active;
-      const currentLine = buf.getLine(buf.baseY + buf.cursorY)?.translateToString(true)?.trim();
-      // A normal Claude prompt, not a menu, trust or permission control.
-      prompt(lease, term.modes.bracketedPasteMode && buf.cursorX <= 3 && currentLine === "❯");
-    }
-    term.onKey(() => prompt(lease, false));
     term.onData((text) => {
       for (let i = 0; i < text.length; i += 8000)
         send({ text: text.slice(i, i + 8000) });
@@ -179,7 +172,6 @@ export function NativeTerminal({ api, detail, health, options, changed, prompt, 
           N("终端输出超过本机缓冲；早先的屏幕变化未显示。");
         }
         if (r.data) await new Promise((ok) => term.write(r.data, ok));
-        if (active && r.data) inspectPrompt();
         if (!active) return;
         rev = r.rev;
         if (r.done) {
@@ -206,7 +198,6 @@ export function NativeTerminal({ api, detail, health, options, changed, prompt, 
     poll();
     return () => {
       active = false;
-      prompt(lease, false);
       clearTimeout(timer);
       resize.disconnect();
       term.dispose();
@@ -223,13 +214,13 @@ export function NativeTerminal({ api, detail, health, options, changed, prompt, 
         <i />
         {kinds[kind] || "正在检测…"}
         {(status?.status || state?.status) && ` · ${statuses[status?.status || state.status] || "运行中"}`}
-        {status?.background && " · 后台任务运行中"}
+        {!!status?.background && " · 后台任务运行中"}
       </div>
       {lease ? (
         <>
           <div ref={host} className="nativeScreen" />
           {status?.sessionChanged && <small role="status">终端已切换原生会话；此聊天不再接收新会话内容。</small>}
-          {status?.background && kind === "owned" && <small>结束本机终端会停止其中的后台工作；外部后台会话不受影响。</small>}
+          {!!status?.background && kind === "owned" && <small>结束本机终端会停止其中的后台工作；外部后台会话不受影响。</small>}
           <button
             type="button"
             className="quiet"

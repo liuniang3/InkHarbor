@@ -8,7 +8,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from app_version import VERSION
-from update_crypto import manifest, sha_file
+from update_crypto import manifest, sha_file, verified_signature
 
 # Explicit formats, plus credential literals around common model configuration keys.
 PATTERNS = {
@@ -75,9 +75,25 @@ def source_audit(src):
     )
 
 
+def bundle_audit(d):
+    raw = (d / "downloads.json").read_bytes()
+    sig = (d / "downloads.sig").read_bytes()
+    if not verified_signature(raw, sig):
+        fail("Download package signature failed.")
+    found = json.loads(raw)
+    names = {f"InkHarbor-Setup-{VERSION}-x64.exe", f"InkHarbor-{VERSION}-Windows.zip"}
+    expected = {"schema": 1, "product": "InkHarbor", "repository": "liuniang3/InkHarbor",
+                "platform": "windows-x64", "version": VERSION,
+                "assets": {n: {"bytes": (d/n).stat().st_size, "sha256": sha_file(d/n)} for n in names}}
+    if found != expected:
+        fail("Installer or portable ZIP differs from the signed download manifest.")
+    scan("downloads.json", raw)
+
+
 def asset_audit(d):
     from PyInstaller.archive.readers import CArchiveReader
 
+    bundle_audit(d)
     exe = d / "InkHarbor.exe"
     raw, sig = (d / "update.json").read_bytes(), (d / "update.sig").read_bytes()
     m = manifest(raw, sig, "v" + VERSION)

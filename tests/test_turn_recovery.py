@@ -60,7 +60,8 @@ def test_result_does_not_kill_background_or_discard_followup(root, trigger):
         assert desk.store.chat(job.chat)['native'] == sid
         (root / 'release-fixture-child').touch()
         assert job.done.wait(7), job.snapshot()
-        assert any(e.get('preview') == 'Fixture child completed' for e in job.meta['activity']['events'])
+        replies = [r for r in desk.store.detail(job.chat)['messages'] if r['role'] == 'assistant']
+        assert any(e.get('preview') == 'Fixture child completed' for e in replies[0]['meta']['activity']['events'])
         assert job.meta['input'] == 123 and job.meta['output'] == 45
         assert job.meta['reportedTotals']['costUsd'] == .25
         assert desk.store.detail(job.chat)['messages'][-1]['text'] == job.text
@@ -70,7 +71,8 @@ def test_result_does_not_kill_background_or_discard_followup(root, trigger):
             assert '[已过滤]' in job.note and 'fixture-secret' not in job.note
         else:
             assert job.state == 'done' and job.meta['nativeResults'] == 2
-            assert job.text == '已生成的正文\n\n已收到后台结果'
+            assert [r['text'] for r in replies] == ['已生成的正文', '已收到后台结果']
+            assert all(r['state'] == 'done' for r in replies)
     finally:
         job.stop('user')
 
@@ -227,7 +229,7 @@ def test_parallel_jobs_keep_session_writer_exclusive(lab):
     index = lab.api("runs")
     assert {r["chat"]: r["id"] for r in index["runs"]} == {a: first, b: second}
     assert {item["id"] for r in index["runs"] for item in r["approvals"]} == {one["id"], two["id"]}
-    reject(409, lambda: lab.turn(a, "NOT_SENT"))
+    assert lab.turn(a, "queued in the owned process") == first
     reject(409, lambda: lab.turn(alias, "ALIAS_NOT_SENT"))
     assert lab.api(f"chats/{alias}/terminal")["kind"] == "print"
     reject(409, lambda: lab.api("quit", "POST", {}))
@@ -302,5 +304,7 @@ def test_real_background_command_drains_its_native_followup(lab):
     snap, _ = lab.finish(rid)
     assert snap['state'] == 'done' and snap['meta']['nativeResults'] == 2
     assert '主会话收到原生后台任务通知' in snap['text']
+    rows = lab.api(f'chats/{cid}')['messages']
+    assert rows[1]['state'] == 'done' and rows[-1]['id'] != rows[1]['id']
     assert any(e.get('status') == '已完成' and 'exit code 0' in e.get('preview', '')
-               for e in snap['meta']['activity']['events'])
+               for e in rows[1]['meta']['activity']['events'])

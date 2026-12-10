@@ -156,7 +156,7 @@ def cli_info(workspace, efforts=None, features=None, permissions=None):
                     x for x in EFFORTS if re.search(r"\b" + x + r"\b", found.group(1))
                 )
         if features is not None:
-            features.update(flag for flag in ("--forward-subagent-text", "--include-hook-events") if flag in helptext)
+            features.update(flag for flag in ("--forward-subagent-text", "--include-hook-events", "--replay-user-messages") if flag in helptext)
         # The checkpoint switch is not listed in --help. Gate on the first
         # hermetically tested build as well as the public fork switch.
         if features is not None and tuple(map(int, version.group(0).split("."))) >= (2, 1, 185):
@@ -234,7 +234,7 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
             "--resume" if resumed or fork else "--session-id",
             source,
         ]
-        + [flag for flag in ("--forward-subagent-text", "--include-hook-events") if flag in stream_features]
+        + [flag for flag in ("--forward-subagent-text", "--include-hook-events", "--replay-user-messages") if flag in stream_features]
         + (["--add-dir", str(attachment_dir)] if attachment_dir else [])
         # An explicitly escaped command must reach the model as literal text, never execute as a command.
         + (["--disable-slash-commands"] if literal_slash else [])

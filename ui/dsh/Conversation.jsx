@@ -137,6 +137,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               data-message-id={m.id} tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
               <div className="msgAuthor">{user ? <span className="person">你</span> : <Mark small />}<b>{user ? "你" : (m.meta?.slash || m.meta?.skill) ? `Claude Code · /${m.meta.slash || m.meta.skill}` : "Claude"}</b>
                 {!user && <span className="microlabel">{m.meta?.access && m.meta.access !== "read" ? accessName(m.meta.access) : "CLAUDE CODE"}</span>}
+                {user && m.state === "queued" && <span className="microlabel">已送至 CLI · 排队中</span>}
                 {focused && <span className="targetTag"><Link2 size={12}/> 已定位</span>}
                 <time title={labelDate(m.created)}>{labelDate(m.created)}</time>
               </div>
@@ -215,7 +216,7 @@ export function SessionDetails({ terminal, detail, width, tab, setTab, full, set
     {tab === "terminal" ? terminal : tab === "details" ? <div className={panel.details} data-session-panel-details="">
       <b className={panel.title}>{detail.title}</b><div className={panel.line}>创建：{labelDate(detail.created)}</div><div className={panel.line}>更新：{labelDate(detail.updated)}</div>
       <div className={panel.line}>项目：{detail.workspace?.name || "普通对话"}</div>{detail.workspace && <div className={panel.line}>{detail.workspace.path}</div>}
-      <div className={panel.status}>{detail.archived ? "已归档 · 只读" : detail.active ? "正在生成" : detail.pendingFork ? "分叉待续聊" : "可继续"}</div>
+      <div className={panel.status}>{detail.archived ? "已归档 · 只读" : detail.activePhase === "generating" ? "正在生成" : detail.activePhase === "background" ? "后台任务运行中" : detail.pendingFork ? "分叉待续聊" : "可继续"}</div>
       <div className={panel.facts}><span className={panel.fact}>{rows.length} 轮</span><span className={panel.fact}>输入 {integer(measure("input"))}</span><span className={panel.fact}>输出 {integer(measure("output"))}</span><span className={panel.fact}>耗时 {duration(measure("durationMs"))}</span></div>
       {detail.nativeId && <div className={panel.line}>
         Claude Code 原生会话 ID：<code>{detail.nativeId}</code>

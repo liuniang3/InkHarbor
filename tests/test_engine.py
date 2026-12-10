@@ -96,11 +96,12 @@ def test_stop_while_streaming_and_release(lab):
     for path, method, d in [
         ("quit", "POST", {}),
         ("chats/" + cid, "DELETE", {}),
-        ("chats/" + cid + "/turn", "POST", {"text": "duplicate"}),
     ]:
         with pytest.raises(urllib.error.HTTPError) as ex:
             lab.api(path, method, d)
         assert ex.value.code == 409
+    assert lab.turn(cid, "queued before explicit stop") == r
+    assert lab.api("chats/" + cid)["messages"][-1]["state"] == "queued"
     lab.api("runs/" + r + "/stop", "POST", {})
     s, _ = lab.finish(r)
     assert s["state"] == "stopped" and "停止" in s["note"]

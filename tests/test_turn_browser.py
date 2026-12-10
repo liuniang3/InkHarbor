@@ -156,8 +156,10 @@ def test_real_background_agent_activity_and_notification_approval(lab):
             box = page.get_by_role('textbox', name='消息', exact=True)
             box.fill('INK_BG_AGENT_QA')
             box.press('Enter')
-            activity = page.locator('details.turnActivity').last
-            expect(activity.locator('summary').first).to_contain_text('后台任务运行中', timeout=18000)
+            activity = page.locator('details.turnActivity').first
+            expect(page.locator('.backgroundStatus summary')).to_have_text('后台任务 1 项运行中', timeout=18000)
+            expect(page.locator('article .typing')).to_have_count(0)
+            expect(btn(page, '发送')).to_be_visible()
             expect(page.get_by_text('主回复已产生，后台任务仍在执行。', exact=True)).to_be_visible()
             # Keep the genuine Agent alive past the old two-second kill window.
             assert not gate.wait(2.2)

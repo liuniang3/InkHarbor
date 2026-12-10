@@ -356,7 +356,7 @@ function App() {
     [sideCollapsed, setSideCollapsed] = useState(() => readSession("inkharbor-dsh-rail", false)),
     [detailsWidth, setDetailsWidth] = useState(() => readSession("inkharbor-details-width", null)),
     [terminalView, setTerminalView] = useState(null),
-    [terminalScreen, setTerminalScreen] = useState(null),
+    [runView, setRunView] = useState(null),
     [sideWidth, setSideWidth] = useState(() => readSession("inkharbor-dsh-width", 258)),
     [task, setTask] = useState(null),
     [sidebarPending, setSidebarPending] = useState(() => new Set()),
@@ -447,7 +447,8 @@ function App() {
   const skillKey = `${project || "personal"}:${health?.routeId || "unconfirmed"}`;
   const skillCatalogue = skillCatalogs[skillKey];
   const runs = runIndex?.runs ?? health?.activeRuns ?? [];
-  const runningIds = new Set(runs.map(run => run.chat));
+  const busyIds = new Set(runs.map(run => run.chat));
+  const runningIds = new Set(runs.filter(run => run.phase === "generating").map(run => run.chat));
   const terminalChats = runIndex?.terminalChats ?? health?.terminalChats ?? [];
   const approvalQueue = runs.flatMap(run => (run.approvals || []).map(item => ({ ...item, run: run.id, chat: run.chat })))
     .sort((a, b) => a.at - b.at);
@@ -463,9 +464,6 @@ function App() {
   const showDetailsTab = tab => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid], detailsTab: tab } }));
   const revealTerminal = () => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid],
     details: prev[cid]?.details || "open", detailsTab: "terminal" } }));
-  const observeTerminalPrompt = useCallback((lease, ready) => {
-    setTerminalScreen(old => old?.lease === lease && old.ready === ready ? old : { lease, ready });
-  }, []);
   const popRef = useRef(null);
   popRef.current = popup;
   const closePopup = useCallback((focus = false) => {
@@ -476,9 +474,14 @@ function App() {
   const refs = React.useMemo(() => draftRefs(draft.text), [draft.text]);
   const titles = React.useMemo(() => new Map(list.map(c => [c.id, c.title])), [list]);
   const readingFiles = readingKeys.has(dk);
-  const active = detail?.active || runs.find(run => run.chat === cid)?.id;
-  if (active && cid) runningIds.add(cid);
-  const hasActivity = runningIds.size > 0 || terminalChats.length > 0;
+  const activeInfo = runs.find(run => run.chat === cid);
+  const active = activeInfo?.id || detail?.active;
+  const currentRun = active && runView?.id === active ? runView : null;
+  const printGenerating = active && (currentRun?.phase ?? activeInfo?.phase ?? detail?.activePhase ?? "generating") === "generating" && currentRun?.state !== "done";
+  if (active && cid) busyIds.add(cid);
+  if (printGenerating && cid) runningIds.add(cid);
+  const background = currentRun?.background || [];
+  const hasActivity = busyIds.size > 0 || terminalChats.length > 0;
   const otherRuns = runs.filter(run => run.chat !== cid);
   // Until the initial session/project and its detail are restored there is no
   // stable draft target. Do not let an early Enter silently drop a turn.
@@ -488,14 +491,13 @@ function App() {
   const nativeTerminal = terminalLease && terminalView?.lease === terminalLease ? terminalView : null;
   const terminalRunning = nativeTerminal && !nativeTerminal.sessionChanged &&
     ["busy", "running", "working", "waiting_for_input", "needs_attention", "blocked", "waiting"].includes(nativeTerminal.status);
-  const terminalPromptReady = detailsMode && detailsTab === "terminal" && nativeTerminal?.status === "idle" &&
-    !nativeTerminal.sessionChanged && terminalScreen?.lease === terminalLease && terminalScreen.ready;
+  const terminalPromptReady = !!nativeTerminal?.inputReady;
   const notify = useCallback((s) => {
     T(s);
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
-  const canEditSlash = !composerRestoring && !posting && !readingFiles && !active && !terminalBusy && !modal && !requestedApproval;
+  const canEditSlash = !composerRestoring && !posting && !readingFiles && !modal && !requestedApproval;
   function fetchSkills(force = false) {
     if (!health?.cli || !health.skillsAvailable) return Promise.resolve(null);
     if (skillRequests.current.has(skillKey)) return skillRequests.current.get(skillKey);
@@ -516,6 +518,7 @@ function App() {
   useComposerHeight(input, draft.text, true);
   const slash = useSlashMenu({
     text: draft.text, draftKey: dk, enabled: canEditSlash, input, onChange: updateText, notify,
+    nativeOnly: terminalBusy || !!active, terminal: terminalBusy,
     nativeCommands: health?.slashCommands || [],
     models: modelNames, efforts: Object.fromEntries(["auto", ...(health?.efforts || [])].map(key => [key, effortNames[key]])),
     skillRows: skillCatalogue?.skills || [], skillStatus: !health?.cli || !health.skillsAvailable ? "unavailable" : skillCatalogue?.status,
@@ -525,7 +528,7 @@ function App() {
   useEffect(() => {
     if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.cli && health.skillsAvailable) fetchSkills();
   }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.cli, health?.skillsAvailable]);
-  const indentedSkill = !!slash.intent?.indented;
+  const indentedSkill = !terminalBusy && !active && !!slash.intent?.indented;
   const commandHint = indentedSkill
     ? `/${slash.intent.name} 前有空白。请选择「执行 Skill」或「按原文发送」。`
     : slash.intent?.entry?.hint;
@@ -698,12 +701,18 @@ function App() {
           const r = await api(`runs/${run}?after=${rev}`, "GET", undefined, ctl.signal);
           if (ctl.signal.aborted) break;
           rev = r.rev;
-          D(old => !old || old.id !== r.chat || old.active !== run ? old : {
-            ...old,
-            messages: old.messages.map(m => m.id !== r.message ? m : {
-              ...m, text: r.text, state: r.state, note: r.note,
-              meta: { ...r.meta, awaitingApproval: !!r.approvals?.length },
-            }),
+          setRunView({ id: run, phase: r.phase, state: r.state, background: r.background, note: r.backgroundNote });
+          D(old => {
+            if (old?.id !== r.chat || old.active && old.active !== run) return old;
+            const rows = new Map(old.messages.map(m => [m.id, m]));
+            for (const m of r.messages) {
+              const previous = rows.get(m.id);
+              if (!previous && !m.role) continue;
+              rows.set(m.id, { ...previous, ...m });
+            }
+            const reply = rows.get(r.message);
+            if (reply) rows.set(reply.id, { ...reply, meta: { ...reply.meta, awaitingApproval: !!r.approvals?.length } });
+            return { ...old, activePhase: r.phase, messages: [...rows.values()] };
           });
           if (r.state !== "running") {
             ST(false);
@@ -735,7 +744,7 @@ function App() {
           if (ctl.signal.aborted) break;
           const changed = rev !== r.rev;
           rev = r.rev;
-          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background });
+          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background, inputReady: r.inputReady });
           if (r.messages.length) {
             D(old => {
               if (old?.id !== cid || old.terminalLease !== terminalLease) return old;
@@ -994,41 +1003,28 @@ function App() {
       setApprovalBusy("");
     }
   }
-  async function insertTerminalPaths() {
-    if (!terminalLease || !draft.files.length || busy.current) return;
+  async function sendToTerminal(nativeCommand) {
+    if (!nativeCommand && (!draft.text.trim() && !draft.files.length || readingFiles)) return;
+    revealTerminal();
+    if (!terminalLease) { notify("终端正在连接。"); return; }
     busy.current = true; P(true);
-    const key = dk;
+    const target = dk;
     try {
-      const { paths } = await api(`chats/${cid}/terminal/${terminalLease}/material`, "POST", {
-        files: draft.files.map(({ name, data }) => ({ name, data })),
+      await api(`chats/${cid}/terminal/${terminalLease}/send`, "POST", {
+        text: nativeCommand ?? draft.text,
+        files: nativeCommand ? [] : draft.files.map(({ name, data }) => ({ name, data })),
       });
-      patch({ text: draft.text + (draft.text ? "\n" : "") + paths.join("\n"), files: [] }, key);
-      focusComposerSoon();
+      if (!nativeCommand) { patch({ text: "", files: [] }, target); focusComposerSoon(); }
     } catch (e) { notify(e.message); }
     finally { busy.current = false; P(false); }
   }
-  async function sendToTerminal() {
-    if (!draft.text.trim() || readingFiles) return;
-    if (!detailsMode || detailsTab !== "terminal") {
-      revealTerminal();
-      return;
-    }
-    if (!terminalPromptReady) {
-      notify(nativeTerminal?.sessionChanged ? "右侧终端已切换会话。" : "请先在右侧返回空白输入行。");
-      return;
-    }
-    busy.current = true; P(true);
-    try {
-      await api(`chats/${cid}/terminal/${terminalLease}/send`, "POST", { text: draft.text });
-      patch({ text: "" });
-      focusComposerSoon();
-    } catch (e) { notify(e.message); }
-    finally { busy.current = false; P(false); }
+  async function stopTask(task) {
+    try { await api(`runs/${active}/background`, "POST", { task }); }
+    catch (e) { notify(e.message); }
   }
   async function send(slashDelivery = null) {
     if (composerRestoring || busy.current) return;
     if (terminalBusy) { await sendToTerminal(); return; }
-    if (active) { notify("此会话仍在运行，草稿已保留。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim()) {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
@@ -1040,7 +1036,7 @@ function App() {
     if (!indentedSkill && slashDelivery) return;
     const literal = slashDelivery === "literal";
     let skill = null;
-    if (slash.intent && !literal) {
+    if (!active && slash.intent && !literal) {
       const { name, args } = slash.intent;
       const entry = slash.intent.entry;
       if (!name) { slash.show(); return; }
@@ -1067,7 +1063,7 @@ function App() {
       skill = entry?.kind === "skill" || indentedSkill ? name : null;
     }
     if (!health?.cli) { M("setup"); return; }
-    const quotes = Object.entries(draft.quotes);
+    const quotes = active ? [] : Object.entries(draft.quotes);
     ++navEpoch.current;
     setAnchor(null); setJump(null); setTrail([]); setView("chat");
     busy.current = true;
@@ -1101,7 +1097,7 @@ function App() {
       W((old) => {
         const next = { ...old };
         delete next[src];
-        next[id] = { ...EMPTY, model: body.model, effort: body.effort };
+        next[id] = { ...EMPTY, model: body.model, effort: body.effort, ...(active ? { quotes: draft.quotes } : {}) };
         return next;
       });
       await Promise.all([load(id), listRefresh(), healthRefresh()]);
@@ -1128,7 +1124,7 @@ function App() {
     } catch (e) { notify(e.message); }
   }
   async function stop() {
-    if ((!active && !terminalRunning) || stopping) return;
+    if ((!printGenerating && !terminalRunning) || stopping) return;
     ST(true);
     try {
       if (active) await api("runs/" + active + "/stop", "POST", {});
@@ -1143,7 +1139,7 @@ function App() {
   }
   async function addFiles(items, fromClipboard = false, indicateEmpty = false) {
     const key = dk;
-    if (composerRestoring || (!fromClipboard && !items?.length) || fileReads.current.has(key) || busy.current || active) return;
+    if (composerRestoring || (!fromClipboard && !items?.length) || fileReads.current.has(key) || busy.current) return;
     fileReads.current.add(key); setReadingKeys(new Set(fileReads.current));
     try {
       const remaining = MAX_TOTAL - draft.files.reduce((n, f) => n + f.size, 0);
@@ -1231,7 +1227,7 @@ function App() {
     if (pid !== project) {
       const next =
         list.find(
-          (c) => runningIds.has(c.id) && (c.project || null) === pid,
+          (c) => busyIds.has(c.id) && (c.project || null) === pid,
         ) || list.find((c) => !c.archived && (c.project || null) === pid);
       pick(next?.id || null, pid);
     } else {
@@ -1320,7 +1316,7 @@ function App() {
   }
   async function archiveChat(chat, archived, stopActive = false) {
     if (busy.current) return;
-    if (archived && !stopActive && (chat.active || runningIds.has(chat.id))) { setTask(chat); M("archiveActive"); return; }
+    if (archived && !stopActive && (chat.active || busyIds.has(chat.id))) { setTask(chat); M("archiveActive"); return; }
     try {
       await api(`chats/${chat.id}`, "PATCH", { archived, ...(stopActive ? { stopActive } : {}) });
       if (stopActive) M("");
@@ -1552,12 +1548,12 @@ function App() {
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
-                <small>{terminalBusy ? "发送至终端只发送正文；需要引用内容时，先把它粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
+                <small>{terminalBusy || active ? "此通道将正文原样送给 Claude；需要引用内容时请先粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
                 {refs.map(r => <div className="draftRef" key={r.uri}>
                   <span title={titles.get(r.cid)}><Link2 size={13}/> {r.mid ? `${++quoteNumber}. ` : "会话 · "}{titles.get(r.cid) || (r.mid ? "本机消息" : "本机会话")}</span>
                   <button type="button" disabled={posting} onClick={() => openRef(r)}>{r.mid ? "定位原文" : "打开会话"}</button>
                   {r.mid && (draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
-                    !terminalBusy && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
+                    !terminalBusy && !active && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
                 </div>)}
               </section>}
               {draft.files.length > 0 && (
@@ -1581,7 +1577,7 @@ function App() {
                 </div>
               )}
               {!!draft.files.length && terminalBusy && <div className="attachmentHint" id="attachment-hint">
-                <small>附件未加入正文。</small> <button type="button" className="quiet" onClick={insertTerminalPaths} disabled={posting || !terminalLease}>插入原生附件路径</button>
+                附件会以原生路径附在发出的正文中。
               </div>}
               {draft.files.length > 0 && !terminalBusy && <p className="attachmentHint" id="attachment-hint">
                 {draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
@@ -1590,18 +1586,18 @@ function App() {
                 ref={input}
                 rows={1}
                 aria-label="消息"
-                {...(!terminalBusy ? slash.textarea : {})}
+                {...slash.textarea}
                 aria-describedby={[draft.files.length ? "attachment-hint" : "", commandHint ? "slash-command-hint" : ""].filter(Boolean).join(" ") || undefined}
                 disabled={composerRestoring}
                 placeholder={composerRestoring ? "正在恢复会话…" : "输入消息，或键入 / 查看命令…"}
                 value={draft.text}
-                onChange={(e) => terminalBusy ? updateText(e.currentTarget.value) : slash.change(e.currentTarget)}
+                onChange={(e) => slash.change(e.currentTarget)}
                 onPaste={pasteComposer}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isTrusted && !e.repeat && !e.isComposing && !e.altKey && ((e.ctrlKey || e.metaKey) && e.code === "KeyV" || e.shiftKey && e.key === "Insert")) {
                     filePasteFallback();
                   }
-                  if (e.isComposing || e.nativeEvent.isComposing || e.keyCode === 229 || !terminalBusy && slash.keyDown(e)) return;
+                  if (e.isComposing || e.nativeEvent.isComposing || e.keyCode === 229 || slash.keyDown(e)) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     send();
@@ -1626,14 +1622,14 @@ function App() {
                   <button
                     className="attach"
                     onClick={() => attach.current?.click()}
-                    disabled={composerRestoring || !!active || posting || readingFiles}
+                    disabled={composerRestoring || posting || readingFiles}
                     title={"可选择、拖入或粘贴图片和文件；" + attachmentLimitLabel}
                   >
                     <Paperclip size={16} />
                     <span>{readingFiles ? "读取材料中…" : "添加材料"}</span>
                   </button>
                   {health?.fileClipboard && <button className="attach pasteFiles" type="button" aria-label="粘贴剪贴板中的文件"
-                    title="粘贴从文件资源管理器复制的本机文件" disabled={composerRestoring || !!active || posting || readingFiles}
+                    title="粘贴从文件资源管理器复制的本机文件" disabled={composerRestoring || posting || readingFiles}
                     onClick={() => addFiles(null, true, true)}><ClipboardPaste size={16} /></button>}
                   <i />
                   <label className="modelpick concreteModel" title={modelNames[draft.model]}>
@@ -1687,7 +1683,8 @@ function App() {
                     <ChevronDown size={13}/>
                   </label>
                 </div>
-                {active || terminalRunning ? (
+                <div className="composerSendActions">
+                {(printGenerating || terminalRunning) && (
                   <button
                     className="send stop"
                     disabled={stopping}
@@ -1696,28 +1693,31 @@ function App() {
                     <Square size={14} fill="currentColor" />
                     {stopping ? "停止中" : "停止"}
                   </button>
-                ) : (
+                )}
                   <button
-                    disabled={
-                      posting || readingFiles ||
-                      composerRestoring ||
-                      !draft.text.trim()
-                    }
+                    disabled={posting || readingFiles || composerRestoring || (!draft.text.trim() && !(terminalBusy && draft.files.length))}
                     className="send"
                     onClick={() => send(indentedSkill ? "skill" : null)}
                     data-terminal-ready={terminalBusy ? !!terminalPromptReady : undefined}
-                    aria-label={terminalBusy ? "发送到原生终端" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
+                    aria-label={terminalBusy ? "发送到原生终端" : active ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                   >
                     {posting ? (
                       <LoaderCircle className="spin" size={16} />
                     ) : (
                       <ArrowUp size={18} />
                     )}
-                    {terminalBusy ? "发送至终端" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
+                    {terminalBusy ? "发送至终端" : active ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
                   </button>
-                )}
+                </div>
               </div>
             </div>
+            {background.length > 0 && <details className="backgroundStatus">
+              <summary>后台任务 {background.length} 项运行中</summary>
+              {background.map(t => <div key={t.id}><span>{t.label}</span><button type="button" className="quiet" onClick={() => stopTask(t.id)} aria-label={`停止后台任务：${t.label}`}>停止此任务</button></div>)}
+              {currentRun?.note && <small role="status">{currentRun.note}</small>}
+            </details>}
+            {!!nativeTerminal?.background && <button type="button" className="backgroundStatus quiet" title="在原生终端打开 /tasks，可单独停止任务"
+              disabled={posting} onClick={() => !busy.current && sendToTerminal("/tasks")}>后台任务 {nativeTerminal.background} 项运行中 · 管理</button>}
             <div className="composerfoot compactFoot">
               {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${terminalBusy}`}
                 detail={detail} selection={terminalBusy ? null : draft.model} selectedLabel={terminalBusy ? "原生终端" : modelNames[draft.model]}
@@ -1750,7 +1750,7 @@ function App() {
             onPointerUp={resizeDetails} onPointerCancel={resizeDetails} onDoubleClick={() => persistDetailsWidth(0)} onKeyDown={resizeDetailsKeys}/>}
           <SessionDetails copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
             terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort, access }}
-              status={nativeTerminal} prompt={observeTerminalPrompt} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}
+              status={nativeTerminal} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}
             key={cid} detail={detail} width={detailsWidth} tab={detailsTab} setTab={showDetailsTab}
             onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
             close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />
@@ -2018,7 +2018,7 @@ function App() {
         })}><GitFork size={14}/> 创建分叉</button></div>
       </Modal>}
       {modal === "archiveActive" && task && <Modal title="停止并归档这段会话？" close={() => M("")}>
-        <p className="desc">「{task.title}」正在生成。归档会停止这段会话的任务，已收到的回复会保留。</p>
+        <p className="desc">「{task.title}」仍有 CLI 工作。归档会停止这段会话的任务，已收到的回复会保留。</p>
         <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" onClick={() => archiveChat(task, true, true)}>停止并归档</button></div>
       </Modal>}
       {modal === "removeProject" && task && <Modal title="从侧栏移除项目？" close={() => M("")}>
@@ -2031,7 +2031,7 @@ function App() {
       </Modal>}
       {modal === "delete" && task && <Modal title="删除这段本机记录？" close={() => M("")}>
         <p className="desc">「{task.title}」将从工作台移除，不可撤销。Claude Code 自己的原生记录不受影响。</p>
-        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" disabled={runningIds.has(task.id)} onClick={() => action(async () => {
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" disabled={busyIds.has(task.id)} onClick={() => action(async () => {
           await api(`chats/${task.id}`, "DELETE", {});
           const remaining = await listRefresh();
           if (selected.current === task.id) pick(remaining.find(c => !c.archived && (c.project || null) === project)?.id || null, project);
@@ -2043,7 +2043,7 @@ function App() {
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
-            {hasActivity ? `退出会停止 ${runningIds.size} 个生成任务，并关闭 ${terminalChats.length} 个墨港终端连接。已收到的回复会保留；不退出可继续留在通知区。` : "这会关闭本机服务，保留对话。"}
+            {hasActivity ? `退出会停止 ${busyIds.size} 个会话的工作，并关闭 ${terminalChats.length} 个墨港终端连接。已收到的回复会保留；不退出可继续留在通知区。` : "这会关闭本机服务，保留对话。"}
           </p>
           <div className="modalactions">
             <button className="quiet" onClick={() => M("")}>
