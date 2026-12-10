@@ -1,0 +1,338 @@
+"""Read new records from the owned terminal's Claude Code journals, never PTY text."""
+import json
+import re
+import stat
+import time
+
+from activity import Activity
+from diagnostics import clean
+from metrics import Meter, model_id, totals
+from native_history import UUID, local_entry, stamp, transcript_paths, visible
+
+# Skip transport/auth/config records without decoding them. Native output is
+# projected to the same text, usage and activity fields as the print channel.
+_RECORD = re.compile(rb'"type"\s*:\s*"(?:user|assistant|system|cost-state)"')
+_IGNORE = re.compile(rb'"type"\s*:\s*"api-request[^" ]*"')
+_COMMAND = re.compile(r"<command-name>([^<]+)</command-name>.*?(?:<command-args>(.*?)</command-args>)?$", re.S)
+_CONTEXT = re.compile(r"\*\*Model:\*\*\s*(\S+).*?\*\*Tokens:\*\*\s*([\d.,]+[kKmM]?)\s*/\s*([\d.,]+[kKmM]?)", re.S)
+
+
+def quantity(text):
+    suffix = text[-1].lower()
+    scale = {"k": 1000, "m": 1000000}.get(suffix, 1)
+    return round(float((text[:-1] if scale > 1 else text).replace(",", "")) * scale)
+
+
+def tag(body, name):
+    match = re.search(rf"<{name}>(.*?)</{name}>", body, re.S)
+    return match[1] if match else ""
+
+
+class Tail:
+    def __init__(self, path, existing):
+        self.path = path
+        self.offset = 0
+        self.partial = bytearray()
+        self.skip_line = False
+        if existing:
+            try:
+                with path.open("rb") as src:
+                    self.offset = src.seek(0, 2)
+                    if self.offset:
+                        src.seek(-1, 2)
+                        self.skip_line = src.read(1) != b"\n"
+            except OSError:
+                pass
+
+    def read(self, drain=False):
+        try:
+            size = self.path.stat().st_size
+            if size < self.offset:
+                # A rewritten journal can replay earlier UUIDs. The projector deduplicates them.
+                self.offset = 0
+                self.partial.clear()
+                self.skip_line = False
+            if size == self.offset:
+                return
+            with self.path.open("rb") as src:
+                src.seek(self.offset)
+                while data := src.read(min(512 * 1024, size - self.offset)):
+                    self.offset += len(data)
+                    lines = data.split(b"\n")
+                    for line in lines[:-1]:
+                        if self.skip_line:
+                            self.skip_line = False
+                        else:
+                            self.partial.extend(line)
+                            item = self.record(self.partial)
+                            if item is not None:
+                                yield item
+                        self.partial.clear()
+                    if not self.skip_line:
+                        self.partial.extend(lines[-1])
+                    if not drain:
+                        break  # Bound work per tick, not the size of a user's message.
+        except OSError:
+            return
+
+    @staticmethod
+    def record(line):
+        if _RECORD.search(line) and not _IGNORE.search(line):
+            try:
+                item = json.loads(line)
+            except (ValueError, RecursionError):
+                return None
+            if isinstance(item, dict) and item.get("type") in ("user", "assistant", "system", "cost-state"):
+                return item
+
+
+class Turn:
+    def __init__(self, uid, body, when, access, *, slash=None):
+        self.uid, self.body, self.when, self.access = uid, body, when, access
+        self.slash = slash
+        self.meter = Meter()
+        self.activity = Activity()
+        self.text = {}
+        self.anchor = None
+        self.last = None
+        self.duration = None
+        self.end_time = None
+        self.state = "running"
+        self.note = ""
+        self.unreported = False
+        self.context = None
+
+    def frame(self, row, child=None):
+        msg = row["message"]
+        error = row.get("error") or row.get("isApiErrorMessage")
+        event = {"type": row["type"], "message": msg, "parent_tool_use_id": child, "error": error}
+        self.meter.observe(event)
+        self.activity.feed(event)
+        if row["type"] != "assistant":
+            return
+        if error and not child:
+            self.state = "error"
+            self.note = clean(visible(msg.get("content")), 1200) or "Claude Code 返回错误。"
+        elif not child and (text := visible(msg.get("content"))):
+            key = row["uuid"]
+            self.text[key] = text
+            self.anchor = key
+        self.last = max(self.last or 0, stamp(row.get("timestamp")))
+
+    def finish(self, state="done"):
+        if self.state == "running":
+            self.state = state
+        if self.activity.finished is None:
+            self.activity.finish(stopped=self.state == "stopped")
+
+    def projection(self, sid, route, context):
+        metric = self.meter.snapshot()
+        if metric.get("contextSource") == "result.modelUsage":
+            metric["contextSource"] = "terminal.cost-state"
+        if self.unreported:
+            metric["unreportedTerminal"] = True
+        end = max(self.end_time or 0, self.last or 0)
+        if self.duration is not None or end > self.when:
+            metric["durationMs"] = max(self.duration or 0, end - self.when)
+        if self.context:
+            metric.update(self.context)
+        elif context and metric.get("contextModel") == context["contextModel"] and "contextWindow" not in metric:
+            metric.update(contextWindow=context["contextWindow"], contextSource="terminal.context")
+        activity = self.activity.snapshot()
+        if self.activity.tasks:
+            activity["phase"] = "background"
+        meta = {**metric, "activity": activity, "source": "terminal", "nativeSession": sid,
+                "metricRoute": route, **({"slash": self.slash} if self.slash else {}),
+                **({"access": self.access} if isinstance(self.access, str) else {})}
+        return (self.uid, self.body, self.when, "\n\n".join(self.text.values()), self.anchor, self.state, self.note, meta)
+
+
+class TerminalJournal:
+    def __init__(self, folder, sid, route):
+        self.folder, self.sid, self.route = folder, sid, route
+        self.main = None
+        self.agents = {}
+        self.agent_turns = {}
+        self.agent_tools = {}
+        self.tasks = {}
+        self.turns_by_id = {}
+        self.turn = None
+        self.context = None
+        self.changed = set()
+        self.last_busy = False
+        self.seen = set()
+        self._locate(existing=True)
+
+    def _locate(self, existing=False):
+        if not self.main:
+            paths = transcript_paths(self.folder, self.sid)
+            if paths:
+                self.main = Tail(paths[0], existing)
+        if self.main:
+            directory = self.main.path.with_suffix("") / "subagents"
+            if local_entry(directory, stat.S_ISDIR):
+                for p in directory.glob("agent-*.jsonl"):
+                    if p not in self.agents and local_entry(p, stat.S_ISREG):
+                        self.agents[p] = Tail(p, existing)
+
+    def new(self, row, text, slash=None):
+        if self.turn and not self.turn.activity.tasks:
+            self.turn.finish()
+            self.changed.add(self.turn)
+        when = stamp(row.get("timestamp")) or int(time.time() * 1000)
+        turn = self.turns_by_id[row["uuid"]] = Turn(row["uuid"], text, when, row.get("permissionMode"), slash=slash)
+        self.changed.add(turn)
+        self.turn = turn
+        return turn
+
+    def settle(self, row, turns):
+        models = row.get("modelUsage")
+        cost = row.get("totalCostUSD")
+        unknown = row.get("hasUnknownModelCost") is True
+        if not totals(models, cost, unknown):
+            return
+        # A native cost-state covers all preceding turns in this session,
+        # including requests logged to subagent journals rather than the main file.
+        metered = [t for t in turns if not t.slash or t.meter.requests]
+        if not metered:
+            return
+        for t in metered:
+            t.meter.settle()
+            t.unreported = False
+        metered[-1].meter.observe({"type": "result", "modelUsage": models, "total_cost_usd": cost,
+                                  "hasUnknownModelCost": unknown})
+        self.changed.update(metered)
+
+    @property
+    def has_background(self):
+        return any(t.activity.tasks for t in self.tasks.values())
+
+    def take(self, row, child=None):
+        typ = row.get("type")
+        turn = self.turn
+        if row.get("sessionId") != self.sid or (not child and row.get("isSidechain")):
+            return
+        uid = row.get("uuid")
+        if not isinstance(uid, str) or not UUID.fullmatch(uid) or uid in self.seen:
+            return
+        self.seen.add(uid)
+        msg = row.get("message")
+        blocks = msg.get("content") if isinstance(msg, dict) else None
+        subtype = row.get("subtype")
+        if child is None and typ == "system" and subtype == "local_command":
+            text = row.get("content")
+            if isinstance(text, str):
+                match = _COMMAND.search(text)
+                if match:
+                    name, args = match.groups()
+                    command = name + (" " + args if args else "")
+                    turn = self.new(row, command, name.lstrip("/"))
+                    turn.finish()
+                elif turn and turn.slash and isinstance(row.get("commandRun"), dict):
+                    body = clean(re.sub(r"</?local-command-[a-z-]+>", "", text), 10000)
+                    if body:
+                        turn.text[uid] = body
+                        self.changed.add(turn)
+            return
+        if child is None and typ == "user" and row.get("isMeta") and isinstance(blocks, str) and blocks.startswith("## Context Usage\n"):
+            match = _CONTEXT.search(blocks)
+            if match and model_id(match[1]):
+                try:
+                    self.context = {"contextModel": match[1], "contextUsed": quantity(match[2]),
+                                    "contextWindow": quantity(match[3]), "contextSource": "terminal.context"}
+                except (ValueError, OverflowError):
+                    return
+                if turn and turn.slash == "context":
+                    turn.context = self.context
+                    turn.text.clear()
+                    turn.text[uid] = blocks
+                    self.changed.add(turn)
+            return
+        if child is None and typ == "user" and isinstance(msg, dict):
+            if isinstance(blocks, str) and blocks.lstrip().startswith("<task-notification>"):
+                task = tag(blocks, "task-id")
+                turn = self.tasks.get(task) or turn
+                if turn and task:
+                    turn.activity.feed({"type":"system", "subtype":"task_notification", "task_id": task,
+                        "tool_use_id": tag(blocks, "tool-use-id"), "summary": tag(blocks, "result") or tag(blocks, "summary"),
+                        "status": tag(blocks, "status")})
+                    if turn is not self.turn and not turn.activity.tasks:
+                        turn.finish()
+                    self.changed.add(turn)
+                return
+            result = row.get("toolUseResult")
+            if turn and isinstance(result, dict) and result.get("isAsync") and isinstance(result.get("agentId") or result.get("taskId") or result.get("backgroundTaskId"), str):
+                task = result.get("agentId") or result.get("taskId") or result["backgroundTaskId"]
+                tool_id = next((b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(blocks, list) else None
+                self.tasks[task] = turn
+                if result.get("agentId"):
+                    self.agent_turns["agent-" + task] = turn
+                    self.agent_tools["agent-" + task] = tool_id
+                turn.activity.feed({"type":"system", "subtype":"task_started", "task_id": task,
+                         "tool_use_id": tool_id, "description": result.get("description")})
+        if child is None and typ == "user" and not any(row.get(k) for k in
+                ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly")) and isinstance(msg, dict):
+            is_result = isinstance(blocks, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
+            if not is_result and (text := visible(blocks)):
+                self.new(row, text)
+                return
+        if not turn:
+            return
+        if child:
+            turn = self.agent_turns.setdefault(child, turn)
+            group = self.agent_tools.get(child)
+            if not group:
+                group = self.agent_tools[child] = "cli-" + child
+                turn.activity.tool({"id": group, "name": "Agent", "input": {"description": "Claude Code 子代理"}}, "")
+            if typ == "assistant" and isinstance(msg, dict):
+                turn.frame(row, group)
+            elif typ == "user" and isinstance(msg, dict):
+                turn.activity.feed({"type": "user", "message": msg, "parent_tool_use_id": group})
+            else:
+                return
+        elif typ in ("user", "assistant") and isinstance(msg, dict):
+            turn.frame(row)
+        elif typ == "system" and subtype == "turn_duration":
+            turn.duration = row.get("durationMs") if type(row.get("durationMs")) is int else None
+            turn.end_time = stamp(row.get("timestamp"))
+            if not turn.activity.tasks:
+                turn.finish()
+        elif typ == "system" and subtype in ("task_started", "task_progress", "task_notification", "compact_boundary"):
+            fields = ("task_id", "tool_use_id", "status", "description", "summary", "last_tool_name")
+            turn.activity.feed({"type": typ, "subtype": subtype, **{k: row[k] for k in fields if isinstance(row.get(k), str)}})
+        else:
+            return
+        self.changed.add(turn)
+
+    def poll(self, status=None, *, closing=False, interrupted=False):
+        self._locate()
+        checkpoint = None
+        if self.main:
+            for row in self.main.read(drain=closing):
+                if row["type"] == "cost-state":
+                    checkpoint = row, tuple(self.turns_by_id.values())
+                else:
+                    self.take(row)
+            for path, tail in self.agents.items():
+                for row in tail.read(drain=closing):
+                    self.take(row, path.stem)
+        if checkpoint:
+            self.settle(*checkpoint)
+        busy = status in ("busy", "running", "working", "waiting", "waiting_for_input", "needs_attention", "blocked")
+        if closing:
+            for turn in self.turns_by_id.values():
+                if turn.state == "running":
+                    turn.finish("stopped")
+                    self.changed.add(turn)
+                if not turn.unreported and turn.meter.snapshot().get("unsettledUsage"):
+                    # A force-close may never produce a cost-state. Preserve that
+                    # observed usage when the next CLI resume reports a total without it.
+                    turn.unreported = True
+                    self.changed.add(turn)
+        elif self.turn and self.turn.state == "running" and not self.turn.activity.tasks and status == "idle" and (self.last_busy or interrupted):
+            self.turn.finish("stopped" if interrupted else "done")
+            self.changed.add(self.turn)
+        self.last_busy = busy
+        result = [t.projection(self.sid, self.route, self.context) for t in sorted(self.changed, key=lambda t:t.when)]
+        self.changed.clear()
+        return result

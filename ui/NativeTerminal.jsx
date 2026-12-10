@@ -25,7 +25,7 @@ const statuses = {
   blocked: "等待处理",
   completed: "已完成",
 };
-export function NativeTerminal({ api, detail, health, changed }) {
+export function NativeTerminal({ api, detail, health, options, changed, prompt, status }) {
   const base = `chats/${detail.id}/terminal`;
   const [state, S] = useState(null),
     [lease, L] = useState(null),
@@ -74,6 +74,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
       const r = await api(base, "POST", {
         cols: 80,
         rows: 24,
+        ...options,
       });
       if (!live.current) return;
       current.current = r.lease;
@@ -141,6 +142,13 @@ export function NativeTerminal({ api, detail, health, changed }) {
         })
         .finally(() => queued--);
     }
+    function inspectPrompt() {
+      const buf = term.buffer.active;
+      const currentLine = buf.getLine(buf.baseY + buf.cursorY)?.translateToString(true)?.trim();
+      // A normal Claude prompt, not a menu, trust or permission control.
+      prompt(lease, term.modes.bracketedPasteMode && buf.cursorX <= 3 && currentLine === "❯");
+    }
+    term.onKey(() => prompt(lease, false));
     term.onData((text) => {
       for (let i = 0; i < text.length; i += 8000)
         send({ text: text.slice(i, i + 8000) });
@@ -171,6 +179,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
           N("终端输出超过本机缓冲；早先的屏幕变化未显示。");
         }
         if (r.data) await new Promise((ok) => term.write(r.data, ok));
+        if (active && r.data) inspectPrompt();
         if (!active) return;
         rev = r.rev;
         if (r.done) {
@@ -197,6 +206,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
     poll();
     return () => {
       active = false;
+      prompt(lease, false);
       clearTimeout(timer);
       resize.disconnect();
       term.dispose();
@@ -204,7 +214,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
   }, [base, lease]);
   const kind = state?.kind || "loading";
   const ready =
-    ["idle", "background"].includes(kind) &&
+    ["idle", "background", "empty"].includes(kind) &&
     health?.cli &&
     !detail.active;
   return (
@@ -212,11 +222,14 @@ export function NativeTerminal({ api, detail, health, changed }) {
       <div className="nativeStatus" role="status">
         <i />
         {kinds[kind] || "正在检测…"}
-        {state?.status && ` · ${statuses[state.status] || "运行中"}`}
+        {(status?.status || state?.status) && ` · ${statuses[status?.status || state.status] || "运行中"}`}
+        {status?.background && " · 后台任务运行中"}
       </div>
       {lease ? (
         <>
           <div ref={host} className="nativeScreen" />
+          {status?.sessionChanged && <small role="status">终端已切换原生会话；此聊天不再接收新会话内容。</small>}
+          {status?.background && kind === "owned" && <small>结束本机终端会停止其中的后台工作；外部后台会话不受影响。</small>}
           <button
             type="button"
             className="quiet"
@@ -230,8 +243,7 @@ export function NativeTerminal({ api, detail, health, changed }) {
         <div className="nativeIntro">
           {kind === "print" ? (
             <p>
-              本轮使用 CLI
-              的结构化输出，没有可镜像的终端屏幕。这里实时显示运行状态；本轮结束后可在此恢复同一会话。
+              请等待当前回合结束，或在聊天区点「停止」，再打开原生终端。
             </p>
           ) : kind === "owned" ? (
             <p>
@@ -242,16 +254,14 @@ export function NativeTerminal({ api, detail, health, changed }) {
               同一会话正由外部前台 CLI
               使用。不会启动第二个写入者；请先在原窗口退出，或转为后台会话后连接。
             </p>
-          ) : kind === "empty" ? (
-            <p>请先完成一轮回复，或从项目中刷新已有 CLI 会话。</p>
           ) : (
             <>
               <p>
                 在项目原目录
-                {kind === "background" ? "连接正在运行的后台" : "恢复同一个"}
+                {kind === "background" ? "连接正在运行的后台" : kind === "empty" ? "开启新的" : "恢复同一个"}
                 会话。此处显示 CLI 自己的终端画面，不是消息日志。
               </p>
-              <p>使用当前 CLI 连接，仅锁定此会话的图形输入。切换对话或关闭面板不会结束终端。</p>
+              <p>左侧消息会送到此终端；权限、模型和命令由终端处理。切换对话不会结束终端。</p>
               <button
                 type="button"
                 className="primary"

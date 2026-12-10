@@ -110,6 +110,7 @@ def records(path, folder):
     sid = path.stem.lower()
     title = ""
     ledger = {}
+    ledger_anchor = None
     windows = {}
     nodes = {}
     last = None
@@ -140,6 +141,7 @@ def records(path, folder):
             ):
                 return None
             if typ == "cost-state":
+                ledger_anchor = last
                 models = r.get("modelUsage")
                 windows = {k: v["contextWindow"] for k, v in models.items() if model_id(k) and isinstance(v, dict) and number(v.get("contextWindow"))} if isinstance(models, dict) and len(models) <= 128 else {}
 
@@ -245,8 +247,12 @@ def records(path, folder):
     flush()
     if ledger:
         for row in reversed(rows):
-            if row[1] == "assistant":
+            if row[1] == "assistant" and row[0] == ledger_anchor:
                 row[4]["reportedTotals"] = ledger
+                row[4].pop("unsettledUsage", None)
+                if "costUsd" in ledger:
+                    row[4].pop("estimatedCostUsd", None)
+                    row[4].pop("estimateIncomplete", None)
                 # Ledger is a latest-session snapshot, not evidence about earlier turns.
                 model = row[4].get("contextModel")
                 if model in windows and not any(key != model and key.removesuffix("[1m]") == model for key in windows):

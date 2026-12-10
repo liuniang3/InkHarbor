@@ -229,3 +229,22 @@ body {
 .chips > span { max-width: 100%; min-width: 0; }
 .pasteFiles { padding-inline: 6px; }
 .accesspick select { max-width: 9rem; text-overflow: ellipsis; }
+
+/* One resize preference for details, files and terminal; full-width mode is independent. */
+.dshConversationBody { --details-max: min(1100px, calc(100% - 258px)); }
+.dshDetails:not(.dshDetailsFull) { flex-basis: clamp(248px, var(--details-width, min(31%, 342px)), var(--details-max)); min-width: 0; }
+.dshDetails.dshTerminalPanel:not(.dshDetailsFull) { flex-basis: clamp(248px, var(--details-width, min(46%, 590px)), var(--details-max)); }
+.dshDetailsResize { align-self: stretch; flex: 0 0 7px; cursor: col-resize; touch-action: none; z-index: 6; margin-right: -2px; }
+.dshDetailsResize:is(:hover,:focus-visible,:active) { background: var(--dsw-alias-interactive-bg-hover, #edf0ef); outline-offset: -2px; }
+.nativeScreen { min-width: 0; }
+@media (max-width: 720px) { .dshDetailsResize { display: none; } }
+
+.composerTerminal .toolsleft :is(.modelpick,.accesspick,.accessDivider,.attach span) { display: none; }
+.composerTerminal .toolsleft > i { display: none; }
+.composerTerminal .send { white-space: nowrap; }
+@media (max-width: 720px) {
+  .dshConversationBody:has(> .dshTerminalPanel:not(.dshDetailsFull)) { flex-direction: column; }
+  .dshConversationBody:has(> .dshTerminalPanel:not(.dshDetailsFull)) > .content { min-height: 0; }
+  .dshDetails.dshTerminalPanel:not(.dshDetailsFull) { position: relative; inset: auto; flex: 0 0 44%; border-left: 0; border-top: 1px solid var(--line); }
+  .dshTerminalPanel .nativeScreen { min-height: 46px; }
+}

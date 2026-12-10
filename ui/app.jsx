@@ -354,6 +354,9 @@ function App() {
     [panelState, setPanelState] = useState(() => readSession("inkharbor-dsh-views", {})),
     [jump, setJump] = useState(null),
     [sideCollapsed, setSideCollapsed] = useState(() => readSession("inkharbor-dsh-rail", false)),
+    [detailsWidth, setDetailsWidth] = useState(() => readSession("inkharbor-details-width", null)),
+    [terminalView, setTerminalView] = useState(null),
+    [terminalScreen, setTerminalScreen] = useState(null),
     [sideWidth, setSideWidth] = useState(() => readSession("inkharbor-dsh-width", 258)),
     [task, setTask] = useState(null),
     [sidebarPending, setSidebarPending] = useState(() => new Set()),
@@ -408,6 +411,7 @@ function App() {
     fileReads = useRef(new Set()),
     pasteFallback = useRef(null),
     sidebarWrites = useRef(new Set()),
+    detailsDrag = useRef(null),
     tref = useRef(null),
     searchInput = useRef(null),
     chatHeading = useRef(null),
@@ -451,10 +455,17 @@ function App() {
     approvalQueue.find(item => item.chat === cid && !deferredApprovals.has(item.id)));
   const sessionView = panelState[cid]?.view || "chat";
   const detailsMode = panelState[cid]?.details || "";
+  const detailsTab = panelState[cid]?.detailsTab || "details";
   const term = query.trim();
   const snippets = matched?.term === term ? matched.results : NO_MATCHES;
   const setView = (view, id = cid) => { if (id) setPanelState(prev => ({ ...prev, [id]: { ...prev[id], view } })); };
   const showDetails = value => { if (cid) setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid], details: value } })); };
+  const showDetailsTab = tab => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid], detailsTab: tab } }));
+  const revealTerminal = () => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid],
+    details: prev[cid]?.details || "open", detailsTab: "terminal" } }));
+  const observeTerminalPrompt = useCallback((lease, ready) => {
+    setTerminalScreen(old => old?.lease === lease && old.ready === ready ? old : { lease, ready });
+  }, []);
   const popRef = useRef(null);
   popRef.current = popup;
   const closePopup = useCallback((focus = false) => {
@@ -473,6 +484,12 @@ function App() {
   // stable draft target. Do not let an early Enter silently drop a turn.
   const composerRestoring = !sidebar || (!!cid && detail?.id !== cid);
   const terminalBusy = !!cid && terminalChats.includes(cid);
+  const terminalLease = terminalBusy && detail?.id === cid ? detail.terminalLease : null;
+  const nativeTerminal = terminalLease && terminalView?.lease === terminalLease ? terminalView : null;
+  const terminalRunning = nativeTerminal && !nativeTerminal.sessionChanged &&
+    ["busy", "running", "working", "waiting_for_input", "needs_attention", "blocked", "waiting"].includes(nativeTerminal.status);
+  const terminalPromptReady = detailsMode && detailsTab === "terminal" && nativeTerminal?.status === "idle" &&
+    !nativeTerminal.sessionChanged && terminalScreen?.lease === terminalLease && terminalScreen.ready;
   const notify = useCallback((s) => {
     T(s);
     clearTimeout(tref.current);
@@ -596,6 +613,7 @@ function App() {
         if (!alive) return;
         PS(res.projects);
         BE(prefs.defaultEffort); setFullConfirmed(!!prefs.fullAccessConfirmed);
+        setDetailsWidth(old => old ?? (Number(prefs.detailsWidth) || 0));
         setSidebar(layout); setListView(mode);
         const pref = prefs.lastProject || "",
           remembered = sessionStorage.getItem("inkharbor-project") ?? pref;
@@ -684,7 +702,7 @@ function App() {
             ...old,
             messages: old.messages.map(m => m.id !== r.message ? m : {
               ...m, text: r.text, state: r.state, note: r.note,
-              meta: { ...m.meta, ...r.meta, awaitingApproval: !!r.approvals?.length },
+              meta: { ...r.meta, awaitingApproval: !!r.approvals?.length },
             }),
           });
           if (r.state !== "running") {
@@ -705,6 +723,76 @@ function App() {
     })();
     return () => ctl.abort();
   }, [active, cid, load, listRefresh, markRead]);
+  useEffect(() => {
+    if (!terminalBusy || !cid) return;
+    if (!terminalLease) { load(cid).catch(() => {}); return; }
+    const ctl = new AbortController();
+    let rev = 0, initial = !detail?.nativeReady;
+    (async () => {
+      while (!ctl.signal.aborted) {
+        try {
+          const r = await api(`chats/${cid}/terminal/${terminalLease}/snapshot`, "POST", { after: rev }, ctl.signal);
+          if (ctl.signal.aborted) break;
+          const changed = rev !== r.rev;
+          rev = r.rev;
+          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background });
+          if (r.messages.length) {
+            D(old => {
+              if (old?.id !== cid || old.terminalLease !== terminalLease) return old;
+              const rows = new Map(old.messages.map(m => [m.id, m]));
+              for (const m of r.messages) rows.set(m.id, m);
+              return { ...old, messages: [...rows.values()] };
+            });
+            if (initial) {
+              initial = false;
+              await Promise.allSettled([load(cid), listRefresh()]);
+            }
+          }
+          if (r.done) {
+            await Promise.allSettled([load(cid), listRefresh()]);
+            break;
+          }
+        } catch (e) {
+          if (ctl.signal.aborted) break;
+          if (e.status === 404) { load(cid).catch(() => {}); break; }
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      }
+    })();
+    return () => ctl.abort();
+  }, [terminalBusy, terminalLease, cid, load, listRefresh]);
+
+  function persistDetailsWidth(width) {
+    setDetailsWidth(width);
+    saveSession("inkharbor-details-width", width);
+    api("preferences", "PATCH", { detailsWidth: width }).catch(() => {});
+  }
+  function resizeDetails(e) {
+    const target = e.currentTarget;
+    if (e.type === "pointerdown") {
+      if (e.button !== 0) return;
+      detailsDrag.current = { x: e.clientX, start: target.nextElementSibling.getBoundingClientRect().width, saved: detailsWidth };
+      target.setPointerCapture(e.pointerId);
+      return;
+    }
+    const drag = detailsDrag.current;
+    if (!drag || !target.hasPointerCapture(e.pointerId)) return;
+    if (e.type !== "pointermove") detailsDrag.current = null;
+    if (e.type === "pointercancel") { setDetailsWidth(drag.saved); return; }
+    if (!drag.moved && Math.abs(drag.x - e.clientX) < 3) return;
+    drag.moved = true;
+    const width = Math.round(Math.max(248, Math.min(1100, target.parentElement.clientWidth - 258, drag.start + drag.x - e.clientX)));
+    if (e.type === "pointerup") persistDetailsWidth(width);
+    else setDetailsWidth(width);
+  }
+  function resizeDetailsKeys(e) {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const current = e.currentTarget.nextElementSibling.getBoundingClientRect().width;
+    const bounds = e.currentTarget.parentElement.getBoundingClientRect();
+    const width = e.key === "Home" ? 248 : e.key === "End" ? 1100 : current + (e.key === "ArrowLeft" ? 16 : -16);
+    persistDetailsWidth(Math.round(Math.max(248, Math.min(1100, bounds.width - 258, width))));
+  }
   useEffect(() => { saveSession("inkharbor-dsh-views", panelState); }, [panelState]);
   useEffect(() => { saveSession("inkharbor-dsh-rail", sideCollapsed); }, [sideCollapsed]);
   useEffect(() => { saveSession("inkharbor-dsh-width", sideWidth); }, [sideWidth]);
@@ -906,9 +994,40 @@ function App() {
       setApprovalBusy("");
     }
   }
+  async function insertTerminalPaths() {
+    if (!terminalLease || !draft.files.length || busy.current) return;
+    busy.current = true; P(true);
+    const key = dk;
+    try {
+      const { paths } = await api(`chats/${cid}/terminal/${terminalLease}/material`, "POST", {
+        files: draft.files.map(({ name, data }) => ({ name, data })),
+      });
+      patch({ text: draft.text + (draft.text ? "\n" : "") + paths.join("\n"), files: [] }, key);
+      focusComposerSoon();
+    } catch (e) { notify(e.message); }
+    finally { busy.current = false; P(false); }
+  }
+  async function sendToTerminal() {
+    if (!draft.text.trim() || readingFiles) return;
+    if (!detailsMode || detailsTab !== "terminal") {
+      revealTerminal();
+      return;
+    }
+    if (!terminalPromptReady) {
+      notify(nativeTerminal?.sessionChanged ? "右侧终端已切换会话。" : "请先在右侧返回空白输入行。");
+      return;
+    }
+    busy.current = true; P(true);
+    try {
+      await api(`chats/${cid}/terminal/${terminalLease}/send`, "POST", { text: draft.text });
+      patch({ text: "" });
+      focusComposerSoon();
+    } catch (e) { notify(e.message); }
+    finally { busy.current = false; P(false); }
+  }
   async function send(slashDelivery = null) {
     if (composerRestoring || busy.current) return;
-    if (terminalBusy) { notify("请先结束原生终端连接，草稿已保留。"); return; }
+    if (terminalBusy) { await sendToTerminal(); return; }
     if (active) { notify("此会话仍在运行，草稿已保留。"); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
     if (!draft.text.trim()) {
@@ -1009,10 +1128,14 @@ function App() {
     } catch (e) { notify(e.message); }
   }
   async function stop() {
-    if (!active || stopping) return;
+    if ((!active && !terminalRunning) || stopping) return;
     ST(true);
     try {
-      await api("runs/" + active + "/stop", "POST", {});
+      if (active) await api("runs/" + active + "/stop", "POST", {});
+      else {
+        await api(`chats/${cid}/terminal/${terminalLease}/interrupt`, "POST", {});
+        ST(false);
+      }
     } catch (e) {
       notify(e.message);
       ST(false);
@@ -1409,7 +1532,7 @@ function App() {
           <div className="composewrap slashAnchor">
             {slash.menu}
             <div
-              className={cx("composer", inputCss.card, drag && "drag")}
+              className={cx("composer", inputCss.card, terminalBusy && "composerTerminal", drag && "drag")}
               onDragOver={(e) => {
                 if (!Array.from(e.dataTransfer.types).includes("Files")) return;
                 e.preventDefault();
@@ -1429,12 +1552,12 @@ function App() {
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
-                <small>发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文</small>
+                <small>{terminalBusy ? "发送至终端只发送正文；需要引用内容时，先把它粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
                 {refs.map(r => <div className="draftRef" key={r.uri}>
                   <span title={titles.get(r.cid)}><Link2 size={13}/> {r.mid ? `${++quoteNumber}. ` : "会话 · "}{titles.get(r.cid) || (r.mid ? "本机消息" : "本机会话")}</span>
                   <button type="button" disabled={posting} onClick={() => openRef(r)}>{r.mid ? "定位原文" : "打开会话"}</button>
                   {r.mid && (draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
-                    <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
+                    !terminalBusy && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
                 </div>)}
               </section>}
               {draft.files.length > 0 && (
@@ -1457,25 +1580,28 @@ function App() {
                   ))}
                 </div>
               )}
-              {draft.files.length > 0 && <p className="attachmentHint" id="attachment-hint">
+              {!!draft.files.length && terminalBusy && <div className="attachmentHint" id="attachment-hint">
+                <small>附件未加入正文。</small> <button type="button" className="quiet" onClick={insertTerminalPaths} disabled={posting || !terminalLease}>插入原生附件路径</button>
+              </div>}
+              {draft.files.length > 0 && !terminalBusy && <p className="attachmentHint" id="attachment-hint">
                 {draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
               </p>}
               <textarea
                 ref={input}
                 rows={1}
                 aria-label="消息"
-                {...slash.textarea}
+                {...(!terminalBusy ? slash.textarea : {})}
                 aria-describedby={[draft.files.length ? "attachment-hint" : "", commandHint ? "slash-command-hint" : ""].filter(Boolean).join(" ") || undefined}
                 disabled={composerRestoring}
                 placeholder={composerRestoring ? "正在恢复会话…" : "输入消息，或键入 / 查看命令…"}
                 value={draft.text}
-                onChange={(e) => slash.change(e.currentTarget)}
+                onChange={(e) => terminalBusy ? updateText(e.currentTarget.value) : slash.change(e.currentTarget)}
                 onPaste={pasteComposer}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isTrusted && !e.repeat && !e.isComposing && !e.altKey && ((e.ctrlKey || e.metaKey) && e.code === "KeyV" || e.shiftKey && e.key === "Insert")) {
                     filePasteFallback();
                   }
-                  if (slash.keyDown(e)) return;
+                  if (e.isComposing || e.nativeEvent.isComposing || e.keyCode === 229 || !terminalBusy && slash.keyDown(e)) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     send();
@@ -1516,7 +1642,7 @@ function App() {
                       aria-label="模型"
                       value={draft.model}
                       onChange={(e) => patch({ model: e.target.value })}
-                      disabled={composerRestoring || !!active}
+                      disabled={composerRestoring || !!active || terminalBusy}
                     >
                       {Object.entries(modelNames).map(([k, v]) => (
                         <option key={k} value={k}>
@@ -1536,7 +1662,7 @@ function App() {
                       aria-label="思考深度"
                       value={draft.effort}
                       onChange={(e) => patch({ effort: e.target.value })}
-                      disabled={composerRestoring || !!active || posting}
+                      disabled={composerRestoring || !!active || posting || terminalBusy}
                     >
                       {["auto", ...(health?.efforts || [])].map((k) => (
                         <option key={k} value={k}>
@@ -1551,7 +1677,7 @@ function App() {
                     title={accessOptions[access]?.[1] || "遵循当前 Claude Code CLI 的原生权限模式。"}>
                     <ShieldCheck size={15}/>
                     <select aria-label="工具权限" value={active ? detail?.activeAccess || "manual" : access} onChange={e => chooseAccess(e.target.value)}
-                      disabled={composerRestoring || !!active || posting || !!requestedApproval}>
+                      disabled={composerRestoring || !!active || posting || terminalBusy || !!requestedApproval}>
                       {!health?.permissionModes?.length && <option value="manual" disabled>等待 CLI 权限列表</option>}
                       {!!Object.keys(health?.nativePermissionModes || {}).length && <optgroup label="Claude Code 原生权限">
                         {Object.entries(health.nativePermissionModes).map(([key, native]) =>
@@ -1561,7 +1687,7 @@ function App() {
                     <ChevronDown size={13}/>
                   </label>
                 </div>
-                {active ? (
+                {active || terminalRunning ? (
                   <button
                     className="send stop"
                     disabled={stopping}
@@ -1575,28 +1701,33 @@ function App() {
                     disabled={
                       posting || readingFiles ||
                       composerRestoring ||
-                      terminalBusy ||
                       !draft.text.trim()
                     }
                     className="send"
                     onClick={() => send(indentedSkill ? "skill" : null)}
-                    aria-label={indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
+                    data-terminal-ready={terminalBusy ? !!terminalPromptReady : undefined}
+                    aria-label={terminalBusy ? "发送到原生终端" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                   >
                     {posting ? (
                       <LoaderCircle className="spin" size={16} />
                     ) : (
                       <ArrowUp size={18} />
                     )}
-                    {indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
+                    {terminalBusy ? "发送至终端" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
                   </button>
                 )}
               </div>
             </div>
             <div className="composerfoot compactFoot">
-              {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${detail.messages.length}:${!!active}:${modelNames[draft.model]}`} detail={detail} selection={draft.model} selectedLabel={modelNames[draft.model]} resolvedModel={modelRows?.key === modelKey ? modelRows.rows[draft.model] : null} canRead={health?.cli && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model})}/>}
+              {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${terminalBusy}`}
+                detail={detail} selection={terminalBusy ? null : draft.model} selectedLabel={terminalBusy ? "原生终端" : modelNames[draft.model]}
+                resolvedModel={!terminalBusy && modelRows?.key === modelKey ? modelRows.rows[draft.model] : null}
+                contextChannel={terminalBusy ? "terminal" : active ? "print" : null}
+                canRead={!terminalBusy && !active && health?.cli && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model})}/>}
               <span>
                 <ShieldCheck size={12} />
-                {terminalBusy ? <span>原生终端已接管 · 图形输入已锁定</span> : otherRuns.length > 0 ? (
+                {terminalBusy ? <button type="button" className="routeHint" onClick={revealTerminal}>
+                  {nativeTerminal?.sessionChanged ? "原生终端已切换会话" : "通过原生终端 · 点击查看"}</button> : otherRuns.length > 0 ? (
                   <button className="jumpActive" onClick={jumpToActive}>
                     {otherRuns.length} 个其他会话在运行 · 查看
                   </button>
@@ -1613,8 +1744,17 @@ function App() {
             </div>
           </div>
         </div>
-        {detailsMode && detail && <SessionDetails copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }} terminal={<NativeTerminal api={api} detail={detail} health={health} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>} key={cid} detail={detail} onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
-          close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />}
+        {detailsMode && detail && <>
+          {detailsMode !== "full" && <div className="dshDetailsResize" role="separator" aria-label="调整右侧面板宽度" title="拖动调整右侧面板宽度，双击恢复默认"
+            aria-orientation="vertical" tabIndex={0} onPointerDown={resizeDetails} onPointerMove={resizeDetails}
+            onPointerUp={resizeDetails} onPointerCancel={resizeDetails} onDoubleClick={() => persistDetailsWidth(0)} onKeyDown={resizeDetailsKeys}/>}
+          <SessionDetails copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
+            terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort, access }}
+              status={nativeTerminal} prompt={observeTerminalPrompt} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}
+            key={cid} detail={detail} width={detailsWidth} tab={detailsTab} setTab={showDetailsTab}
+            onOutput={outputAction} onOutputMenu={outputContext} full={detailsMode === "full"} setFull={full => showDetails(full ? "full" : "open")}
+            close={() => showDetails("")} copy={() => copyRef(sessionUri(cid))} show={showProject} archive={() => archiveChat(detail, false)} go={locate} />
+        </>}
         </div>
       </main>
       <PopupMenu menu={popup} close={closePopup} />

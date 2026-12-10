@@ -186,13 +186,23 @@ class Handler(BaseHTTPRequestHandler):
             m=re.fullmatch('/api/chats/'+UUID+'/terminal',p)
             if m and method=='GET':return self.reply(200,d.terminal_state(m[1]))
             if m and method=='POST':return self.reply(201,d.start_terminal(m[1],self.body(2000)))
-            m=re.fullmatch('/api/chats/'+UUID+'/terminal/'+UUID+'/(poll|input|close)',p)
+            m=re.fullmatch('/api/chats/'+UUID+'/terminal/'+UUID+'/(poll|input|close|snapshot|send|interrupt|material)',p)
             if m and method=='POST':
-                t=d.terminal_lease(m[1],m[2]); data=self.body(100000)
+                t = d.terminal_lease(m[1], m[2])
+                op = m[3]
+                data = self.body(MAX_TURN_BODY if op in ('material', 'send') else 100000)
+                if op == 'snapshot' and type(data.get('after')) is int:
+                    return self.reply(200, t.snapshot(data['after']))
+                if op == 'send':
+                    t.submit(data.get('text')); return self.reply(202, {'ok': True})
+                if op == 'interrupt':
+                    t.interrupt(); return self.reply(200, {'ok': True})
+                if op == 'material':
+                    return self.reply(200, d.terminal_material(t, data))
                 if m[3]=='poll' and set(data)=={'after'} and type(data['after'])==int and 0<=data['after']<=2**53:
                     return self.reply(200,t.poll(data['after']))
                 if m[3]=='close' and not data:
-                    t.stop(); d._terminal_done(t);return self.reply(200,{'ok':True})
+                    t.stop(graceful=True); d._terminal_done(t);return self.reply(200,{'ok':True})
                 if m[3]=='input':
                     t.input(data);return self.reply(200,{'ok':True})
                 raise Problem('终端操作无效。')

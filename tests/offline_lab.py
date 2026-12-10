@@ -253,6 +253,8 @@ class Mock(BaseHTTPRequestHandler):
                 txt = "引用验收：只有定位标记。"
         elif "FILE_MARKER" in last:
             txt = "材料摘要：南山样本。" if "南山样本" in last else "未收到材料。"
+        elif "LIVE_METER_QA" in last:
+            txt = "第一段实时计量。第二段实时计量。"
         elif MARKDOWN_STREAM_PROMPT in last:
             txt = MARKDOWN_STREAM_PREFIX + MARKDOWN_STREAM_END
         elif "SLOW_REQUEST" in last:
@@ -267,6 +269,9 @@ class Mock(BaseHTTPRequestHandler):
             "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0,
         }
+        if "LIVE_METER_QA" in last:
+            usage.update(input_tokens=30000, cache_read_input_tokens=90000, cache_creation_input_tokens=10000,
+                         cache_creation={"ephemeral_1h_input_tokens": 4000, "ephemeral_5m_input_tokens": 6000})
         msg = {
             "id": mid,
             "type": "message",
@@ -337,7 +342,13 @@ class Mock(BaseHTTPRequestHandler):
                     index=0,
                     content_block={"type": "text", "text": ""},
                 )
-                if MARKDOWN_STREAM_PROMPT in last:
+                if "LIVE_METER_QA" in last:
+                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": "第一段实时计量。"})
+                    emit("message_delta", delta={"stop_reason": None, "stop_sequence": None}, usage={"output_tokens": 30})
+                    if gate := getattr(self.server, "meter_continue", None):
+                        gate.wait(30)
+                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": "第二段实时计量。"})
+                elif MARKDOWN_STREAM_PROMPT in last:
                     # Exercise the service's real snapshot throttle, not one burst
                     # that might be coalesced with the CLI initialize event.
                     for i in range(0, len(MARKDOWN_STREAM_PREFIX), 9):
@@ -361,7 +372,7 @@ class Mock(BaseHTTPRequestHandler):
                     "stop_reason": "tool_use" if project_tool else "end_turn",
                     "stop_sequence": None,
                 },
-                usage={"output_tokens": 18},
+                usage={"output_tokens": 50 if "LIVE_METER_QA" in last else 18},
             )
             emit("message_stop")
         except (BrokenPipeError, ConnectionError, OSError):

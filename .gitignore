@@ -135,6 +135,7 @@ __pycache__/
 !/quota.py
 !/native_console.py
 !/native_history.py
+!/terminal_journal.py
 !/packaging/notices/Native-terminal-licenses.txt
 !/ui/Metrics.jsx
 !/ui/QuotaCard.jsx

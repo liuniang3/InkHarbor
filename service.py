@@ -1,11 +1,11 @@
 """Run native CLI turns independently, with one writer per native session."""
 
-import json, os, re, subprocess, threading, time, traceback
+import json, os, queue, re, subprocess, threading, time, traceback
 from pathlib import Path
 from diagnostics import clean
 from collections import deque
 from app_version import VERSION
-from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments
+from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments, decode_attachments
 from cli_control import (
     CONTROL_ID, PERMISSION_NAME, approval_preview, init_payload, canonical_access,
     initialize, permission_reply, send_json,
@@ -31,7 +31,8 @@ from engine import (
 from native_models import model_catalogue, session_context
 from metrics import model_id
 from native_history import confirmed_turn, discover
-from native_console import Console, native_status, attach_target
+from native_console import Console, native_status, attach_target, registration
+from terminal_journal import TerminalJournal
 from quota import Quota
 from folders import local_folder, choose_folder
 from skills_catalog import skill_profile, native_skill_entries
@@ -285,13 +286,15 @@ class Desk:
             self.clipboard_lock.release()
 
     def prefs(self, data):
-        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed"}:
+        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed", "detailsWidth"}:
             raise Problem("设置字段无效。")
         if "defaultEffort" in data and (
             not isinstance(data["defaultEffort"], str)
             or data["defaultEffort"] not in ("auto", *EFFORTS)
         ):
             raise Problem("当前 CLI 不支持此默认思考深度。")
+        if "detailsWidth" in data and (type(data["detailsWidth"]) is not int or not 0 <= data["detailsWidth"] <= 1100):
+            raise Problem("详情面板宽度无效。")
         if "fullAccessConfirmed" in data:
             if data["fullAccessConfirmed"] is not True:
                 raise Problem("无效的完全访问确认。")
@@ -339,16 +342,16 @@ class Desk:
 
     def terminal_state(self, cid):
         with self.lock:
-            chat, folder = self.context(cid)
+            chat, _ = self.context(cid)
             owner = self.writer(cid, chat["native"])
             if isinstance(owner, Job):
                 return {"kind": "print", "status": "waiting" if owner.index()["approvals"] else owner.phase}
-            ext = native_status(chat["native"])
             if owner:
-                return {"kind": "owned", "status": (ext or {}).get("status", "running"),
-                        **({"lease": owner.id} if owner.chat == cid else {})}
+                return {"kind": "owned", "status": owner.view["status"], "sessionChanged": owner.view["sessionChanged"],
+                        **({"lease": owner.id, **owner.dims} if owner.chat == cid else {})}
+            ext = native_status(chat["native"])
             if ext:
-                return ext
+                return {k: ext[k] for k in ("kind", "status")}
             return {"kind": "idle" if chat["native"] else "empty", "status": "idle"}
 
     def start_terminal(self, cid, data):
@@ -357,49 +360,87 @@ class Desk:
                 raise Problem("工作台正在退出。", 409)
             chat, folder = self.context(cid)
             if self.writer(cid, chat["native"]):
-                raise Problem("此原生会话正在使用。", 409)
-            route = self.guard.check()["routeId"]
-            if not WIN or not self.cmd or not chat["native"]:
-                raise Problem("需要可恢复的原生会话及 Claude Code。", 412)
+                raise Problem("请先等待或停止当前回合。", 409)
+            if not WIN or not self.cmd:
+                raise Problem("需要 Windows 和 Claude Code。", 412)
+            if chat["fork_native"] and not chat["native"]:
+                raise Problem("请先在对话中发送一条消息以建立原生分叉。", 409)
             ext = native_status(chat["native"])
             if ext and ext["kind"] != "background":
-                raise Problem("此会话正在其他前台终端使用，不能同时接管。", 409)
-            mode = "attach" if ext else "resume"
-            args = (
-                ["attach", attach_target(self.cmd, chat["native"], folder)]
-                if ext
-                else [
-                    "--resume",
-                    chat["native"],
-                ]
-            )
+                raise Problem("同一会话正在外部终端使用。", 409)
+            mode = "attach" if ext else "resume" if chat["native"] else "new"
+            native = chat["native"] or uid()
+            route = self.guard.check()["routeId"]
+            model = data.get("model", chat["model"])
+            effort = data.get("effort", chat["effort"])
+            access = data.get("access", "manual")
+            if not model_id(model) or not isinstance(effort, str) or effort not in ("auto", *EFFORTS) or not isinstance(access, str) or not PERMISSION_NAME.fullmatch(access):
+                raise Problem("无效的 CLI 启动选项。")
+            access = canonical_access(access)
+            if access == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
+                raise Problem("首次启用完全访问须确认。", 409)
+            args = ["attach", attach_target(self.cmd, native, folder)] if ext else [
+                "--resume" if chat["native"] else "--session-id", native,
+                "--permission-mode", self.permissions.get(access, "default" if access == "manual" else access),
+                *([] if model == "default" else ["--model", model]), *([] if effort == "auto" else ["--effort", effort]),
+            ]
+            journal = TerminalJournal(folder, native, route)
             term = Console(cid, route, [*self.cmd, *args], folder, mode, data)
-            term.native = chat["native"]
+            term.native, term.journal = native, journal
+            term.writer_pid = ext["pid"] if ext else term.pid
             self.terminals[cid] = term
             self.index_changed()
-            if chat["route_key"] != route:
-                with self.store.lock, self.store.db:
-                    self.store.db.execute(
-                        "update chats set route_key=? where id=?", (route, cid)
-                    )
-            threading.Thread(
-                target=term.pump, args=(self._terminal_done,), daemon=True
-            ).start()
+            term.monitor = threading.Thread(target=self._watch_terminal, args=(term,), daemon=True)
+            term.monitor.start()
+            threading.Thread(target=term.pump, args=(self._terminal_done,), daemon=True).start()
             return {"lease": term.id, "mode": mode}
 
+    def _terminal_tick(self, t, closing=False):
+        reg = registration(t.writer_pid)
+        switched = bool(reg and reg["native"] != t.native)
+        status = reg["status"] if reg and not switched else "idle" if switched else "starting"
+        if status == "idle" and not switched and (reg["statusAt"] == t.submitted_status
+                    and time.monotonic() - t.submitted_at < .75):
+            status = "busy"
+        # Drain the original file even on /clear; don't mislabel the new session
+        # (or /resume selection) as a turn in this chat.
+        turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
+        changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
+        t.update_view(changes, status=status, sessionChanged=switched, background=not switched and t.journal.has_background, done=closing)
+
+    def _watch_terminal(self, t):
+        while not t.monitor_end.wait(.2):
+            self._terminal_tick(t)
+
     def _terminal_done(self, t):
-        with self.lock:
+        with t.finish_lock:
             if t.released:
                 return
-            try:
-                chat, folder = self.context(t.chat)
-                if not chat["archived"]:
-                    discover(self.store, chat["project"], folder, only=chat["native"])
-            except (Problem, OSError):
-                pass
-            finally:
+            t.monitor_end.set()
+            t.monitor.join()
+            self._terminal_tick(t, closing=True)
+            with t.lock:
+                for item in t.staged:
+                    item.close()
+                t.staged.clear()
+            with self.lock:
                 t.released = True
                 self.index_changed()
+
+    def terminal_material(self, t, data):
+        try:
+            materials = decode_attachments(data.get("files", []))
+        except AttachmentError as exc:
+            raise Problem(str(exc)) from None
+        with t.lock:
+            if t.finished or t.view["sessionChanged"]:
+                raise Problem("终端已退出或切换会话。", 409)
+            try:
+                local = StagedAttachments(self.root, materials, paths_only=True)
+            except AttachmentError as exc:
+                raise Problem(str(exc)) from None
+            t.staged.append(local)
+            return {"paths": [b["text"] for b in local.blocks]}
 
     def terminal_lease(self, cid, lease):
         with self.lock:
@@ -468,9 +509,6 @@ class Desk:
             raise Problem("无效的归档确认。")
         job = None
         with self.lock:
-            term = self.terminals.get(cid)
-            if data.get('archived') and term and not term.released:
-                raise Problem('请先退出此会话的原生终端。', 409)
             running = self.active.get(cid)
             if running and data.get("archived") is True and not stop_active:
                 raise Problem("这段会话正在生成，请明确确认停止并归档。", 409)
@@ -499,6 +537,8 @@ class Desk:
                 r["resumeCommand"] = f"Set-Location -LiteralPath {quoted} -ErrorAction Stop; claude --resume {r['nativeId']}"
 
             j = self.active.get(cid)
+            terminal = self.terminals.get(cid)
+            r["terminalLease"] = terminal.id if terminal and not terminal.released else None
             r["active"] = j.id if j else None
             r["activeAccess"] = j.access if j else None
             if j:
@@ -506,7 +546,7 @@ class Desk:
                 for m in r["messages"]:
                     if m["id"] == j.mid:
                         m["text"] = snap["text"]
-                        m["meta"].update(snap["meta"])
+                        m["meta"] = snap["meta"]
             return r
 
     def model_names(self, folder):
@@ -668,7 +708,7 @@ class Desk:
             j.stop("exit")
         for t in terms:
             try:
-                t.stop()
+                t.stop(graceful=True)
                 self._terminal_done(t)
             except Problem:
                 continue
@@ -683,6 +723,9 @@ class Desk:
         state, note, command_text = "error", "Claude Code 未完成。", ""
         goodnative = None
         last_save = last_emit = 0
+        reader_done = threading.Event()
+        frames = queue.Queue(256)
+        phase = "generating"
         initialized = False
         main_in_flight = True
         user_id = None
@@ -703,6 +746,7 @@ class Desk:
                 meta["skill"] = skill
             meta["access"] = j.access
             meta["modelSelection"] = j.model_selection
+            meta["metricRoute"] = j.route
             if out.result_count:
                 meta["nativeResults"] = out.result_count
             if not main_in_flight:
@@ -771,6 +815,37 @@ class Desk:
                     drain = timer
                     timer.start()
 
+        def emit_frame(force=False):
+            nonlocal last_save, last_emit
+            t = time.monotonic()
+            if not force and t - last_emit < .12:
+                return False
+            live_text = "" if slash else answer()
+            meta = run_metadata()
+            if (live_text, out.model, meta, phase) != (j.text, j.model, j.meta, j.phase):
+                j.publish(text=live_text, model=out.model, meta=meta, phase=phase)
+                last_emit = t
+                if force or t - last_save >= 1:
+                    self.store.save(j.chat, j.mid, live_text, "running", "", goodnative, meta=meta)
+                    last_save = t
+            return True
+
+        def read_frames():
+            def put(line):
+                while not reader_done.is_set():
+                    try:
+                        frames.put(line, timeout=.25)
+                        return True
+                    except queue.Full:
+                        pass
+                return False
+            try:
+                for line in proc.stdout:
+                    if not put(line):
+                        return
+            finally:
+                put(None)
+
         try:
             user_id = self.store.turn_user(j.chat, j.mid)
             j.publish(meta=run_metadata())
@@ -790,7 +865,18 @@ class Desk:
             stderr_thread.start()
             j.write(initialize())
             # A result is a turn boundary, not a process boundary. Drain to stdout EOF.
-            for line in proc.stdout:
+            threading.Thread(target=read_frames, daemon=True).start()
+            dirty = False
+            while True:
+                try:
+                    line = frames.get(timeout=.12 if dirty else None)
+                except queue.Empty:
+                    dirty = not emit_frame()
+                    continue
+                if line is None:
+                    if dirty:
+                        emit_frame(force=True)
+                    break
                 try:
                     ev = json.loads(line)
                 except (ValueError, UnicodeError):
@@ -817,17 +903,9 @@ class Desk:
                 update_drain(typ, subtype, ev, had_tasks)
                 phase = ("generating" if main_in_flight else
                          "background" if out.activity.tasks else "finishing")
-                t = time.monotonic()
-                live_text = "" if slash else answer()
-                urgent = typ != "stream_event" or (not j.text and bool(live_text))
-                if urgent or t - last_emit >= 0.07:
-                    meta = run_metadata()
-                    if (live_text, out.model, meta, phase) != (j.text, j.model, j.meta, j.phase):
-                        j.publish(text=live_text, model=out.model, meta=meta, phase=phase)
-                        last_emit = t
-                        if typ == "result" or t - last_save >= 1:
-                            self.store.save(j.chat, j.mid, live_text, "running", "", goodnative, meta=meta)
-                            last_save = t
+                # Coalesce text and usage together; a lone usage event is still
+                # published before the next token or tool event arrives.
+                dirty = not emit_frame(force=typ == "result")
             eof_input()
             code = proc.wait()  # A quiet CLI is still stoppable; no implicit process-tree kill.
             stderr_thread.join(0.3)
@@ -856,6 +934,7 @@ class Desk:
             where = f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
             note = details(f"CLI 处理异常（{type(exc).__name__}，{where}）。", proc.poll() if proc else None)
         finally:
+            reader_done.set()
             with j.cond:
                 if drain:
                     drain.cancel()

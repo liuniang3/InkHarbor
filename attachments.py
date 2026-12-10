@@ -95,13 +95,13 @@ def decode_attachments(value):
 
 
 class StagedAttachments:
-    def __init__(self, app_root, items):
+    def __init__(self, app_root, items, *, paths_only=False):
         self.temporary = None
         self.folder = None
         self.blocks = []
         try:
             for index, item in enumerate(items):
-                block = item.inline()
+                block = None if paths_only else item.inline()
                 if block is None:
                     if self.temporary is None:
                         # Unique directory under the local app data root. Only this

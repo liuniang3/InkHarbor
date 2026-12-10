@@ -47,7 +47,8 @@ def test_counters_idempotent_main_context_cumulative_cost():
         }
     )
     assert (
-        meter.snapshot()["steps"] == 2
+        meter.snapshot()["steps"] == 3
+        and meter.snapshot()["input"] == 8060
         and meter.snapshot()["output"] == 18
         and meter.snapshot()["contextUsed"] == 100
     )
@@ -338,7 +339,6 @@ def test_terminal_print_exclusion_and_real_native_ui(lab):
     path = "chats/" + c + "/terminal"
     confirm = {"confirmNative": True, "expectedRoute": lab.api("health")["routeId"]}
     assert lab.api(path)["kind"] == "empty"
-    reject(412, lambda: lab.api(path, "POST", confirm))
     rid = lab.turn(c, "SLOW_REQUEST")
     assert lab.api(path)["kind"] == "print"
     reject(409, lambda: lab.api(path, "POST", confirm))
@@ -363,7 +363,8 @@ def test_terminal_print_exclusion_and_real_native_ui(lab):
         assert lab.finish(lab.turn(other, "并行终端测试"))[0]["state"] == "done"
         assert lab.api(path)["kind"] == "owned"
         reject(409, lambda: lab.turn(c, "NEVER_SENT"))
-        reject(409, lambda: lab.api("chats/" + c, "PATCH", {"archived": True}))
+        lab.api("chats/" + c, "PATCH", {"archived": True})  # Archiving need not stop an owned terminal.
+        assert lab.api("chats/" + c)["archived"] and lab.api(path)["kind"] == "owned"
         reject(400, lambda: lab.api(term + "/input", "POST", {"cols": 1, "rows": 9}))
         lab.api(term + "/input", "POST", {"cols": 100, "rows": 27})
         rev = 0
@@ -519,3 +520,161 @@ def test_existing_project_refresh_on_startup_and_missing_folder(lab):
         "updated": 0,
         "skipped": 0,
     }
+
+
+def test_meter_unsettled_child_events_and_authoritative_results(monkeypatch):
+    times = iter([1.0, 1.1, 1.4, 1.5, 2.2])
+    monkeypatch.setattr("metrics.time.monotonic", lambda: next(times))
+    meter = Meter()
+
+    def frame(typ, parent=None, **fields):
+        meter.observe({"type": "stream_event", "parent_tool_use_id": parent, "event": {"type": typ, **fields}})
+
+    main = {"id": "main", "model": "claude-opus-5-5", "usage": {"input_tokens": 100_000, "output_tokens": 0}}
+    child = {"id": "bg", "model": "claude-haiku-5-5", "usage": {"input_tokens": 20_000,
+             "cache_read_input_tokens": 40_000, "cache_creation_input_tokens": 8000,
+             "cache_creation": {"ephemeral_1h_input_tokens": 5000}}}
+    frame("message_start", message=main)
+    frame("message_start", "agent-1", message=child)
+    frame("message_delta", usage={"output_tokens": 2000})
+    frame("message_stop")
+    meter.observe({"type": "assistant", "message": main})  # replay with zero output
+    snapshot = meter.snapshot()
+    assert snapshot["contextUsed"] == 100000 and snapshot["output"] == 2000
+    assert snapshot["cacheRead"] == 40000 and snapshot["steps"] == 2
+    assert snapshot["estimatedCostUsd"] == pytest.approx(.443775)
+    meter.observe({"type": "result", "total_cost_usd": .7,
+                   "modelUsage": {main["model"]: {"inputTokens": 100000, "outputTokens": 2000,
+                       "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "contextWindow": 1000000}}})
+    frame("message_delta", "agent-1", usage={"output_tokens": 4000})
+    extra = meter.snapshot()
+    assert extra["reportedTotals"]["costUsd"] == .7
+    assert extra["unsettledUsage"]["output"] == 4000 and extra["unsettledUsage"]["input"] == 20000
+    assert extra["estimatedCostUsd"] == pytest.approx(.005775)
+    assert extra["contextWindow"] == 1000000 and extra["contextModel"] == main["model"]
+    frame("message_stop", "agent-1")
+    meter.observe({"type": "result", "total_cost_usd": .745, "modelUsage": {}})
+    assert meter.snapshot()["reportedTotals"]["costUsd"] == .745
+    assert "unsettledUsage" not in meter.snapshot()
+
+
+def test_journal_reads_only_appended_complete_native_rows(tmp_path, monkeypatch):
+    from terminal_journal import TerminalJournal
+    from uuid import uuid4
+
+    sid = str(uuid4())
+    journal_path = tmp_path / (sid + ".jsonl")
+    agents = journal_path.with_suffix("") / "subagents"
+    agents.mkdir(parents=True)
+    monkeypatch.setattr("terminal_journal.transcript_paths", lambda folder, native: [journal_path])
+    make = lambda typ, **extra: {"type": typ, "sessionId": sid, "uuid":str(uuid4()),
+                                  "timestamp": "2026-12-10T08:00:00Z", **extra}
+    journal_path.write_text(json.dumps(make("user", message={"content":"old"})) + "\n", "utf-8")
+    view = TerminalJournal(tmp_path, sid, "route-fixture")
+    fresh = make("user", message={"content":"new"})
+    with journal_path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(fresh))
+    assert view.poll("busy") == []
+    with journal_path.open("a", encoding="utf-8") as out:
+        out.write("\n")
+        out.write(json.dumps(make("api-request-route", credential="DO-NOT-EXPOSE")) + "\n")
+    got = view.poll("busy")
+    assert len(got)==1 and got[0][1]=="new" and got[0][5]=="running"
+    child = make("assistant", isSidechain=True, message={"model":"claude-haiku-5-5", "id":"child",
+                      "content":[{"type":"text", "text":"子代理内容"}], "usage":{"input_tokens":50,"output_tokens":8}})
+    (agents/"agent-a.jsonl").write_text(json.dumps(child)+"\n",'utf-8')
+    with journal_path.open("a", encoding="utf-8") as out:
+        for value in (make("assistant", message={"model":"claude-opus-5-5", "id":"main",
+                              "content":[{"type":"text","text":"主回答"}],"usage":{"input_tokens":200,"output_tokens":12}}),
+                      make("system", subtype="turn_duration", durationMs=1000)):
+            out.write(json.dumps(value)+"\n")
+    got = view.poll("idle")
+    assert len(got) == 1 and got[0][3] == "主回答" and got[0][5] == "done"
+    meta=got[0][7]
+    assert meta["input"] == 250 and meta["output"] == 20 and meta["contextUsed"] == 200
+    assert any(x.get("preview") == "子代理内容" for x in meta["activity"]["events"])
+    assert "DO-NOT-EXPOSE" not in str(got) and view.poll("idle") == []
+
+
+def test_terminal_journal_partial_records_and_transport_stay_private(tmp_path, monkeypatch):
+    from terminal_journal import TerminalJournal
+
+    sid = str(uuid.uuid4())
+    p = tmp_path / f"{sid}.jsonl"
+    monkeypatch.setattr("terminal_journal.transcript_paths", lambda folder, native: [p] if p.exists() else [])
+    journal = TerminalJournal(tmp_path, sid, "fixture")
+
+    def entry(kind, content):
+        return {"type": kind, "uuid": str(uuid.uuid4()), "sessionId": sid, "message": {"content": content,
+                "id": "msg-synthetic", "model": "claude-opus-5-5", "usage": {"input_tokens": 34, "output_tokens": 18}}}
+
+    def ndjson(row):
+        return (json.dumps(row, ensure_ascii=False) + "\n").encode()
+
+    user = entry("user", "真正文")
+    answer = entry("assistant", "真实回复")
+    payload = ndjson(answer)
+    p.write_bytes(ndjson(user) + b'{bad json}\n' + ndjson({**entry("api-request-route", "RAW_TRANSPORT_FIXTURE"),
+        "credential": {"secret": "NEVER_PROJECT_THIS"}}) + payload[:15])
+    (pending,) = journal.poll("busy")
+    assert pending[1] == user["message"]["content"] and pending[3] == ""
+    with p.open("ab") as f:
+        f.write(payload[15:])
+    (finished,) = journal.poll("idle", closing=True)
+    assert finished[3] == answer["message"]["content"]
+    assert finished[-1]["unreportedTerminal"] and finished[-1]["estimatedCostUsd"] > 0
+    assert "NEVER_PROJECT_THIS" not in repr(finished) and "RAW_TRANSPORT_FIXTURE" not in repr(finished)
+    # A checkpoint can still arrive during a final drain. Its value is authoritative.
+    with p.open("ab") as f:
+        f.write(ndjson({"type": "cost-state", "totalCostUSD": .27}))
+    (settled,) = journal.poll("idle", closing=True)
+    assert settled[-1]["reportedTotals"]["costUsd"] == .27
+    assert "estimatedCostUsd" not in settled[-1] and "unreportedTerminal" not in settled[-1]
+
+
+def test_terminal_stop_resume_and_native_clear(lab):
+    import threading
+
+    def wait(check, timeout=17):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if result := check():
+                return result
+            time.sleep(.12)
+        pytest.fail("The isolated native CLI did not reach the expected state")
+
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    gate = lab.mock.meter_continue = threading.Event()
+    cid = new(lab, "独立终端停止和切换")
+    chat = f"chats/{cid}"
+    endpoint = chat + "/terminal"
+    r = lab.api(endpoint, "POST", {})
+    assert r["mode"] == "new"
+    term = endpoint + "/" + r["lease"]
+    try:
+        wait(lambda: lab.api(endpoint)["status"] == "idle" and "\x1b[?2004h" in lab.api(term + "/poll", "POST", {"after": 0})["data"])
+        lab.api(term + "/send", "POST", {"text": "LIVE_METER_QA PINE-27"})
+        wait(lambda: any("LIVE_METER_QA PINE-27" in call["prompt"] for call in lab.mock.calls))
+        wait(lambda: lab.api(chat)["messages"] and lab.api(endpoint)["status"] != "idle")
+        lab.api(term + "/interrupt", "POST", {})
+        wait(lambda: lab.api(endpoint)["status"] == "idle")
+        wait(lambda: lab.api(chat)["messages"][-1]["state"] == "stopped")
+        gate.set()
+        native = lab.api(chat + "/identity")["id"]
+        lab.api(term + "/send", "POST", {"text": "RECALL_MARKER"})
+        wait(lambda: "记得：PINE-27。" in lab.api(chat)["messages"][-1]["text"])
+        wait(lambda: lab.api(endpoint)["status"] == "idle")
+        size = len(lab.api(chat)["messages"])
+        lab.api(term + "/send", "POST", {"text": "/clear"})
+        wait(lambda: lab.api(endpoint)["sessionChanged"])
+        reject(409, lambda: lab.api(term + "/send", "POST", {"text": "MUST_NOT_REACH_NEW_SESSION"}))
+        reject(409, lambda: lab.turn(cid, "MUST_NOT_START_SECOND_WRITER"))
+        assert lab.api(chat + "/identity")["id"] == native
+        assert len(lab.api(chat)["messages"]) in (size, size + 2)  # /clear itself may be recorded in the old journal.
+        assert not any("MUST_NOT" in c["prompt"] for c in lab.mock.calls)
+    finally:
+        gate.set()
+        lab.api(term + "/close", "POST", {})
+    assert run(lab, cid, "RECALL_MARKER")["text"] == "记得：PINE-27。"

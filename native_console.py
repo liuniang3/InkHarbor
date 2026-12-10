@@ -11,7 +11,7 @@ import time
 from collections import deque
 from ctypes import wintypes
 from engine import HIDDEN, Problem, cli_env
-from native_history import config_home, local_entry
+from native_history import UUID, config_home, local_entry
 from native_models import is_reader
 from store import uid
 
@@ -52,40 +52,40 @@ def alive(pid):
         k.CloseHandle(wintypes.HANDLE(h))
 
 
+def registration(pid):
+    p = config_home() / "sessions" / f"{pid}.json"
+    if not local_entry(p, stat.S_ISREG):
+        return None
+    try:
+        r = json.loads(p.read_bytes())
+        sid = r.get("sessionId")
+        if r.get("pid") != pid or not isinstance(sid, str) or not UUID.fullmatch(sid):
+            return None
+        return {"native": sid, "pid": pid, "cwd": r.get("cwd"),
+                "kind": "background" if r.get("kind") in ("bg", "background") else "external",
+                "status": r.get("status") if r.get("status") in STATUS else "starting",
+                "statusAt": r.get("statusUpdatedAt")}
+    except (ValueError, OSError, AttributeError, TypeError, RecursionError):
+        return None
+
+
 def native_status(sid, folder=None):
     if not sid:
         return None
     d = config_home() / "sessions"
-    target = os.path.normcase(os.path.normpath(str(folder))) if folder is not None else None
     if not local_entry(d, stat.S_ISDIR):
         return None
+    target = os.path.normcase(os.path.normpath(str(folder))) if folder is not None else None
     for p in d.glob("*.json"):
-        if not re.fullmatch(r"[0-9]{1,10}", p.stem) or not local_entry(p, stat.S_ISREG):
+        if not p.stem.isascii() or not p.stem.isdecimal():
             continue
-        try:
-            if p.stat().st_size > 32000:
-                continue
-            r = json.loads(p.read_bytes())
-            pid = r.get("pid")
-            cwd = r.get("cwd")
-            if (
-                r.get("sessionId") != sid
-                or type(pid) != int
-                or str(pid) != p.stem
-                or not isinstance(cwd, str)
-                or target is not None and os.path.normcase(os.path.normpath(cwd)) != target
-                or is_reader(pid)
-                or not alive(pid)
-            ):
-                continue
-            return {
-                "kind": "background"
-                if r.get("kind") in ("bg", "background")
-                else "external",
-                "status": r.get("status") if r.get("status") in STATUS else "running",
-            }
-        except (ValueError, OSError, AttributeError, TypeError, RecursionError):
+        pid = int(p.stem)
+        if is_reader(pid) or not (r := registration(pid)) or r["native"] != sid:
             continue
+        if target is not None and (not isinstance(r["cwd"], str) or os.path.normcase(os.path.normpath(r["cwd"])) != target):
+            continue
+        if alive(pid):
+            return r
     return None
 
 
@@ -151,12 +151,26 @@ class Console:
         self.mode = mode
         self.lock = threading.RLock()
         self.stop_lock = threading.Lock()
+        self.finish_lock = threading.Lock()
+        self.view_cond = threading.Condition()
+        self.view_rev = 0
+        self.view = {"status": "starting", "sessionChanged": False, "done": False}
+        self.view_rows = {}
+        self.monitor_end = threading.Event()
+        self.staged = []
+        self.interrupted = False
+        self.submitted_at = 0
+        self.submitted_status = None
+        cols, rows = dimensions(data)
+        self.dims = {"cols": cols, "rows": rows}
+        self.control_tail = ""
+        self.bracketed = False
         self.buffer = deque()
         self.rev = self.size = 0
         self.finished = False
         self.released = False
         try:
-            self.pty = PTY(*dimensions(data), backend=Backend.ConPTY)
+            self.pty = PTY(cols, rows, backend=Backend.ConPTY)
             env = {**cli_env(), "TERM": "xterm-256color"}
             self.pty.spawn(
                 argv[0],
@@ -179,6 +193,10 @@ class Console:
                     data = self.pty.read()
                     running = self.pty.isalive()
                     if data:
+                        protocol = self.control_tail + data
+                        for match in re.finditer(r"\x1b\[\?2004([hl])", protocol):
+                            self.bracketed = match[1] == "h"
+                        self.control_tail = protocol[-7:]
                         data = data[-131072:]
                         self.rev += 1
                         self.buffer.append((self.rev, data))
@@ -197,12 +215,29 @@ class Console:
             with self.lock:
                 self.pty = None
 
-    def stop(self):
+    def stop(self, graceful=False):
         with self.stop_lock:
             with self.lock:
                 if self.finished:
                     return
                 running = self.pty.isalive()
+                request_exit = running and graceful and self.mode != "attach" and self.view["status"] == "idle" and self.bracketed
+            if request_exit:
+                # The native empty-prompt exit shortcut asks for a second Ctrl+D.
+                # Let it flush its journals and cost-state before releasing the writer.
+                for _ in range(2):
+                    with self.lock:
+                        if not alive(self.pid):
+                            break
+                        try:
+                            self.pty.write("\x04")
+                        except (OSError, RuntimeError):
+                            break
+                    time.sleep(.22)
+                deadline = time.monotonic() + 2
+                while alive(self.pid) and time.monotonic() < deadline:
+                    time.sleep(.04)
+                running = alive(self.pid)
             if running:
                 exe = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
                 # An attached client is a viewer of an *existing* worker. Never terminate that worker.
@@ -211,7 +246,7 @@ class Console:
                         exe,
                         "/PID",
                         str(self.pid),
-                        *(["/T"] if self.mode == "resume" else []),
+                        *(["/T"] if self.mode != "attach" else []),
                         "/F",
                     ],
                     creationflags=HIDDEN,
@@ -225,6 +260,51 @@ class Console:
                 if alive(self.pid):
                     raise Problem("原生终端尚未退出，已保持写入锁定。", 409)
                 self.finished = True
+
+    def update_view(self, changes=(), **state):
+        with self.view_cond:
+            view = {**self.view, **state}
+            if view != self.view or changes:
+                self.view_rev += 1
+                self.view = view
+                for msg in changes:
+                    self.view_rows[msg["id"]] = (self.view_rev, msg)
+                self.view_cond.notify_all()
+
+    def snapshot(self, after):
+        with self.view_cond:
+            if self.view_rev == after and not self.view["done"]:
+                self.view_cond.wait_for(lambda: self.view_rev != after, 10)
+            return {**self.view, "rev": self.view_rev,
+                    "messages": [msg for v, msg in self.view_rows.values() if v > after]}
+
+    def submit(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise Problem("请先输入消息。")
+        try:
+            text.encode("utf-8")
+        except UnicodeError:
+            raise Problem("输入文本编码无效。") from None
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", text):
+            raise Problem("这段文字包含终端控制键。")
+        with self.lock:
+            r = registration(self.writer_pid)
+            if self.finished or not r or r["native"] != self.native:
+                raise Problem("终端已退出或切换会话。", 409)
+            if not self.bracketed or r["status"] != "idle" or time.monotonic() - self.submitted_at < .4:
+                raise Problem("原生终端尚未等候输入。", 409)
+            # Bracketed paste preserves the entered Unicode and newlines. A
+            # terminal Enter submits it; no command, prefix or prompt is added.
+            self.pty.write("\x1b[200~" + text + "\x1b[201~\r")
+            self.submitted_at = time.monotonic()
+            self.submitted_status = r["statusAt"]
+            self.interrupted = False
+
+    def interrupt(self):
+        with self.lock:
+            if not self.finished:
+                self.interrupted = True
+                self.pty.write("\x1b")
 
     def poll(self, after):
         with self.lock:
@@ -258,5 +338,6 @@ class Console:
                 self.pty.write(data["text"])
             elif set(data) == {"cols", "rows"}:
                 self.pty.set_size(*dimensions(data))
+                self.dims = dict(data)
             else:
                 raise Problem("终端输入无效。")

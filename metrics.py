@@ -49,7 +49,6 @@ def totals(models, cost, unknown=False):
     if (
         isinstance(models, dict)
         and models
-        and len(models) <= 128
         and all(isinstance(v, dict) for v in models.values())
     ):
         for k, f in [
@@ -66,22 +65,69 @@ def totals(models, cost, unknown=False):
     return out
 
 
+# USD per million for the standard token tiers reported by the official CLI.
+# Bases verified offline against Claude Code 2.1.337's result with one usage
+# field at a time. An unknown model or special tariff is not priced as an alias.
+PRICES = {
+    "claude-opus-5-5": (4, 20, .2), "claude-sonnet-5-5": (2, 10, .1),
+    "claude-haiku-5-5": (.1, .5, .01), "claude-fable-5-2": (8, 40, .2),
+    "claude-opus-4-7": (5, 25, .5), "claude-opus-4-6": (5, 25, .5),
+    "claude-sonnet-4-6": (3, 15, .3), "claude-opus-4-5-20251101": (5, 25, .5),
+    "claude-sonnet-4-5-20250929": (3, 15, .3), "claude-haiku-4-5-20251001": (1, 5, .1),
+}
+
+
+def estimate(model, rec):
+    price = PRICES.get(model.removesuffix("[1m]"))
+    if not price or rec.get("speed") not in (None, "standard") or rec.get("tier") not in (None, "standard"):
+        return None
+    if not any(k in rec for k in FIELDS):
+        return None
+    inp, out, read = price
+    write = rec.get("cacheWrite", 0)
+    hour = min(write, rec.get("write1h", 0))
+    search = rec.get("webSearch", 0) * .01
+    return ((rec.get("input", 0) * inp + rec.get("output", 0) * out + rec.get("cacheRead", 0) * read
+             + (write - hour) * inp * 1.25 + hour * inp * 2) / 1_000_000 + search)
+
+
+def request_usage(raw):
+    out = counts(raw)
+    if not isinstance(raw, dict):
+        return out
+    if "input" in out:
+        # Cache counters are optional on message_start when caching was not used.
+        out.setdefault("cacheRead", 0)
+        out.setdefault("cacheWrite", 0)
+    cache = raw.get("cache_creation")
+    if isinstance(cache, dict) and number(cache.get("ephemeral_1h_input_tokens")) is not None:
+        out["write1h"] = cache["ephemeral_1h_input_tokens"]
+    tools = raw.get("server_tool_use")
+    if isinstance(tools, dict) and number(tools.get("web_search_requests")) is not None:
+        out["webSearch"] = tools["web_search_requests"]
+    for k, source in (("speed", "speed"), ("tier", "service_tier")):
+        if isinstance(raw.get(source), str):
+            out[k] = raw[source]
+    return out
+
+
 class Meter:
     def __init__(self):
         self.requests = {}
-        self.latest = self.streaming = None
-        self.started = None
-        self.elapsed = 0
+        self.streams = {}
+        self.latest = None
+        self.first = self.last_output = None
         self.final = None
+        self.settled = {}
         self.init_model = None
 
     def observe(self, frame):
-        if frame.get("type") == "result":
-            self.final = frame
-            return
-        if frame.get("parent_tool_use_id") or frame.get("isSidechain"):
-            return
         typ = frame.get("type")
+        if typ == "result":
+            self.final = frame
+            self.settle()
+            return
+        child = frame.get("parent_tool_use_id") or ("sidechain" if frame.get("isSidechain") else None)
         if typ == "system" and frame.get("subtype") == "init" and model_id(frame.get("model")):
             self.init_model = frame["model"]
         e = frame.get("event") if typ == "stream_event" else {}
@@ -89,79 +135,93 @@ class Meter:
             return
         event = e.get("type")
         if typ == "assistant" or event == "message_start":
+            if frame.get("error"):
+                return
             msg = (frame if typ == "assistant" else e).get("message")
             if not isinstance(msg, dict):
                 return
             key, model = msg.get("id"), msg.get("model")
-            if (
-                not isinstance(key, str)
-                or not 0 < len(key) <= 200
-                or not isinstance(model, str)
-                or not model_id(model)
-            ):
+            if not isinstance(key, str) or not key or not model_id(model) or model == "<synthetic>":
                 return
-            if key not in self.requests and len(self.requests) >= 2048:
-                return
-            if key not in self.requests:
+            if key not in self.requests and not child:
                 self.latest = key
             rec = self.requests.setdefault(key, {"model": model})
-            self.merge(rec, counts(msg.get("usage")))
-            if event == "message_start" and self.streaming != key:
-                self.streaming, self.started = key, time.monotonic()
-        elif event == "message_delta" and self.streaming:
-            self.merge(self.requests[self.streaming], counts(e.get("usage")))
-        elif event == "message_stop" and self.started is not None:
-            self.elapsed += time.monotonic() - self.started
-            self.started = self.streaming = None
+            if event == "message_start":
+                self.streams[child] = key
+                if self.first is None:
+                    self.first = time.monotonic()
+            self.merge(rec, request_usage(msg.get("usage")))
+        elif event == "message_delta" and child in self.streams:
+            self.merge(self.requests[self.streams[child]], request_usage(e.get("usage")))
+        elif event == "message_stop":
+            self.streams.pop(child, None)
+
+    def settle(self):
+        streaming = set(self.streams.values())
+        self.settled = {k: rec.copy() for k, rec in self.requests.items() if k not in streaming}
+
+    def merge(self, target, update):
+        # Delta usage is cumulative within one request. Replayed assistant
+        # blocks, partial zeroes and child streams must not double-count it.
+        if update.get("output", 0) > target.get("output", 0):
+            self.last_output = time.monotonic()
+        for k, v in update.items():
+            if type(v) is int:
+                target[k] = max(v, target.get(k, 0))
+            else:
+                target[k] = v
 
     @staticmethod
-    def merge(target, update):
-        # Some CLI versions replay a partial assistant message with initial zero counts.
-        for k, v in update.items():
-            target[k] = max(v, target.get(k, 0))
+    def sum_counts(rows):
+        return {k: sum(v.get(k, 0) for v in rows) for k in FIELDS if any(k in v for v in rows)}
 
     def snapshot(self):
         res = self.final or {}
-        out = {
-            k: sum(v[k] for v in self.requests.values())
-            for k in FIELDS
-            if self.requests and all(k in v for v in self.requests.values())
-        }
-        out.update(counts(res.get("usage")))
-        for name, field in [
-            ("reportedApiMs", "duration_api_ms"),
-            ("durationMs", "duration_ms"),
-        ]:
-            n = number(res.get(field), money=name == "costUsd")
-            if n is not None:
+        rows = list(self.requests.values())
+        out = self.sum_counts(rows)
+        for k, n in counts(res.get("usage")).items():
+            out[k] = max(n, out.get(k, 0))
+        if rows:
+            out["steps"] = len(rows)
+        for name, field in (("reportedApiMs", "duration_api_ms"), ("durationMs", "duration_ms")):
+            if (n := number(res.get(field))) is not None:
                 out[name] = n
-        if self.final is not None:
-            ledger = totals(
-                res.get("modelUsage"),
-                res.get("total_cost_usd"),
-                res.get("hasUnknownModelCost") is True,
-            )
-            if ledger:
-                out["reportedTotals"] = ledger
-        if self.final is None and self.requests:
-            elapsed = self.elapsed + (
-                time.monotonic() - self.started if self.started is not None else 0
-            )
-            if elapsed > 0:
-                out["liveMs"] = round(elapsed * 1000)
-        if self.requests:
-            out["steps"] = len(self.requests)
+        if self.first is not None and self.last_output is not None:
+            out["liveMs"] = max(1, round((self.last_output - self.first) * 1000))
+        ledger = totals(res.get("modelUsage"), res.get("total_cost_usd"), res.get("hasUnknownModelCost") is True)
+        if self.final is not None and ledger:
+            out["reportedTotals"] = ledger
+        pending = []
+        for key, orig in self.requests.items():
+            if before := self.settled.get(key):
+                delta = {k: n - before.get(k, 0) for k, n in orig.items()
+                         if type(n) is int and n > before.get(k, 0)}
+                if not delta:
+                    continue
+                if "write1h" in delta and "cacheWrite" not in delta:
+                    # The final usage supplied the TTL split for already seen tokens.
+                    delta["cacheWrite"] = 0
+                pending.append({**{k: orig[k] for k in ("model", "speed", "tier") if k in orig}, **delta})
+            else:
+                pending.append(orig)
+        if pending:
+            out["unsettledUsage"] = self.sum_counts(pending)
+            estimates = [estimate(r["model"], r) for r in pending if any(r.get(k, 0) for k in FIELDS)]
+            if any(v is not None for v in estimates):
+                out["estimatedCostUsd"] = round(sum(v for v in estimates if v is not None), 9)
+            if not all(v is not None for v in estimates):
+                out["estimateIncomplete"] = True
+        if res.get("hasUnknownModelCost") is True:
+            out["reportedCostIncomplete"] = True
         last = self.requests.get(self.latest, {})
-        if all(k in last for k in ("input", "cacheRead", "cacheWrite")):
-            out["contextUsed"] = last["input"] + last["cacheRead"] + last["cacheWrite"]
-            out["contextModel"] = last["model"]
-            models = res.get("modelUsage")
+        if "input" in last:
+            out["contextUsed"] = last["input"] + last.get("cacheRead", 0) + last.get("cacheWrite", 0)
+            out["contextOutput"] = last.get("output", 0)
             key = last["model"]
-            # The response echoes the wire model without [1m]. Only bind the
-            # tier from *this same process's* init, never a nearby ledger key.
             if self.init_model and self.init_model.lower().endswith("[1m]") and self.init_model[:-4] == key:
                 key = self.init_model
-                out["contextModel"] = key
+            out["contextModel"] = key
+            models = res.get("modelUsage")
             matched = models.get(key) if isinstance(models, dict) else None
             if isinstance(matched, dict) and number(matched.get("contextWindow")):
                 out["contextWindow"] = matched["contextWindow"]

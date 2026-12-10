@@ -54,6 +54,7 @@ scripts/verify_upgrade.py
 service.py
 skills_catalog.py
 store.py
+terminal_journal.py
 tests/offline_lab.py
 tests/test_attachments.py
 tests/test_browser.py

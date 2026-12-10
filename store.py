@@ -108,7 +108,7 @@ class Store:
                 "lastProject": None,
                 "fullAccessConfirmed": False,
                 **dict(self.db.execute(
-                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed')"
+                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed', 'detailsWidth')"
                 ).fetchall()),
             }
 
@@ -371,6 +371,37 @@ class Store:
                 d["meta"] = json.loads(d["meta"])
                 r["messages"].append(d)
             return r
+
+    def save_terminal(self, cid, sid, route, turns):
+        """Upsert only this lease's journal messages. Never replace earlier GUI history."""
+        projected = []
+        with self.lock, self.db:
+            chat = self.chat(cid)
+            if chat["native"] not in (None, sid):
+                return projected
+            title = chat["title"]
+            for anchor, prompt, when, text, last, state, note, meta in turns:
+                if title == "新对话" and not self.db.execute("select 1 from messages where chat=? limit 1", (cid,)).fetchone():
+                    title = " ".join(LINKS.sub(lambda m: "会话链接" if m["session"] else "引用消息", prompt).split())[:28] or title
+                user = str(uuid.uuid5(uuid.UUID(cid), anchor))
+                assistant = str(uuid.uuid5(uuid.UUID(cid), anchor + ":terminal"))
+                prompt_meta = {"source": "terminal", "nativeUser": anchor, "nativeSession": sid}
+                self.db.execute("""insert or ignore into messages(id,chat,role,text,files,state,note,created,quotes,meta)
+                                values(?,?,'user',?,'[]','done','',?,'[]',?)""", (user, cid, prompt, when, json.dumps(prompt_meta)))
+                self.db.execute("""insert into messages(id,chat,role,text,files,state,note,created,native_anchor,quotes,meta)
+                                values(?,?,'assistant',?,'[]',?,?,?,?,'[]',?) on conflict(id) do update set
+                                text=excluded.text,state=excluded.state,note=excluded.note,native_anchor=excluded.native_anchor,meta=excluded.meta""",
+                                (assistant, cid, text, state, note, when, last, json.dumps(meta)))
+                for mid, role, body, status, msg_note, m, fork in (
+                    (user, "user", prompt, "done", "", prompt_meta, False),
+                    (assistant, "assistant", text, state, note, meta, bool(last)),
+                ):
+                    projected.append({"id": mid, "role": role, "text": body, "files": [], "state": status,
+                                      "note": msg_note, "created": when, "quotes": [], "meta": m, "canFork": fork})
+            if projected:
+                self.db.execute("update chats set native=?,title=?,updated=max(updated,?),route_key=? where id=?",
+                                (sid, title, max(t[2] for t in turns), route, cid))
+        return projected
 
     def output(self, cid, mid, oid):
         with self.lock:

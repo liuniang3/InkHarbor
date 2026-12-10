@@ -32,7 +32,7 @@
 - Windows x64 源码运行：安装 Visual Studio 的 **使用 C++ 的桌面开发**和 Windows SDK、WebView2 Evergreen，运行 `./scripts/build-desktop.ps1` 后 `python inkharbor.py`。脚本从 NuGet 获取固定版本的 SDK 并验证 SHA-256，也可传 `-SdkPackage <已下载的 nupkg 或 zip>` 做离线构建。`scripts/build-windows.ps1` 自动构建、嵌入宿主并打包单 EXE。SDK 许可见 `packaging/notices` 和包内第三方许可。
 - `tests/test_desktop.py` 在临时用户配置和数据目录中运行，通过 Windows UI Automation 测真实 HWND、托盘原生菜单、跳转任务/快捷方式、关窗/恢复、CLI 续聊、附件、导出和生成中退出保护。须在已登录、未锁屏的交互式 Windows 桌面执行；依赖 `pywin32`、`pywinauto`。不要并行运行需要键盘焦点的桌面测试。
 
-1.9 起，「会话详情 → 原生终端」使用 Windows ConPTY 与本地打包的 xterm.js。不会弹出命令行窗口、运行任意可配置的 shell 或启动外部浏览器；切换面板、关闭窗口和 CLI 自然退出时释放所属终端。若窗口意外消失，无活动租约会超时回收。隐藏到托盘不等于退出。终端屏幕保存在内存中，不导出、持久化或作为提示词发送；CLI 自身的会话留存行为不变。
+1.9 起，「会话详情 → 原生终端」使用 Windows ConPTY 与本地打包的 xterm.js。不会弹出命令行窗口、运行任意可配置的 shell 或启动外部浏览器；切换面板或隐藏至托盘不会结束连接；在终端里退出 CLI、点击「结束终端连接」或退出墨港才释放本机终端。连接已有后台 worker 时仅退出查看端。终端屏幕保存在内存中，不导出、持久化或作为提示词发送；CLI 自身的会话留存行为不变。
 
 ### 安装与快捷方式（1.10 起）
 
