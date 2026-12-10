@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { MessageImages } from "./ImagePreview.jsx";
 
 const fields = {
   command: "命令", description: "说明", file_path: "文件", notebook_path: "笔记本", path: "目录",
@@ -9,7 +10,7 @@ const fields = {
 const todo = { pending: "待办", in_progress: "进行中", completed: "已完成" };
 const seconds = ms => `${(Math.max(0, ms) / 1000).toFixed(1)} 秒`;
 
-function Rows({ rows, byParent, seen }) {
+function Rows({ rows, byParent, seen, chat }) {
   return <ol>{rows.filter(row => !seen.has(row.id)).map(row => {
     const next = new Set([...seen, row.id]);
     const children = byParent.get(row.id);
@@ -22,12 +23,13 @@ function Rows({ rows, byParent, seen }) {
       {row.todosOmitted > 0 && <small>另有 {row.todosOmitted} 项未显示</small>}
       {row.preview && (row.kind === "thinking" ? <details><summary>查看思考片段</summary><pre>{row.preview}</pre></details> : <pre>{row.preview}</pre>)}
       {row.output && <pre aria-label="工具输出预览">{row.output}</pre>}
-      {children?.length > 0 && seen.size < 12 && <Rows rows={children} byParent={byParent} seen={next} />}
+      <MessageImages chat={chat} images={row.images}/>
+      {children?.length > 0 && seen.size < 12 && <Rows rows={children} byParent={byParent} seen={next} chat={chat} />}
     </li>;
   })}</ol>;
 }
 
-export function Activity({ value, running, awaitingApproval }) {
+export function Activity({ value, running, awaitingApproval, chat }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!running) return;
@@ -55,6 +57,6 @@ export function Activity({ value, running, awaitingApproval }) {
   return <details className="turnActivity" key={running ? "live" : "settled"} open={running || undefined}>
     <summary>CLI 活动{running ? ` · ${step}` : ` · ${rows.length} 条事件`}{Number.isFinite(value.startedAt) && ` · ${seconds(running ? now - value.startedAt : value.elapsedMs ?? 0)}`}</summary>
     {value.truncated && <p>较早活动或较长输出已截断。</p>}
-    <Rows rows={roots} byParent={byParent} seen={new Set()} />
+    <Rows rows={roots} byParent={byParent} seen={new Set()} chat={chat} />
   </details>;
 }

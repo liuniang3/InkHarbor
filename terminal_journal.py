@@ -6,12 +6,14 @@ import time
 
 from activity import Activity
 from diagnostics import clean
+from uuid import uuid4
 from metrics import Meter, model_id, totals
+from output_files import OutputTracker, snapshot as file_snapshot
 from native_history import UUID, local_entry, stamp, transcript_paths, visible
 
 # Skip transport/auth/config records without decoding them. Native output is
 # projected to the same text, usage and activity fields as the print channel.
-_RECORD = re.compile(rb'"type"\s*:\s*"(?:user|assistant|system|cost-state)"')
+_RECORD = re.compile(rb'"type"\s*:\s*"(?:user|assistant|system|cost-state|queue-operation)"')
 _IGNORE = re.compile(rb'"type"\s*:\s*"api-request[^" ]*"')
 _COMMAND = re.compile(r"<command-name>([^<]+)</command-name>.*?(?:<command-args>(.*?)</command-args>)?$", re.S)
 _CONTEXT = re.compile(r"\*\*Model:\*\*\s*(\S+).*?\*\*Tokens:\*\*\s*([\d.,]+[kKmM]?)\s*/\s*([\d.,]+[kKmM]?)", re.S)
@@ -82,16 +84,22 @@ class Tail:
                 item = json.loads(line)
             except (ValueError, RecursionError):
                 return None
-            if isinstance(item, dict) and item.get("type") in ("user", "assistant", "system", "cost-state"):
+            if isinstance(item, dict) and item.get("type") in ("user", "assistant", "system", "cost-state", "queue-operation"):
                 return item
 
 
 class Turn:
-    def __init__(self, uid, body, when, access, *, slash=None):
+    def __init__(self, uid, body, when, access, *, slash=None, capture_images=None, tracker=None, images=()):
         self.uid, self.body, self.when, self.access = uid, body, when, access
         self.slash = slash
         self.meter = Meter()
-        self.activity = Activity()
+        self.activity = Activity(capture_images)
+        self.images, self.tracker = images, tracker
+        self.outputs = []
+        self.inputs = []
+        self.queue_group = None
+        self.notice = False
+        self.has_main_frame = False
         self.text = {}
         self.anchor = None
         self.last = None
@@ -108,8 +116,12 @@ class Turn:
         event = {"type": row["type"], "message": msg, "parent_tool_use_id": child, "error": error}
         self.meter.observe(event)
         self.activity.feed(event)
+        if self.tracker:
+            self.tracker.feed({**event, "tool_use_result": row.get("toolUseResult")})
         if row["type"] != "assistant":
             return
+        if not child:
+            self.has_main_frame = True
         if error and not child:
             self.state = "error"
             self.note = clean(visible(msg.get("content")), 1200) or "Claude Code 返回错误。"
@@ -124,6 +136,8 @@ class Turn:
             self.state = state
         if self.activity.finished is None:
             self.activity.finish(stopped=self.state == "stopped")
+        if self.state == "done" and self.tracker and not self.outputs:
+            self.outputs = self.tracker.finish("\n\n".join(self.text.values()))
 
     def projection(self, sid, route, context):
         metric = self.meter.snapshot()
@@ -143,13 +157,26 @@ class Turn:
             activity["phase"] = "background"
         meta = {**metric, "activity": activity, "source": "terminal", "nativeSession": sid,
                 "metricRoute": route, **({"slash": self.slash} if self.slash else {}),
-                **({"access": self.access} if isinstance(self.access, str) else {})}
-        return (self.uid, self.body, self.when, "\n\n".join(self.text.values()), self.anchor, self.state, self.note, meta)
+                **({"access": self.access} if isinstance(self.access, str) else {}),
+                **({"outputs": self.outputs} if self.outputs else {})}
+        record = (self.uid, self.body, self.when, "\n\n".join(self.text.values()), self.anchor, self.state, self.note, meta)
+        # Plain legacy-shaped turns remain readable; an input group carries the
+        # separate rows needed for real native coalescing and queue receipts.
+        if self.notice or len(self.inputs) > 1 or self.inputs and self.inputs[0]["id"] != self.inputs[0]["native"]:
+            return (*record, self.images, self.inputs, self.notice)
+        return (*record, self.images) if self.images else record
 
 
 class TerminalJournal:
-    def __init__(self, folder, sid, route):
+    def __init__(self, folder, sid, route, *, capture_images=None, track_outputs=False):
         self.folder, self.sid, self.route = folder, sid, route
+        self.capture_images = capture_images
+        self.uploads = {}
+        self.waiting_inputs = []
+        self.input_changes = {}
+        self.next_notice = None
+        self.track_outputs = track_outputs
+        self.baseline = file_snapshot(folder) if track_outputs else None
         self.main = None
         self.agents = {}
         self.agent_turns = {}
@@ -175,12 +202,63 @@ class TerminalJournal:
                     if p not in self.agents and local_entry(p, stat.S_ISREG):
                         self.agents[p] = Tail(p, existing)
 
-    def new(self, row, text, slash=None):
+    def picture_refs(self, blocks, text):
+        uploaded = [v for k, v in self.uploads.copy().items() if k in text]
+        stored = self.capture_images(blocks) if self.capture_images else []
+        return list({i["id"]: i for i in [*stored, *uploaded]}.values())
+
+    def queue_record(self, row):
+        if row.get("sessionId") != self.sid:
+            return
+        body = row.get("content")
+        text = visible(body)
+        op = row.get("operation")
+        if op == "enqueue":
+            images = self.picture_refs(body, text)
+            if not text and not images:
+                return
+            item = {"id": str(uuid4()), "native": None, "state": "queued", "text": text, "images": images,
+                    "when": stamp(row.get("timestamp")) or int(time.time() * 1000)}
+            self.waiting_inputs.append(item)
+            self.input_changes[item["id"]] = item
+        elif op in ("remove", "clear", "removeAll"):
+            for item in self.waiting_inputs[:]:
+                if op != "remove" or item["text"] == text:
+                    self.waiting_inputs.remove(item)
+                    self.input_changes[item["id"]] = {**item, "state": "stopped", "note": "已从原生队列移除。"}
+                    if op == "remove":
+                        break
+
+    def new(self, row, text, slash=None, images=(), notice=False):
+        if not notice:
+            self.next_notice = None
+        when = stamp(row.get("timestamp")) or int(time.time() * 1000)
+        candidate = None
+        group = None
+        if row.get("promptSource") == "queued" and not notice:
+            position = row.get("turnPosition")
+            if isinstance(position, dict) and all(type(position.get(k)) is int for k in ("turnIndex", "promptIndex")):
+                group = (position["turnIndex"], position["promptIndex"])
+            candidate = next((item for item in self.waiting_inputs if item["text"].strip() == text.strip()), None)
+            if candidate:
+                self.waiting_inputs.remove(candidate)
+        item = {"id": candidate["id"] if candidate else row["uuid"], "native": row["uuid"], "state": "done",
+                "text": candidate["text"] if candidate else text, "when": candidate["when"] if candidate else when,
+                "images": (images or candidate["images"]) if candidate else images}
+        if group and self.turn and group == self.turn.queue_group and not self.turn.has_main_frame:
+            self.turn.inputs.append(item)
+            self.changed.add(self.turn)
+            return self.turn
         if self.turn and not self.turn.activity.tasks:
             self.turn.finish()
             self.changed.add(self.turn)
-        when = stamp(row.get("timestamp")) or int(time.time() * 1000)
-        turn = self.turns_by_id[row["uuid"]] = Turn(row["uuid"], text, when, row.get("permissionMode"), slash=slash)
+        tracker = OutputTracker(self.folder, True, baseline=self.baseline) if self.track_outputs else None
+        turn = self.turns_by_id[row["uuid"]] = Turn(item["id"], item["text"], item["when"], row.get("permissionMode"), slash=slash,
+                                                    capture_images=self.capture_images, tracker=tracker, images=item["images"])
+        turn.queue_group = group
+        turn.notice = notice
+        if not notice:
+            turn.inputs.append(item)
         self.changed.add(turn)
         self.turn = turn
         return turn
@@ -211,6 +289,10 @@ class TerminalJournal:
         typ = row.get("type")
         turn = self.turn
         if row.get("sessionId") != self.sid or (not child and row.get("isSidechain")):
+            return
+        if typ == "queue-operation":
+            if not child:
+                self.queue_record(row)
             return
         uid = row.get("uuid")
         if not isinstance(uid, str) or not UUID.fullmatch(uid) or uid in self.seen:
@@ -259,6 +341,8 @@ class TerminalJournal:
                     if not turn.activity.tasks and (turn is not self.turn or turn.state != "running"):
                         turn.finish()
                     self.changed.add(turn)
+                if self.turn and self.turn.state != "running":
+                    self.next_notice = row
                 return
             result = row.get("toolUseResult")
             if turn and isinstance(result, dict) and result.get("isAsync") and isinstance(result.get("agentId") or result.get("taskId") or result.get("backgroundTaskId"), str):
@@ -273,13 +357,27 @@ class TerminalJournal:
         if child is None and typ == "user" and not any(row.get(k) for k in
                 ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly")) and isinstance(msg, dict):
             is_result = isinstance(blocks, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
-            if not is_result and (text := visible(blocks)):
+            if not is_result:
+                text = visible(blocks)
+                # An interactive Skill is journaled as a visible user prompt
+                # wrapped in native command tags, not as a local_command event.
+                slash = None
+                if isinstance(blocks, str) and blocks.startswith("<command-message>") and row.get("turnPosition"):
+                    if match := _COMMAND.search(blocks):
+                        name, args = match.groups()
+                        text, slash = name + (" " + args if args else ""), name.lstrip("/")
+                images = self.picture_refs(blocks, text)
+                if not text and not images:
+                    return
                 if turn and text in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
                     turn.finish("stopped")
                     self.changed.add(turn)
                     return
-                self.new(row, text)
+                self.new(row, text, slash=slash, images=images)
                 return
+        if not child and typ == "assistant" and self.next_notice:
+            notice, self.next_notice = self.next_notice, None
+            turn = self.new(notice, "", notice=True)
         if not turn:
             return
         if child:
@@ -327,6 +425,9 @@ class TerminalJournal:
             self.settle(*checkpoint)
         busy = status in ("busy", "running", "working", "waiting", "waiting_for_input", "needs_attention", "blocked")
         if closing:
+            for item in self.waiting_inputs:
+                self.input_changes[item["id"]] = {**item, "state": "stopped", "note": "CLI 未开始处理；正文已保留。"}
+            self.waiting_inputs.clear()
             for turn in self.turns_by_id.values():
                 if turn.state == "running" or turn.activity.tasks:
                     turn.finish("stopped")
@@ -340,6 +441,11 @@ class TerminalJournal:
             self.turn.finish("stopped" if interrupted else "done")
             self.changed.add(self.turn)
         self.last_busy = busy
-        result = [t.projection(self.sid, self.route, self.context) for t in sorted(self.changed, key=lambda t:t.when)]
+        # Queue receipts alone contain no reply. If a receipt and its native
+        # user row arrived in the same poll, the later turn projection upserts it.
+        result = [*self.input_changes.values(), *(t.projection(self.sid, self.route, self.context)
+                    for t in sorted(self.changed, key=lambda t:t.when))]
+        result.sort(key=lambda row: row["when"] if isinstance(row, dict) else row[2])
+        self.input_changes.clear()
         self.changed.clear()
         return result

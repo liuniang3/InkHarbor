@@ -54,7 +54,8 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             # The final text can arrive before the CLI exits; wait until the
             # current native turn really finished, not merely until text appeared.
             expect(access).to_be_enabled(timeout=18000)
-            assert not lab.api("health")["busy"]
+            from test_turn_recovery import wait_for
+            wait_for(lambda: not lab.api("health")["busy"], 15)
 
             # Direct typing before any catalogue has loaded also dispatches natively.
             page.reload()
@@ -115,6 +116,7 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             assert (project / "full.txt").is_file()
             expect(dialog).to_have_count(0)
 
+            wait_for(lambda: not lab.api("health")["busy"], 15)
             # A pasted command with the screenshot's two leading spaces must
             # not be sent as ordinary chat (or executed without a choice).
             before = len(lab.mock.calls)
@@ -129,10 +131,12 @@ def test_skills_and_permission_modes_in_browser(tmp_path):
             assert len(lab.mock.calls) == before
             run_skill.click()
             expect(page.get_by_text("Claude Code · /project-skill-qa", exact=True)).to_have_count(2, timeout=24000)
+            expect(page.get_by_text("原生技能验收：已加载技能。", exact=True)).to_have_count(3, timeout=24000)
             expect(access).to_be_enabled(timeout=18000)
             assert len(lab.mock.calls) == before + 1 and lab.mock.calls[-1]["skill_multiline_argument"]
             assert lab.api("chats/" + row["id"])["messages"][-1]["meta"]["access"] == "bypassPermissions"
 
+            wait_for(lambda: not lab.api("health")["busy"], 15)
             box.fill(LITERAL_SKILL_DRAFT)
             plain.click()
             expect(page.get_by_text("字面 Skill 验收：仅按原文发送。", exact=True)).to_be_visible(timeout=20000)

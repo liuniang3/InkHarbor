@@ -25,6 +25,20 @@ def now():
     return int(time.time() * 1000)
 
 
+def order_messages(rows):
+    """Keep user send order, inserting each native reply below its acknowledged input."""
+    users = {row["id"] for row in rows if row["role"] == "user"}
+    replies = {}
+    base = []
+    for row in rows:
+        target = row.get("meta", {}).get("replyTo") if row["role"] == "assistant" else None
+        if isinstance(target, str) and target in users:
+            replies.setdefault(target, []).append(row)
+        else:
+            base.append(row)
+    return [item for row in base for item in (row, *replies.get(row["id"], ()))]
+
+
 class Store:
     def __init__(self, path):
         self.lock = threading.RLock()
@@ -370,53 +384,85 @@ class Store:
                 d["quotes"] = json.loads(d["quotes"])
                 d["meta"] = json.loads(d["meta"])
                 r["messages"].append(d)
+            r["messages"] = order_messages(r["messages"])
             return r
 
     def save_terminal(self, cid, sid, route, turns):
-        """Upsert only this lease's journal messages. Never replace earlier GUI history."""
-        projected = []
+        """Upsert native input receipts and replies without replacing any earlier GUI row."""
+        projected = {}
+        chat_uuid = uuid.UUID(cid)
+
+        def user_id(anchor):
+            return str(uuid.uuid5(chat_uuid, anchor))
+
+        def persist(mid, role, text, when, state, note, meta, anchor=None):
+            self.db.execute("""insert into messages(id,chat,role,text,files,state,note,created,native_anchor,quotes,meta)
+                values(?,?,?,?,'[]',?,?,?,?,'[]',?) on conflict(id) do update set
+                text=excluded.text,state=excluded.state,note=excluded.note,native_anchor=excluded.native_anchor,meta=excluded.meta""",
+                (mid, cid, role, text, state, note, when, anchor, json.dumps(meta)))
+            projected[mid] = {"id": mid, "role": role, "text": text, "state": state, "note": note, "created": when,
+                              "files": [], "quotes": [], "meta": meta, "canFork": bool(anchor)}
+
+        def input_row(item, merged=None):
+            nonlocal title, latest
+            text, when = item["text"], item["when"]
+            latest = max(latest, when)
+            if title == "新对话" and text:
+                title = " ".join(LINKS.sub(lambda m: "会话链接" if m["session"] else "引用消息", text).split())[:28] or title
+            meta = {"source": "terminal", "nativeSession": sid,
+                    **({"nativeUser": item["native"]} if item["native"] else {}),
+                    **({"images": item["images"]} if item["images"] else {}),
+                    **({"mergedInto": merged} if merged else {})}
+            persist(user_id(item["id"]), "user", text, when, item["state"], item.get("note", ""), meta)
+
         with self.lock, self.db:
             chat = self.chat(cid)
             if chat["native"] not in (None, sid):
-                return projected
-            title = chat["title"]
-            for anchor, prompt, when, text, last, state, note, meta in turns:
-                if title == "新对话" and not self.db.execute("select 1 from messages where chat=? limit 1", (cid,)).fetchone():
-                    title = " ".join(LINKS.sub(lambda m: "会话链接" if m["session"] else "引用消息", prompt).split())[:28] or title
-                user = str(uuid.uuid5(uuid.UUID(cid), anchor))
-                assistant = str(uuid.uuid5(uuid.UUID(cid), anchor + ":terminal"))
-                prompt_meta = {"source": "terminal", "nativeUser": anchor, "nativeSession": sid}
-                self.db.execute("""insert or ignore into messages(id,chat,role,text,files,state,note,created,quotes,meta)
-                                values(?,?,'user',?,'[]','done','',?,'[]',?)""", (user, cid, prompt, when, json.dumps(prompt_meta)))
-                self.db.execute("""insert into messages(id,chat,role,text,files,state,note,created,native_anchor,quotes,meta)
-                                values(?,?,'assistant',?,'[]',?,?,?,?,'[]',?) on conflict(id) do update set
-                                text=excluded.text,state=excluded.state,note=excluded.note,native_anchor=excluded.native_anchor,meta=excluded.meta""",
-                                (assistant, cid, text, state, note, when, last, json.dumps(meta)))
-                for mid, role, body, status, msg_note, m, fork in (
-                    (user, "user", prompt, "done", "", prompt_meta, False),
-                    (assistant, "assistant", text, state, note, meta, bool(last)),
-                ):
-                    projected.append({"id": mid, "role": role, "text": body, "files": [], "state": status,
-                                      "note": msg_note, "created": when, "quotes": [], "meta": m, "canFork": fork})
+                return []
+            title, latest = chat["title"], 0
+            for entry in turns:
+                if isinstance(entry, dict):
+                    input_row(entry)
+                    continue
+                anchor, prompt, when, text, last, state, note, meta = entry[:8]
+                images = entry[8] if len(entry) > 8 else ()
+                group = entry[9] if len(entry) > 9 else [{"id": anchor, "native": anchor, "text": prompt,
+                         "when": when, "images": images, "state": "done"}]
+                target = user_id(group[-1]["id"]) if group else None
+                for item in group:
+                    input_row(item, target if item != group[-1] else None)
+                meta = {**meta, **({"replyTo": target} if target else {})}
+                mid = str(uuid.uuid5(chat_uuid, anchor + ":terminal"))
+                persist(mid, "assistant", text, when, state, note, meta, last)
+                latest = max(latest, when)
             if projected:
                 self.db.execute("update chats set native=?,title=?,updated=max(updated,?),route_key=? where id=?",
-                                (sid, title, max(t[2] for t in turns), route, cid))
-        return projected
+                                (sid, title, latest, route, cid))
+        return list(projected.values())
 
-    def stream_row(self, cid, role, text="", *, mid=None, state="running", files=(), meta=None):
+    def stream_row(self, cid, role, text="", *, mid=None, state="running", files=(), meta=None, quotes=()):
         row = dict(id=mid or uid(), role=role, text=text, state=state, note="", created=now(),
-                   files=list(files), quotes=[], meta=meta or {}, canFork=False)
+                   files=list(files), quotes=list(quotes), meta=meta or {}, canFork=False)
         with self.lock, self.db:
             self.db.execute("""insert into messages(id,chat,role,text,files,state,note,created,quotes,meta)
-                values(?,?,?,?,?,?,'',?,'[]',?)""", (row['id'], cid, role, text, json.dumps(row['files']),
-                state, row['created'], json.dumps(row['meta'])))
+                values(?,?,?,?,?,?,'',?,?,?)""", (row['id'], cid, role, text, json.dumps(row['files']),
+                state, row['created'], json.dumps(row['quotes']), json.dumps(row['meta'])))
         return row
 
-    def stream_input_state(self, mid, state, note="", native=None):
+    def save_model_option(self, cid, key, value):
+        column = {"model": "model", "effort": "effort"}[key]
+        with self.lock, self.db:
+            self.db.execute(f"update chats set {column}=? where id=?", (value, cid))
+
+    def stream_input_state(self, mid, state, note="", *, native=None, merged=None, anchor=None):
         with self.lock, self.db:
             self.db.execute("update messages set state=?,note=? where id=?", (state, note, mid))
             if native:
-                self.mark_user_native(mid, native)
+                self.mark_user_native(mid, native, anchor=anchor)
+            if merged:
+                self.db.execute("update messages set meta=json_set(meta,'$.mergedInto',?) where id=?", (merged, mid))
+            row = self.db.execute("select meta from messages where id=?", (mid,)).fetchone()
+            return {"id": mid, "state": state, "note": note, "meta": json.loads(row["meta"])} if row else None
 
     def output(self, cid, mid, oid):
         with self.lock:
@@ -463,7 +509,7 @@ class Store:
             native = msg['native_session'] or (chat['native'] if anchor else None)
             return {**dict(chat), "sessions": [native] if native else [], "anchor": anchor}
 
-    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="manual", additions=()):
+    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="manual", additions=(), images=()):
         mid = uid()
         stamp = now()
         meta = {**({"slash": slash} if slash else {}), **({"skill": skill} if skill else {}),
@@ -504,7 +550,8 @@ class Store:
                         "",
                         stamp,
                         json.dumps(quotes),
-                        json.dumps({"sendAdditions": additions} if additions else {}, ensure_ascii=False),
+                        json.dumps({**({"sendAdditions": additions} if additions else {}),
+                                    **({"images": images} if images else {})}, ensure_ascii=False),
                     ),
                     (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps(meta)),
                 ],
@@ -518,10 +565,10 @@ class Store:
                 (cid, cid, assistant)).fetchone()
             return row["id"] if row else None
 
-    def mark_user_native(self, mid, native):
+    def mark_user_native(self, mid, native, *, anchor=None):
         with self.lock, self.db:
             self.db.execute("update messages set meta=json_set(meta,'$.nativeSession',?,'$.nativeUser',?) where id=?",
-                            (native, mid, mid))
+                            (native, anchor or mid, mid))
 
     def save(self, cid, mid, text, state, note, native=None, anchor=None, meta=None):
         with self.lock, self.db:

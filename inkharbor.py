@@ -9,6 +9,7 @@ from quota import PORTAL
 from desktop_host import ACTIONS, Desktop, activate_existing
 from service import Desk
 from attachments import MAX_TURN_BODY
+from image_preview import IMAGE_ID, image_type
 from update_install import Updater, acknowledge, finish_update, status_file
 
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "web"
@@ -52,19 +53,37 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, code, body=b"", mime="application/json; charset=utf-8"):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.headers_for(code, mime, len(body))
+        self.wfile.write(body)
+
+    def headers_for(self, code, mime, length):
         self.send_response(code)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; sandbox" if mime.startswith("image/") else
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob: https: http:; font-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'",
         )
         self.end_headers()
-        self.wfile.write(body)
+
+    def serve_image(self, path):
+        import shutil
+        try:
+            fp = path.open("rb")
+        except OSError:
+            raise Problem("找不到图片。", 404) from None
+        with fp:
+            mime = image_type(fp.read(8192), path.name)
+            if not mime:
+                raise Problem("不是可预览的图片。", 404)
+            fp.seek(0)
+            self.headers_for(200, mime, os.fstat(fp.fileno()).st_size)
+            shutil.copyfileobj(fp, self.wfile)
 
     def body(self, max_size=800_000):
         if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
@@ -256,6 +275,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(201, {"id": d.fork(m[1], self.body())})
                 if m[2] == "identity" and method == "GET":
                     return self.reply(200, d.store.identity(m[1]))
+            m = re.fullmatch("/api/chats/" + UUID + "/images/(" + IMAGE_ID + "|local)", p)
+            if m and method == "GET":
+                options = (dict(source=parse_qs(u.query).get("src", [""])[0]) if m[2] == "local" else dict(digest=m[2]))
+                return self.serve_image(d.preview_path(m[1], **options))
+            m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID + "/outputs/" + UUID + "/image", p)
+            if m and method == "GET":
+                return self.serve_image(d.preview_path(m[1], mid=m[2], output=m[3]))
             m = re.fullmatch("/api/chats/" + UUID + "/messages/" + UUID, p)
             if m and method == "GET":
                 return self.reply(200, d.store.reference(m[1], m[2]))
@@ -266,6 +292,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem("输出文件请求无效。")
                 d.open_output(*m.groups(), confirm=data.get("confirm") is True)
                 return self.reply(200, {"ok": True})
+            m = re.fullmatch("/api/chats/" + UUID + "/options", p)
+            if m and method == "POST":
+                return self.reply(200, d.live_option(m[1], self.body()))
             m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
             if m and method == "POST":
                 return self.reply(202, {"run": d.submit(m[1], self.body(MAX_TURN_BODY))})

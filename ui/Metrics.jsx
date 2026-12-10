@@ -72,6 +72,35 @@ export function sessionMetrics(messages, selection, savedSelection, contextChann
     sums,
   };
 }
+function ContextRing({ pct }) {
+  return <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" className="ringTrack"/>{pct !== null && <circle cx="10" cy="10" r="7.5" className="ringValue" pathLength="100" strokeDasharray={`${Math.min(pct,100)} 100`} transform="rotate(-90 10 10)"/>}</svg>;
+}
+
+// This receipt follows the reply, whereas the bar below the composer always
+// represents the whole session. The CLI's cost checkpoint is cumulative.
+export function ReplyUsage({ value: m, running }) {
+  if (!m || ![m.input, m.output, m.contextUsed, m.estimatedCostUsd, m.reportedTotals?.costUsd].some(good)) return null;
+  const ms = m.liveMs || m.durationMs;
+  const speed = good(m.output) && ms > 0 ? +(1000 * m.output / ms).toFixed(1) : null;
+  const input = good(m.input) ? m.input + (m.cacheRead || 0) + (m.cacheWrite || 0) : null;
+  const used = good(m.contextUsed) ? m.contextUsed + (running ? m.contextOutput || 0 : 0) : null;
+  const cap = m.contextWindow;
+  const pct = good(used) && cap > 0 ? 100 * used / cap : null;
+  const reported = m.reportedTotals?.costUsd, pending = m.estimatedCostUsd;
+  const cost = good(reported) ? reported + (good(pending) ? pending : 0) : pending ?? m.replyEstimatedCostUsd;
+  const approximate = !good(reported) || good(pending) || m.reportedCostIncomplete;
+  return <div className="replyUsage" role="group" aria-label="此回复用量">
+    <span className="contextBadge" title={`上下文：已用 ${fmt(used)} tokens · 上限 ${cap > 0 ? fmt(cap) + " tokens" : "CLI 未报告"}`}>
+      <ContextRing pct={pct}/>{pct === null ? `${short(used)} ctx` : percent(used, cap)}
+    </span>
+    <span>{speed ?? "—"} tok/s</span>
+    <span title={good(reported) ? "原生 CLI 报告的累计 API 费用，不是实扣" : "按这条回复的用量和模型费率估算，不是实扣"}>
+      {good(reported) ? "累计 API" : "API"} {good(cost) ? `${approximate ? "≈" : ""}$${+cost.toFixed(6)}` : "—"}
+    </span>
+    <span>缓存命中 {percent(m.cacheRead, input)}</span>
+  </div>;
+}
+
 export function Metrics({ detail, selection, selectedLabel, resolvedModel, contextChannel, canRead, readContext }) {
   const [panel, setPanel] = useState(""), [hover, setHover] = useState(false);
   const [reading, setReading] = useState(false), [sample, setSample] = useState(null), [error, setError] = useState("");
@@ -104,7 +133,7 @@ export function Metrics({ detail, selection, selectedLabel, resolvedModel, conte
     <button className="contextBadge" type="button" aria-label={`上下文占用 ${text}`} aria-describedby={contextOpen ? tooltip : undefined} aria-expanded={contextOpen}
       onPointerEnter={e => {if(e.pointerType !== "touch") setHover(true);}} onPointerLeave={() => setHover(false)} onFocus={() => setHover(true)} onBlur={() => setHover(false)}
       onClick={() => {setHover(false); setPanel(panel === "context" ? "" : "context");}}>
-      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" className="ringTrack"/>{pct !== null && <circle cx="10" cy="10" r="7.5" className="ringValue" pathLength="100" strokeDasharray={`${Math.min(pct,100)} 100`} transform="rotate(-90 10 10)"/>}</svg>{text}
+      <ContextRing pct={pct}/>{text}
     </button>
     <button type="button" className="meterSummary" aria-label="用量明细" aria-expanded={panel === "usage"} onClick={() => {setHover(false);setPanel(panel === "usage" ? "" : "usage");}}>
       <span>{good(m.speed) ? +m.speed.toFixed(1) : "—"} tok/s</span><span className="meterCost">API {priced && good(m.cost) ? "≈" : ""}{cost}</span><span className="meterHit">缓存命中 {m.hit}</span><span aria-hidden="true">⋯</span>

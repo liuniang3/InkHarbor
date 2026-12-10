@@ -40,7 +40,8 @@ def text_content(content):
 
 
 class Activity:
-    def __init__(self):
+    def __init__(self, capture_images=None):
+        self.capture_images = capture_images
         self.started = time.monotonic()
         self.started_at = int(time.time() * 1000)
         self.rows = OrderedDict()
@@ -137,8 +138,11 @@ class Activity:
                 if b.get('type') == 'tool_result' and (tid := ident(b.get('tool_use_id'))):
                     key = 'tool:' + tid
                     row = self.rows.get(key, {})
+                    body = b.get('content')
+                    images = self.capture_images(body) if self.capture_images else []
                     self.add(key, row.get('kind', 'tool'), row.get('label', '工具结果'), parent,
-                             '失败' if b.get('is_error') else '成功', {'output': text_content(b.get('content'))})
+                             '失败' if b.get('is_error') else '成功',
+                             {'output': text_content(body), **({'images': images} if images else {})})
         elif typ == 'assistant' and item.get('error'):
             value = clean(str(item['error']) + '\n' + text_content(msg.get('content')), 800)
             self.add(None, 'error', '上游限流' if rate_limited(value) else 'API 错误', parent, '失败', {'preview': value})

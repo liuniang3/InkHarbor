@@ -166,6 +166,8 @@ def cli_info(workspace, efforts=None, features=None, permissions=None):
                 features.add("slash")
             if all(flag in helptext for flag in ("--input-format", "stream-json", "--settings", "--no-session-persistence")):
                 features.add("skills")
+        if features is not None and tuple(map(int, version.group(0).split("."))) >= (2, 1, 337):
+            features.add("live-options")
         if permissions is not None and all(flag in helptext for flag in ("--permission-prompt-tool", "--input-format", "stream-json")):
             permissions.update(discover_permissions(helptext))
         return cmd, version.group(0)
@@ -246,10 +248,10 @@ def cli_args(cmd, native_id, resumed, model, effort="auto", project=False, fork=
 
 
 class Transcript:
-    def __init__(self, access="manual"):
+    def __init__(self, access="manual", capture_images=None):
         self.access = access
         self.meter = Meter()
-        self.activity = Activity()
+        self.activity = Activity(capture_images)
         self.parts = OrderedDict()
         self.child_parts = OrderedDict()
         self.current = "_"

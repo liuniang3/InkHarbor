@@ -63,3 +63,26 @@
 .nativeQuestion {display:grid;gap:4px;margin-bottom:10px}.nativeQuestion input{width:100%}
 
 .composerSendActions{display:flex;align-items:center;gap:6px;flex-shrink:0}.backgroundStatus{font-size:12px;color:var(--muted);margin:3px 4px}.backgroundStatus summary{cursor:pointer}.backgroundStatus>div{display:flex;align-items:center;gap:8px}.backgroundStatus>div span{overflow-wrap:anywhere}
+
+.replyUsage {display:flex;align-items:center;flex-wrap:wrap;gap:2px 9px;color:var(--muted);font:11px/1.35 system-ui,sans-serif;margin:2px 0}
+.replyUsage .contextBadge {padding:0}
+.replyUsage .contextBadge svg {width:14px;height:14px}
+
+/* Images use authenticated blob URLs for local files and ordinary img requests for web URLs. */
+.imageThumb {display:inline-grid;place-items:center;vertical-align:middle;max-width:100%;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);cursor:zoom-in;overflow:hidden;min-width:62px;min-height:48px}
+.imageThumb:hover,.imageThumb:focus-visible {outline:2px solid var(--green);outline-offset:2px}
+.imageThumb img {display:block;width:auto;height:auto;max-width:min(168px,100%);max-height:112px;object-fit:contain}
+.imageThumb .imageFallback {display:flex;align-items:center;gap:5px;padding:7px;font-size:12px;overflow-wrap:anywhere}
+.messageImages {display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 2px}
+.markdownImage img {max-width:min(275px,100%);max-height:175px}
+.previewOutputCard {display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap}
+.dshShell .chips > .draftImageChip {display:inline-flex;align-items:flex-start;gap:2px;padding:3px;background:transparent;border:0;max-width:135px}
+.draftImageChip .imageThumb img {max-width:92px;max-height:58px}
+.imageViewer {color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:0;width:min(94vw,1150px);height:min(88dvh,850px);max-width:none;max-height:none}
+.imageViewer[open] {display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+.imageViewer::backdrop {background:#1118}
+.imageViewer header,.imageViewer footer {display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 12px}
+.imageViewer header strong {margin-right:auto;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.imageViewer header button,.imageViewer footer button {display:grid;place-items:center;min-width:36px;min-height:34px;border:1px solid var(--line);border-radius:7px;background:transparent;color:inherit}
+.imageViewerStage {background:color-mix(in srgb,var(--ink) 7%,var(--bg));overflow:auto;padding:10px;display:flex;align-items:safe center;justify-content:safe center}
+.imageViewerStage img {display:block;flex:none;object-fit:contain;max-width:100%;max-height:100%;height:auto}

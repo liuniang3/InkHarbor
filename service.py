@@ -3,6 +3,7 @@
 import json, os, queue, re, subprocess, threading, time, traceback
 from pathlib import Path
 from diagnostics import clean
+from activity import ident
 from collections import deque
 from types import SimpleNamespace
 from app_version import VERSION
@@ -31,20 +32,21 @@ from engine import (
 )
 from native_models import model_catalogue, session_context
 from metrics import model_id
+from image_preview import ImageVault, project_image
 from native_history import confirmed_turn, discover
 from native_console import Console, INPUT_STATUS, native_status, attach_target, registration
 from terminal_journal import TerminalJournal
 from quota import Quota
 from folders import local_folder, choose_folder
 from skills_catalog import skill_profile, native_skill_entries
-from store import Store, uid
+from store import Store, order_messages, uid
 from references import prepare_references
 from output_files import OPEN_TYPES, OutputTracker, checked_file, reveal_file, snapshot as file_snapshot
 
 
-# With open stdin Claude can start a notification turn after the task event.
-# If it does not, send EOF when the stream has gone idle. This never kills a CLI.
-NOTIFICATION_DRAIN_SECONDS = 1
+# A streaming input connection belongs to the CLI for the life of its work.
+# Retire a genuinely idle worker with EOF, not a process kill.
+PRINT_IDLE_SECONDS = 3
 
 
 class Job:
@@ -69,7 +71,11 @@ class Job:
         self.input_lock = threading.Lock()
         self.input_ready = threading.Event()
         self.input_open = True
-        self.replay = self.read_only = False
+        self.replay = self.read_only = self.live_options = self.literal_one = False
+        self.selection = {}
+        self.next_options = {}
+        self.option_requests = {}
+        self.input_activity = time.monotonic()
         self.deliveries = {}  # Receipt metadata only: user frames go straight to CLI stdin.
         self.updates = {}
         self.background = {}
@@ -131,24 +137,76 @@ class Job:
             if self.proc and self.proc.stdin:
                 self.proc.stdin.close()
 
-    def submit(self, store, text, files, staged, slash, skill):
+    def submit(self, store, text, files, staged, slash, skill, images=(), compose=None):
         with self.cond:
             if not self.input_open or not self.accepting or self.stop_reason:
                 return False
-            row = store.stream_row(self.chat, "user", text, state="queued", files=files)
+            # Reference receipts and the explicit indented Skill action belong
+            # to the normal (not verbatim supplement) composer.
+            prompt, quotes, additions = compose() if self.phase == "finishing" and compose else (text, (), ())
+            row = store.stream_row(self.chat, "user", text, state="queued", files=files, quotes=quotes,
+                                   meta={**({"images": images} if images else {}),
+                                         **({"sendAdditions": additions} if additions else {})})
             mid = row["id"]
             self.deliveries[mid] = (staged, slash, skill)
             try:
                 with self.input_lock:
-                    self.proc.stdin.write(cli_stdin(text, True, staged.blocks, user_id=mid))
+                    self.proc.stdin.write(cli_stdin(prompt, True, staged.blocks, user_id=mid))
                     self.proc.stdin.flush()
             except (OSError, ValueError):
                 self.deliveries.pop(mid, None)
                 store.stream_input_state(mid, "error", "未能写入 Claude Code。")
                 self.publish(row={**row, "state": "error", "note": "未能写入 Claude Code。"})
                 raise Problem("未能写入 Claude Code。", 409) from None
+            self.input_activity = time.monotonic()
             self.publish(row=row)
             return True
+
+    def change_option(self, key, value, native_mode):
+        def next_worker():
+            with self.cond:
+                self.next_options[key] = value
+            return "next"
+
+        if not self.live_options or self.read_only or not self.input_ready.wait(8):
+            return next_worker()
+        request = {
+            "model": lambda: {"subtype": "set_model", "model": None if value == "default" else value},
+            "effort": lambda: {"subtype": "apply_flag_settings", "settings": {"effortLevel": None if value == "auto" else value}},
+            "access": lambda: {"subtype": "set_permission_mode", "mode": native_mode},
+        }[key]()
+        rid = uid()
+        with self.cond:
+            if not self.input_open or not self.accepting or self.stop_reason:
+                return next_worker()
+            if self.selection.get(key) == value:
+                self.next_options.pop(key, None)
+                return "live"
+            receipt = self.option_requests[rid] = {"key": key, "value": value, "accepted": None}
+            self.input_activity = time.monotonic()
+            try:
+                self.write({"type": "control_request", "request_id": rid, "request": request})
+                self.cond.wait_for(lambda: receipt["accepted"] is not None or not self.accepting, 4)
+            except (OSError, ValueError):
+                return next_worker()
+            finally:
+                self.option_requests.pop(rid, None)
+            if receipt["accepted"]:
+                self.next_options.pop(key, None)
+                return "live"
+            return next_worker()
+
+    def option_result(self, reply):
+        with self.cond:
+            key = reply.get("request_id") if isinstance(reply, dict) else None
+            receipt = self.option_requests.get(key) if isinstance(key, str) else None
+            if receipt:
+                receipt["accepted"] = reply.get("subtype") == "success"
+                if receipt["accepted"]:
+                    self.selection[receipt["key"]] = receipt["value"]
+                    if receipt["key"] == "access":
+                        self.access = receipt["value"]
+                self.cond.notify_all()
 
     def task_event(self, event):
         kind = event.get("subtype")
@@ -162,7 +220,7 @@ class Job:
                 if isinstance(task, str):
                     self.background.pop(task, None)
                 tasks = ()
-            elif kind in ("task_started", "task_progress", "task_updated"):
+            elif kind in ("task_started", "task_progress") or kind == "task_updated" and isinstance(event.get("task_id"), str) and event["task_id"] in old:
                 tasks = (event,)
             else:
                 tasks = ()
@@ -201,6 +259,7 @@ class Job:
     def retire(self):
         with self.cond:
             self.accepting = False
+            self.cond.notify_all()
             if self.pending:
                 self.pending.clear()
                 self.approval_changed()
@@ -273,6 +332,7 @@ class Desk:
     def __init__(self, root):
         self.guard = RouteGuard()
         self.root = root
+        self.images = ImageVault(root)
         self.workspace = root / "workspace"
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.store = Store(root / "history.sqlite3")
@@ -465,7 +525,8 @@ class Desk:
                 "--permission-mode", self.permissions.get(access, "default" if access == "manual" else access),
                 *([] if model == "default" else ["--model", model]), *([] if effort == "auto" else ["--effort", effort]),
             ]
-            journal = TerminalJournal(folder, native, route)
+            journal = TerminalJournal(folder, native, route, capture_images=lambda blocks: self.images.blocks(cid, blocks),
+                                      track_outputs=access != "plan")
             term = Console(cid, route, [*self.cmd, *args], folder, mode, data)
             term.native, term.journal = native, journal
             term.writer_pid = ext["pid"] if ext else term.pid
@@ -509,40 +570,53 @@ class Desk:
                 t.released = True
                 self.index_changed()
 
-    def terminal_material(self, t, data):
+    def _stage_terminal(self, t, data):
         try:
             materials = decode_attachments(data.get("files", []))
+            local = StagedAttachments(self.root, materials, paths_only=True)
         except AttachmentError as exc:
             raise Problem(str(exc)) from None
+        paths = [b["text"] for b in local.blocks]
+        images = {path: image for path, f in zip(paths, materials) if (image := self.images.save(t.chat, f.name, f.data))}
+        return local, paths, images
+
+    def terminal_material(self, t, data):
         with t.lock:
-            if t.finished or t.view["sessionChanged"]:
-                raise Problem("终端已退出或切换会话。", 409)
-            try:
-                local = StagedAttachments(self.root, materials, paths_only=True)
-            except AttachmentError as exc:
-                raise Problem(str(exc)) from None
+            local, paths, images = self._stage_terminal(t, data)
             t.staged.append(local)
-            return {"paths": [b["text"] for b in local.blocks]}
+            t.journal.uploads.update(images)
+            return {"paths": paths}
 
     def terminal_send(self, t, data):
         text = data.get("text", "")
         if not isinstance(text, str):
             raise Problem("输入须为文本。")
-        # The actual submitted text (including native file paths) is recorded
-        # in the CLI journal as a visible user message, not hidden metadata.
+        local = None
         with t.lock:
-            staged_before = len(t.staged)
             try:
                 if data.get("files"):
-                    paths = self.terminal_material(t, data)["paths"]
+                    local, paths, images = self._stage_terminal(t, data)
+                    t.journal.uploads.update(images)
                     text += ("\n" if text else "") + "\n".join(paths)
                 t.submit(text)
             except Exception:
-                for item in t.staged[staged_before:]:
-                    item.close()
-                del t.staged[staged_before:]
+                if local:
+                    local.close()
+                    for path in paths:
+                        t.journal.uploads.pop(path, None)
                 raise
+            if local:
+                t.staged.append(local)
         return {"text": text}
+
+    def preview_path(self, cid, *, digest=None, source=None, mid=None, output=None):
+        if digest:
+            self.store.chat(cid)
+            return self.images.blob(cid, digest)
+        _, folder = self.context(cid)
+        if output:
+            source = self.store.output(cid, mid, output)
+        return project_image(folder, source)
 
     def terminal_lease(self, cid, lease):
         with self.lock:
@@ -649,6 +723,7 @@ class Desk:
                 updates = {m["id"]: m for m in snap["messages"]}
                 for row in r["messages"]:
                     row.update(updates.get(row["id"], {}))
+                r["messages"] = order_messages(r["messages"])
             return r
 
     def model_names(self, folder):
@@ -708,6 +783,38 @@ class Desk:
         profile, rows = self._discover_skills(folder, bool(project))
         return {"skills": list(rows.values()), "note": profile.note}
 
+    def live_option(self, cid, data):
+        key, value = data.get("key"), data.get("value")
+        if key == "model" and not model_id(value) or key == "effort" and value not in ("auto", *EFFORTS):
+            raise Problem("CLI 设置无效。")
+        native_mode = None
+        if key == "access":
+            if not isinstance(value, str) or not PERMISSION_NAME.fullmatch(value):
+                raise Problem("权限选项无效。")
+            value = canonical_access(value)
+            if value == "bypassPermissions" and not self.store.preference("fullAccessConfirmed"):
+                raise Problem("首次启用完全访问须确认。", 409)
+            native_mode = self.permissions.get(value, "default" if value == "manual" else value)
+        elif key not in ("model", "effort"):
+            raise Problem("未知设置。")
+        with self.lock:
+            chat = self.store.chat(cid)
+            owner = self.writer(cid, chat["native"])
+            if key in ("model", "effort"):
+                self.store.save_model_option(cid, key, value)
+        if not owner or owner.chat != cid:
+            return {"applied": "next"}
+        if isinstance(owner, Job):
+            return {"applied": owner.change_option(key, value, native_mode)}
+        # /model and /effort are the native commands. They may show a confirmation;
+        # never press another key on behalf of a settings selection. There is no
+        # native command that selects all possible TUI permission modes by name.
+        if key == "access" and value != "plan":
+            return {"applied": "reconnect"}
+        command = "/plan" if key == "access" else f"/{key} {value}"
+        owner.submit(command)
+        return {"applied": "terminal"}
+
     def submit(self, cid, data):
         text, files, prompt, model = user_turn(data)
         names = [item.name for item in files]
@@ -734,6 +841,14 @@ class Desk:
                     raise Problem("此原生会话正在使用。", 409)
             if not owner.input_ready.wait(12):
                 raise Problem("Claude Code 尚未打开输入。", 409)
+            with owner.cond:
+                startup_only = (not data.get("supplement") and
+                                (slash == "context" or (not invocation and prompt.lstrip().startswith("/"))))
+                if (startup_only or owner.next_options) and owner.phase == "finishing" and not owner.background and not owner.deliveries:
+                    # Some controls (notably bypassPermissions from a manual
+                    # process) require a launch option. Reuse the native session
+                    # with the new options once the previous writer is idle.
+                    owner.close_input()
             if owner.replay and not owner.read_only:
                 try:
                     staged = StagedAttachments(self.root, files)
@@ -741,7 +856,8 @@ class Desk:
                     raise Problem(str(exc)) from None
                 keep = False
                 try:
-                    keep = owner.submit(self.store, text, names, staged, slash, skill)
+                    compose = None if data.get("supplement") else lambda: prepare_references(self.store, text, prompt, data, self.workspace)
+                    keep = owner.submit(self.store, text, names, staged, slash, skill, self.images.attachments(cid, files), compose)
                     if keep:
                         return owner.id
                 finally:
@@ -763,7 +879,8 @@ class Desk:
         if not self.cmd:
             raise Problem(self.version, 412)
         route = self.guard.check()["routeId"]
-        prompt, quotes, additions = prepare_references(self.store, text, prompt, data, self.workspace)
+        prompt, quotes, additions = ((text, (), []) if data.get("supplement") else
+                                    prepare_references(self.store, text, prompt, data, self.workspace))
         fork = None
         if not chat["native"] and chat.get("fork_native"):
             fork = (chat["fork_native"], chat["fork_anchor"])
@@ -777,7 +894,7 @@ class Desk:
         try:
             mid, native, resume = self.store.begin(
                 cid, text, names, model, effort, route, quotes, slash=slash,
-                skill=skill, access=access, additions=additions
+                skill=skill, access=access, additions=additions, images=self.images.attachments(cid, files)
             )
         except Exception:
             staged.close()
@@ -785,8 +902,13 @@ class Desk:
         j = Job(cid, mid, access, route, self.index_changed)
         j.native = native
         j.model_selection = model
+        j.selection = {"model": model, "effort": effort, "access": access}
+        j.live_options = "live-options" in self.features
         j.replay = "--replay-user-messages" in self.features
         j.read_only = slash == "context"
+        # This capability is a launch flag. End a settled literal run promptly;
+        # while running, supplements still use that CLI's existing policy.
+        j.literal_one = not invocation and prompt.lstrip().startswith("/")
         self.jobs[j.id] = j
         self.active[cid] = j
         # Keep recent completed runs for clients already polling them, never evict a live run.
@@ -857,19 +979,22 @@ class Desk:
         goodnative = None
         phase = "generating"
         initialized = False
+        native_foreground = False
         user_id = None
 
         def reply(mid, slash=None, skill=None):
-            turn = SimpleNamespace(mid=mid, out=Transcript(j.access), slash=slash, skill=skill,
-                state="running", note="", users=[], outputs=[], changed=True,
-                tracker=OutputTracker(folder, WIN and j.access != "plan"))
+            images = getattr(self, "images", None)
+            capture = (lambda blocks: images.blocks(j.chat, blocks)) if images else None
+            turn = SimpleNamespace(mid=mid, out=Transcript(j.access, capture), slash=slash, skill=skill,
+                state="running", note="", users=[], outputs=[], changed=True, started=False, selection=j.selection.copy(),
+                tracker=OutputTracker(folder, WIN))
             if last_init:
                 turn.out.feed(last_init)
             replies.append(turn)
             return turn
 
-        def open_reply(slash=None, skill=None):
-            row = self.store.stream_row(j.chat, "assistant")
+        def open_reply(slash=None, skill=None, user=None):
+            row = self.store.stream_row(j.chat, "assistant", meta={"replyTo": user} if user else None)
             turn = reply(row["id"], slash, skill)
             # Subsequent turns may not have a usable before-snapshot for shell
             # inference. Write/Edit cards still come from exact native tool results.
@@ -886,7 +1011,10 @@ class Desk:
 
         def run_metadata(turn):
             out = turn.out
-            meta = {**out.metadata, "access": j.access, "modelSelection": j.model_selection, "metricRoute": j.route}
+            meta = {**out.metadata, "access": turn.selection.get("access", j.access),
+                    "modelSelection": turn.selection.get("model", getattr(j, "model_selection", "default")), "metricRoute": j.route}
+            if turn.users and turn.users[-1]:
+                meta["replyTo"] = turn.users[-1]
             for key in ("slash", "skill", "outputs"):
                 if value := getattr(turn, key):
                     meta[key] = value
@@ -945,18 +1073,27 @@ class Desk:
             except (OSError, ValueError):
                 pass
 
+        def has_background():
+            return j.background or any(turn.out.activity.tasks for turn in replies)
+
         def drain_input(delay):
             nonlocal drain
             with j.cond:
                 if drain:
                     drain.cancel()
                     drain = None
-                if delay is not None and not j.background and not j.deliveries and not j.pending and not j.stop_reason:
+                def idle():
+                    return (foreground.state != "running" and not native_foreground and not has_background()
+                            and not j.deliveries and not j.pending and not j.stop_reason and j.input_open)
+                if delay is not None and idle():
                     def quiet_eof():
                         with j.cond:
-                            # If a frame was written since scheduling, acknowledge
-                            # and run it before sending EOF, even if the CLI merged it.
-                            if drain is timer and foreground.state != "running" and not j.background and not j.deliveries and not j.pending:
+                            if drain is not timer or not idle():
+                                return
+                            since = time.monotonic() - j.input_activity
+                            if j.option_requests or since < delay:
+                                drain_input(delay)
+                            else:
                                 eof_input()
                     timer = threading.Timer(delay, quiet_eof)
                     timer.daemon = True
@@ -997,10 +1134,14 @@ class Desk:
                 out.activity.finish()
             turn.changed = True
 
-        def confirm_inputs(turn):
-            if goodnative:
-                for mid in turn.users:
-                    self.store.mark_user_native(mid, goodnative)
+        def update_inputs(turn):
+            if not turn.users or not turn.users[-1]:
+                return
+            last = turn.users[-1]
+            for mid in turn.users:
+                row = self.store.stream_input_state(mid, "done", native=goodnative, anchor=last,
+                                                    merged=last if mid != last else None)
+                j.publish(row=row)
 
         foreground = reply(j.mid, slash, skill)
         try:
@@ -1050,23 +1191,38 @@ class Desk:
                 child = ev.get("parent_tool_use_id")
                 if typ == "system" and subtype == "init" and not child:
                     last_init = ev
+                command_started = ev.get("command_uuid") if typ == "command_lifecycle" and ev.get("state") == "started" else None
+                if command_started:
+                    native_foreground = True
+                    drain_input(None)
                 with j.cond:
-                    # Replays identify which submitted UUIDs the CLI actually consumed.
-                    # A CLI turn can acknowledge several inputs after combining them.
+                    # command_uuid is the UUID we supplied. Replay can come
+                    # before or after 'started'; accept each UUID only once.
                     replay = ev.get("uuid") if typ == "user" and ev.get("isReplay") and not child else None
-                    delivery = j.deliveries.pop(replay, None) if isinstance(replay, str) else None
+                    delivered = command_started or replay
+                    delivery = j.deliveries.pop(delivered, None) if isinstance(delivered, str) else None
                     followup = not child and (typ in ("assistant", "stream_event") or typ == "system" and subtype == "init")
+                    if delivery and foreground.started and foreground.state == "running" and delivered not in foreground.users:
+                        # Some native inputs can be picked up at a tool boundary
+                        # rather than after result. Future frames belong to them.
+                        foreground.state = "done"
+                        if not foreground.out.activity.tasks:
+                            foreground.out.activity.finish()
+                        foreground.changed = True
                     if foreground.state != "running" and (delivery or followup):
                         drain_input(None)
-                        foreground = open_reply(*(delivery[1:] if delivery else ()))
+                        foreground = open_reply(*(delivery[1:] if delivery else ()), user=delivered if delivery else None)
                     if delivery:
                         staged_inputs.append(delivery[0])
                         if not foreground.users:
                             foreground.slash, foreground.skill = delivery[1:]
-                        foreground.users.append(replay)
-                        self.store.stream_input_state(replay, "done", native=goodnative)
-                        j.publish(row={"id": replay, "state": "done"})
-                prev_tasks = bool(j.background or foreground.out.activity.tasks)
+                        foreground.users.append(delivered)
+                        update_inputs(foreground)
+                    if not child and (typ == "assistant" or typ == "stream_event" and isinstance(ev.get("event"), dict) and ev["event"].get("type") == "message_start"):
+                        foreground.started = True
+                if typ == "system" and subtype == "init" and not child and isinstance(ev.get("permissionMode"), str):
+                    foreground.selection["access"] = canonical_access(ev["permissionMode"])
+                prev_tasks = bool(has_background())
                 dest = foreground
                 if typ == "system":
                     task, tool = ev.get("task_id"), ev.get("tool_use_id")
@@ -1078,6 +1234,17 @@ class Desk:
                         if subtype in ("task_notification", "task_progress", "task_updated"):
                             dest = ownership.get(task, foreground)
                     j.task_event(ev)
+                    if subtype == "background_tasks_changed" and isinstance(ev.get("tasks"), list):
+                        reported = {ident(task) for task in j.background}
+                        for turn in replies:
+                            if turn is foreground:
+                                continue
+                            # Snapshots can report an empty task set without a final
+                            # per-task frame (for example across a CLI reset).
+                            obsolete = turn.out.activity.tasks - reported
+                            if obsolete:
+                                turn.out.activity.tasks.difference_update(obsolete)
+                                turn.changed = True
                 if isinstance(child, str) and (owner := ownership.get(child)) is not None and owner is not foreground:
                     owner.out.activity.feed(ev)
                     owner.changed = True
@@ -1093,16 +1260,18 @@ class Desk:
                     j.control(ev)
                 elif typ == "control_response":
                     j.task_control_result(ev.get("response"))
+                    j.option_result(ev.get("response"))
                 if typ == "result":
                     total_results += 1
+                    native_foreground = False
                     out = foreground.out
                     if foreground.slash != "context" and out.init_sid == out.sid == native:
                         goodnative = native
-                    confirm_inputs(foreground)
+                    update_inputs(foreground)
                     settle(foreground)
-                    drain_input(.25)
-                elif prev_tasks and not j.background and not foreground.out.activity.tasks and foreground.state != "running":
-                    drain_input(NOTIFICATION_DRAIN_SECONDS)
+                    drain_input(PRINT_IDLE_SECONDS if j.replay and not (j.read_only or j.literal_one) else .25)
+                elif prev_tasks and not has_background() and foreground.state != "running":
+                    drain_input(PRINT_IDLE_SECONDS)
                 phase = ("generating" if foreground.state == "running" else
                          "background" if j.background else "finishing")
                 dirty = not emit_frame(force=typ == "result" or subtype == "task_notification")
@@ -1149,8 +1318,7 @@ class Desk:
                 staged_inputs.append(delivery[0])
                 status = "stopped" if j.stop_reason else "error"
                 note = "CLI 未确认接收；正文已保留。"
-                self.store.stream_input_state(mid, status, note)
-                j.publish(row={"id": mid, "state": status, "note": note})
+                j.publish(row=self.store.stream_input_state(mid, status, note))
             for item in [staged, *staged_inputs]:
                 if item:
                     item.close()
@@ -1172,7 +1340,7 @@ class Desk:
                         turn.changed = True
                 foreground.changed = True
                 try:
-                    confirm_inputs(foreground)
+                    update_inputs(foreground)
                     emit_frame(force=True)
                 finally:
                     if self.active.get(j.chat) is j:

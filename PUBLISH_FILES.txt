@@ -18,6 +18,7 @@ desktop_host.py
 diagnostics.py
 engine.py
 folders.py
+image_preview.py
 inkharbor.py
 metrics.py
 native_console.py
@@ -83,6 +84,7 @@ tests/test_turn_browser.py
 tests/test_turn_recovery.py
 tests/test_updater.py
 ui/Activity.jsx
+ui/ImagePreview.jsx
 ui/Metrics.jsx
 ui/NativeTerminal.jsx
 ui/QuotaCard.jsx

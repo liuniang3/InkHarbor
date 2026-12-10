@@ -239,8 +239,9 @@ body {
 .nativeScreen { min-width: 0; }
 @media (max-width: 720px) { .dshDetailsResize { display: none; } }
 
-.composerTerminal .toolsleft :is(.modelpick,.accesspick,.accessDivider,.attach span) { display: none; }
+.dshShell .composerTerminal .toolsleft { flex-wrap: wrap; gap: 4px; }
 .composerTerminal .toolsleft > i { display: none; }
+.composerOptionNote { font-size: 12px; color:var(--muted); padding:2px 6px; }
 .composerTerminal .send { white-space: nowrap; }
 @media (max-width: 720px) {
   .dshConversationBody:has(> .dshTerminalPanel:not(.dshDetailsFull)) { flex-direction: column; }

@@ -11,7 +11,9 @@ import "katex/dist/katex.min.css";
 import { remarkReplyMath } from "./mathCompatibility.ts";
 import { Archive, ArrowDown, ChevronDown, ChevronUp, Copy, FileText, FolderOpen, GitFork, Link2, Paperclip, Scan, X } from "lucide-react";
 import { parseRef, refParts, refUrlTransform, remarkInternalLinks, RefButton, uriFor } from "../references.jsx";
+import { ImageThumb, markdownImage, MessageImages, OutputPreview } from "../ImagePreview.jsx";
 import { Activity } from "../Activity.jsx";
+import { ReplyUsage } from "../Metrics.jsx";
 import { FileAction, outputAt } from "./FileAction.jsx";
 import { accessName } from "../permissions.js";
 import shell from "./ConversationRoot.module.css";
@@ -40,7 +42,11 @@ function ReplyLink({ href, children }) {
   return /^https?:\/\//i.test(href || "") ? <a href={href} target="_blank" rel="noreferrer noopener">{children}</a> : <span>{children}</span>;
 }
 const mdComponents = {
-  img: ({ alt }) => <span className="imagelabel">[图片：{alt || "未自动加载"}]</span>,
+  img: function ReplyImage({ src, alt }) {
+    const { chat } = useContext(ReplyLinks);
+    const image = markdownImage(chat, src, alt || "图片");
+    return image ? <ImageThumb image={image} className="markdownImage"/> : <span className="imagelabel">[图片：{alt || "不可用"}]</span>;
+  },
   a: ReplyLink,
 };
 // Like DSH, defer TeX layout until the reply settles. Link actions read current
@@ -48,7 +54,7 @@ const mdComponents = {
 const ReplyMarkdown = memo(function ReplyMarkdown({ text, streaming, outputs, workspace }) {
   return <div className="md"><Markdown remarkPlugins={streaming ? streamPlugins : settledPlugins}
     rehypePlugins={streaming ? undefined : mathRender} skipHtml
-    urlTransform={(url, key) => key === "href" && outputAt(outputs, url, workspace) ? url : refUrlTransform(url, key)}
+    urlTransform={(url, key) => key === "src" || key === "href" && outputAt(outputs, url, workspace) ? url : refUrlTransform(url, key)}
     components={mdComponents}>{text}</Markdown></div>;
 });
 export function SessionTabs({ view, setView }) {
@@ -134,22 +140,27 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               context={e => onOutputMenu(e, detail.id, m.id, file)}>{children}</FileAction>;
             const refButton = (reference, label, key) => <RefButton key={key} reference={reference} title={titles.get(reference.cid)} open={() => onOpenRef(reference, m.id)}>{label}</RefButton>;
             return <article className={cx("msg", user ? "fromUser" : "fromClaude", focused && "refTarget")} key={m.id}
-              data-message-id={m.id} tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
+              data-message-id={m.id} data-reply-for={m.meta?.replyTo} data-image-gallery tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
               <div className="msgAuthor">{user ? <span className="person">你</span> : <Mark small />}<b>{user ? "你" : (m.meta?.slash || m.meta?.skill) ? `Claude Code · /${m.meta.slash || m.meta.skill}` : "Claude"}</b>
                 {!user && <span className="microlabel">{m.meta?.access && m.meta.access !== "read" ? accessName(m.meta.access) : "CLAUDE CODE"}</span>}
                 {user && m.state === "queued" && <span className="microlabel">已送至 CLI · 排队中</span>}
+                {user && m.meta?.mergedInto && <span className="microlabel">已合并到下一轮</span>}
                 {focused && <span className="targetTag"><Link2 size={12}/> 已定位</span>}
                 <time title={labelDate(m.created)}>{labelDate(m.created)}</time>
               </div>
               {!!m.meta?.tools?.length && <details className="dshProcess"><summary>CLI 工具 · {m.meta.tools.length} 次</summary><ul>{m.meta.tools.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
               {user ? <div className="userbody">{refParts(text).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div> :
-                <ReplyLinks.Provider value={{ findOutput, refButton, outputButton }}>
+                <ReplyLinks.Provider value={{ findOutput, refButton, outputButton, chat: detail.id }}>
                   <ReplyMarkdown text={text} streaming={m.state === "running"} outputs={outputs} workspace={detail.workspace?.path} />
                 </ReplyLinks.Provider>}
-              {!!outputs.length && <div className="dshOutputFiles" aria-label="生成文件">{outputs.map(file => outputButton(file))}</div>}
-              {!!m.files?.length && <div className="inlinefiles">{m.files.map((n, i) => <span key={i}><Paperclip size={12}/>{n}</span>)}</div>}
+              {!!outputs.length && <div className="dshOutputFiles" aria-label="生成文件">{outputs.map(file => <div className="previewOutputCard" key={file.id}>
+                {outputButton(file)}<OutputPreview chat={detail.id} mid={m.id} file={file}/>
+              </div>)}</div>}
+              {user && <MessageImages chat={detail.id} images={m.meta?.images}/> }
+              {!!m.files?.length && <div className="inlinefiles">{m.files.filter(n => !m.meta?.images?.some(image => image.name === n)).map((n, i) => <span key={i}><Paperclip size={12}/>{n}</span>)}</div>}
               {!user && m.state === "running" && <span className="typing"><span />{text ? "正在生成" : "正在等待 CLI 回复"}</span>}
-              {!user && <Activity value={m.meta?.activity} running={m.state === "running"} awaitingApproval={m.meta?.awaitingApproval} />}
+              {!user && <Activity chat={detail.id} value={m.meta?.activity} running={m.state === "running"} awaitingApproval={m.meta?.awaitingApproval} />}
+              {!user && <ReplyUsage value={m.meta} running={m.state === "running"} />}
               {m.note && <div className={cx("notebox", m.state === "error" && "warn")}>{m.note.split("\n").map((line, i) => <div key={i}>{line}</div>)}</div>}
               {!!m.meta?.sendAdditions?.length && <details className="sendReceipt"><summary>发送回执 · 查看附加给 CLI 的内容</summary>
                 {m.meta.sendAdditions.map((entry, i) => <pre key={i}>{entry}</pre>)}
@@ -206,7 +217,8 @@ function Trajectory({ turns, open, allowFork, onFork }) {
 export function SessionDetails({ terminal, detail, width, tab, setTab, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu, copyResume }) {
   const rows = detail.messages.filter(m => m.role === "assistant");
   const files = detail.messages.flatMap(m => [
-    ...(m.files || []).map((name, i) => ({ name, key: m.id+":"+i, mid: m.id })),
+    ...(m.files || []).filter(name => !m.meta?.images?.some(image => image.name === name)).map((name, i) => ({ name, key: m.id+":"+i, mid: m.id })),
+    ...(m.meta?.images?.length ? [{ images: m.meta.images, key: m.id+":images", mid: m.id }] : []),
     ...(m.meta?.outputs || []).map(file => ({ file, key: m.id+":"+file.id, mid: m.id })),
   ]);
   const measure = field => rows.some(r => Number.isInteger(r.meta?.[field])) ? rows.reduce((v, r) => v + (r.meta?.[field] || 0), 0) : null;
@@ -226,7 +238,9 @@ export function SessionDetails({ terminal, detail, width, tab, setTab, full, set
       <div className="dshDetailsActions"><button className="copy" type="button" onClick={copy}><Link2 size={14}/> 复制会话链接</button>
         {detail.project && <button type="button" className="copy" onClick={() => show(detail.project)}><FolderOpen size={14}/> 在资源管理器中打开</button>}
         {detail.archived && <button type="button" className="copy" onClick={archive}><Archive size={14}/> 恢复会话</button>}</div>
-    </div> : <ul className="dshDetailFiles">{files.map(f => <li key={f.key}>{f.file ? <FileAction file={f.file} open={() => onOutput(detail.id, f.mid, f.file, "open")}
-      context={e => onOutputMenu(e, detail.id, f.mid, f.file)} /> : <button type="button" className="copy" onClick={() => go(f.mid)}><FileText size={15}/>{f.name}</button>}</li>)}{!files.length && <li className="desc">本会话没有附件。</li>}</ul>}
+    </div> : <ul className="dshDetailFiles">{files.map(f => <li key={f.key} data-image-gallery>{f.images ? <MessageImages chat={detail.id} images={f.images}/> : f.file ? <>
+      <FileAction file={f.file} open={() => onOutput(detail.id, f.mid, f.file, "open")}
+        context={e => onOutputMenu(e, detail.id, f.mid, f.file)} />
+      <OutputPreview chat={detail.id} mid={f.mid} file={f.file}/></> : <button type="button" className="copy" onClick={() => go(f.mid)}><FileText size={15}/>{f.name}</button>}</li>)}{!files.length && <li className="desc">本会话没有附件。</li>}</ul>}
   </aside>;
 }

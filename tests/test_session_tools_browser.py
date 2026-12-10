@@ -374,6 +374,10 @@ def test_terminal_attachment_skill_and_background_meter(lab):
             box.fill("/terminal-skill-qa ARG_VALUE_17"); send.click()
             expect(pg.locator("article").last.get_by_text("原生技能验收：已加载技能。", exact=True)).to_be_visible(timeout=15000)
             assert lab.mock.calls[-1]["skill_argument"] and lab.mock.calls[-1]["native_skill_expanded"]
+            skill_rows = lab.api(conversations)["messages"]
+            assert skill_rows[-2]["text"] == "/terminal-skill-qa ARG_VALUE_17"
+            assert skill_rows[-1]["meta"]["replyTo"] == skill_rows[-2]["id"]
+            assert skill_rows[-1]["text"] == "原生技能验收：已加载技能。"
             ready()
             box.fill("INK_BG_AGENT_QA"); send.click()
             expect(pg.locator("article").last.get_by_text("主回复已产生，后台任务仍在执行。", exact=True)).to_be_visible(timeout=18000)
@@ -384,9 +388,12 @@ def test_terminal_attachment_skill_and_background_meter(lab):
             gate.set()
             expect(pg.locator("article").last.get_by_text("主会话收到原生后台任务通知。", exact=True)).to_be_visible(timeout=18000)
             ready()
-            meta = lab.api(conversations)["messages"][-1]["meta"]
-            assert meta["output"] == 72 and meta["activity"]["backgroundTasks"] == 0
-            assert any("BLUE-19" in event.get("preview", "") for event in meta["activity"]["events"])
+            rows = lab.api(conversations)["messages"]
+            bg, notice = rows[-2:]
+            assert bg["meta"]["replyTo"] == rows[-3]["id"] and not notice["meta"].get("replyTo")
+            assert bg["meta"]["output"] == 54 and notice["meta"]["output"] == 18
+            assert bg["meta"]["activity"]["backgroundTasks"] == 0
+            assert any("BLUE-19" in event.get("preview", "") for event in bg["meta"]["activity"]["events"])
             btn(pg, "结束终端连接").click()
             expect(btn(pg, "发送")).to_be_visible(timeout=15000)
             after = lab.api(conversations)["messages"][-1]["meta"]["reportedTotals"]
@@ -541,4 +548,376 @@ def test_print_browser_can_send_during_foreground_then_stop_only_background_task
             assert any("after background stop" in c["prompt"] for c in lab.mock.calls) and not errors
         finally:
             foreground_gate.set(); gate.set()
+            br.close()
+
+
+def test_image_lightbox_and_sent_thumbnails_survive_restart(lab):
+    from test_attachments import PNG
+    import base64
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    import pytest
+
+    cid = new(lab, "图片区验收")
+    unused = new(lab, "没有这张图片")
+    binary = base64.b64decode(PNG)
+    with sync_playwright() as pw:
+        br = browser(pw)
+        pg, errors = window(br, lab)
+        btn(pg, "图片区验收").click()
+        box = pg.get_by_role("textbox", name="消息", exact=True)
+        box.evaluate('''(el, b64) => {
+          const type = 'image/png', bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+          const clipboardData = new DataTransfer(); clipboardData.items.add(new File([bytes], '粘贴 图.png', {type}));
+          el.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles:true, cancelable:true}));
+        }''', PNG)
+        expect(btn(pg, "预览图片：粘贴 图.png").locator("img")).to_be_visible()
+        box.evaluate('''(el, b64) => {
+          const type = 'image/png', bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+          const dataTransfer = new DataTransfer(); dataTransfer.items.add(new File([bytes], '拖入 图.png', {type}));
+          el.dispatchEvent(new DragEvent('drop', {dataTransfer, bubbles:true, cancelable:true}));
+        }''', PNG)
+        expect(btn(pg, "预览图片：拖入 图.png").locator("img")).to_be_visible()
+        pg.get_by_label("选择图片或文件").set_input_files([
+            {"name": "选中图.png", "mimeType": "image/png", "buffer": binary},
+            {"name": "普通材料.txt", "mimeType": "text/plain", "buffer": b"preview fixture"},
+        ])
+        expect(btn(pg, "移除 普通材料.txt")).to_be_visible()
+        btn(pg, "预览图片：粘贴 图.png").click()
+        viewer = pg.get_by_role("dialog", name="大图预览")
+        expect(viewer.get_by_role("img", name="粘贴 图.png")).to_be_visible()
+        expect(viewer).to_contain_text("1 / 3")
+        pg.keyboard.press("ArrowRight")
+        expect(viewer.get_by_role("img", name="拖入 图.png")).to_be_visible()
+        btn(viewer, "放大图片").click(); expect(btn(viewer, "重置缩放")).to_have_text("125%")
+        pg.keyboard.press("Escape"); expect(viewer).to_have_count(0)
+        box.fill("ATTACH_WIRE_QA image history")
+        btn(pg, "发送").click()
+        expect(pg.get_by_text("已收到原生附件验收请求。", exact=True)).to_be_visible(timeout=17000)
+        first = pg.locator("article.fromUser").last
+        expect(first.locator(".messageImages button")).to_have_count(3)
+        expect(first.get_by_role("button", name="预览图片：选中图.png").locator("img")).to_have_attribute("src", re.compile("^blob:"))
+        d = lab.api(f"chats/{cid}")["messages"][0]["meta"]["images"]
+        assert len(d) == 3 and len({im["id"] for im in d}) == 1 and "base64" not in repr(d)
+        path = f"api/chats/{cid}/images/{d[0]['id']}"
+        with pytest.raises(HTTPError) as unauth:
+            urlopen(lab.origin + "/" + path, timeout=5)
+        assert unauth.value.code == 401
+        def get(path):
+            return urlopen(Request(lab.origin + "/" + path, headers={"Authorization": "Bearer " + lab.key}), timeout=6)
+        with get(path) as got:
+            assert got.headers["Content-Type"] == "image/png" and got.read() == binary
+        # No bearer in the media URL, and ordinary files are not served by the image endpoint.
+        private = lab.data / "workspace" / "not-an-image.txt"
+        private.write_text("local non-image fixture", "utf-8")
+        with pytest.raises(HTTPError) as wrong_type:
+            get(f"api/chats/{cid}/images/local?src=not-an-image.txt")
+        assert wrong_type.value.code == 404
+        with pytest.raises(HTTPError) as other:
+            get(path.replace(cid, unused))
+        assert other.value.code == 404
+        # Restart the isolated app; neither the staged files nor browser files are needed.
+        from test_turn_recovery import wait_for
+        wait_for(lambda: not lab.api("runs")["runs"], 12)
+        lab.halt(); lab.start()
+        pg, second_errors = window(br, lab)
+        btn(pg, "图片区验收").click()
+        first = pg.locator("article.fromUser").last
+        first.get_by_role("button", name="预览图片：拖入 图.png").click()
+        viewer = pg.get_by_role("dialog", name="大图预览")
+        expect(viewer.get_by_role("img", name="拖入 图.png")).to_be_visible()
+        pg.keyboard.press("ArrowLeft")
+        expect(viewer.get_by_role("img", name="粘贴 图.png")).to_be_visible()
+        assert not list(lab.data.glob("turn-files-*")) and not errors and not second_errors
+        br.close()
+
+
+def test_reply_and_native_read_image_previews_use_same_viewer(lab):
+    from test_attachments import PNG
+    import base64
+
+    folder = lab.root / "项目 图片测试"; folder.mkdir()
+    png = lab.mock.preview_image = base64.b64decode(PNG)
+    lab.mock.preview_folder = folder
+    (folder / "相对图.png").write_bytes(png)
+    (lab.root / "external.png").write_bytes(png)
+    settings = lab.cfg / "settings.json"
+    settings.write_text(json.dumps({**json.loads(settings.read_bytes()), "permissions": {"allow": ["Bash", "Read"]}}), "utf-8")
+    project = lab.api("projects", "POST", {"path": str(folder)})["project"]["id"]
+    cid = new(lab, "回复图片验收", project)
+    run(lab, cid, "IMAGE_OUTPUT_QA")
+    run(lab, cid, "IMAGE_READ_QA")
+    content = lab.api(f"chats/{cid}")["messages"]
+    assert lab.mock.image_read_on_wire
+    assert any(x.get("images") for x in content[-1]["meta"]["activity"]["events"])
+    with sync_playwright() as pw:
+        br = browser(pw)
+        pg, errors = window(br, lab)
+        btn(pg, "回复图片验收").click()
+        images = pg.locator("article.fromClaude").first
+        for name in ("相对路径", "绝对路径", "远程图片", "绝对项目外", "生成图 像.png"):
+            thumb = btn(images, "预览图片：" + name)
+            thumb.scroll_into_view_if_needed()
+            img = thumb.locator("img")
+            expect(img).to_be_visible(timeout=12000)
+            assert img.evaluate("el => el.complete && el.naturalWidth > 0") or img.evaluate("e => e.decode().then(() => true)")
+        remote = btn(images, "预览图片：远程图片").locator("img").get_attribute("src")
+        assert remote.startswith("http://127.0.0.1:") and "authorization" not in lab.mock.preview_headers and "referer" not in lab.mock.preview_headers
+        btn(images, "预览图片：远程图片").click()
+        expect(pg.get_by_role("dialog", name="大图预览").get_by_role("img", name="远程图片")).to_be_visible()
+        assert len(pg.context.pages) == 1
+        pg.keyboard.press("Escape")
+        btn(images, "预览图片：越界相对路径").scroll_into_view_if_needed()
+        expect(btn(images, "预览图片：越界相对路径")).to_contain_text("图片不可用")
+        btn(images, "预览图片：生成图 像.png").click()
+        viewer = pg.get_by_role("dialog", name="大图预览")
+        expect(viewer).to_contain_text("生成图 像.png")
+        btn(viewer, "关闭图片预览").click()
+        read = pg.locator("article.fromClaude").last
+        read.locator("details.turnActivity > summary").click()
+        btn(read, "预览图片：工具图片").click()
+        expect(viewer.get_by_role("img", name="工具图片")).to_be_visible()
+        assert not errors
+        br.close()
+
+
+def test_active_print_options_attachments_and_same_resident_worker(lab):
+    from test_turn_recovery import wait_for
+    from test_attachments import PNG
+    import base64
+
+    settings = lab.cfg / "settings.json"
+    settings.write_text(json.dumps({**json.loads(settings.read_bytes()), "permissions": {"allow": ["Agent"]}}), "utf-8")
+    cid = new(lab, "常驻后台设置")
+    chat = f"chats/{cid}"
+    child_gate = lab.mock.background_continue = threading.Event()
+    text_gate = lab.mock.meter_continue = threading.Event()
+    with sync_playwright() as pw:
+        br = browser(pw); pg, errors = window(br, lab)
+        try:
+            btn(pg, "常驻后台设置").click()
+            box = pg.get_by_role("textbox", name="消息", exact=True)
+            box.fill("INK_BG_AGENT_QA PINE-27"); btn(pg, "发送").click()
+            badge = pg.locator(".backgroundStatus summary")
+            expect(badge).to_have_text("后台任务 1 项运行中", timeout=16000)
+            rid, = [r["id"] for r in lab.api("runs")["runs"] if r["chat"] == cid]
+            # On purpose stay in the background phase for longer than the idle EOF interval.
+            assert not child_gate.wait(4.1)
+            assert lab.api(f"runs/{rid}")["phase"] == "background"
+            expect(pg.get_by_label("模型", exact=True)).to_be_enabled()
+            expect(pg.get_by_label("思考深度", exact=True)).to_be_enabled()
+            expect(pg.get_by_label("工具权限", exact=True)).to_be_enabled()
+            pg.get_by_label("模型", exact=True).select_option("sonnet")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("模型将在下一次模型请求生效")
+            pg.get_by_label("思考深度", exact=True).select_option("max")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("思考深度将在下一次模型请求生效")
+            pg.get_by_label("工具权限", exact=True).select_option("plan")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("已将权限交给当前 CLI")
+            box.fill("LIVE_METER_QA next model"); btn(pg, "发送").click()
+            live_reply = pg.locator("article.fromClaude").filter(has_text="第一段实时计量。")
+            expect(live_reply).to_be_visible(timeout=14000)
+            uid = pg.locator("article.fromUser").last.get_attribute("data-message-id")
+            assert uid
+            expect(live_reply).to_have_attribute("data-reply-for", uid)
+            expect(live_reply.locator("xpath=preceding-sibling::article[1]")).to_have_attribute("data-message-id", uid)
+            expect(live_reply.locator(".typing")).to_have_text("正在生成")
+            expect(live_reply.get_by_role("group", name="此回复用量")).to_contain_text("API ≈$")
+            assert lab.api(f"runs/{rid}")["meta"]["replyTo"] == uid
+            model_wire = next(c for c in lab.mock.calls if "next model" in c["prompt"])
+            assert "sonnet" in model_wire["model"] and model_wire["effort"] == "max"
+            assert lab.api(f"runs/{rid}")["meta"]["access"] == "plan"
+            expect(btn(pg, "添加材料")).to_be_enabled()
+            pg.get_by_label("选择图片或文件").set_input_files({"name":"运行期间.png", "mimeType":"image/png", "buffer":base64.b64decode(PNG)})
+            box.fill("ATTACH_WIRE_QA queued with image"); btn(pg, "发送").click()
+            expect(pg.get_by_text("已送至 CLI · 排队中", exact=True)).to_be_visible()
+            assert lab.api(f"runs/{rid}")["id"] == rid
+            text_gate.set()
+            expect(pg.get_by_text("已收到原生附件验收请求。", exact=True)).to_be_visible(timeout=16000)
+            assert any(c.get("attachment_types") == ["image/png"] for c in lab.mock.calls)
+            expect(pg.locator("article.fromUser").last.get_by_role("button", name="预览图片：运行期间.png")).to_be_visible()
+            assert len(lab.api("runs")["runs"]) == 1 and lab.api(f"runs/{rid}")["phase"] == "background"
+            child_gate.set()
+            result,_ = lab.finish(rid)
+            assert result["state"] == "done" and result["meta"]["nativeResults"] >= 3
+            saved = lab.api(chat)["messages"]
+            pos = next(i for i, row in enumerate(saved) if row["id"] == uid)
+            assert saved[pos + 1]["meta"]["replyTo"] == uid
+            assert "第二段实时计量。" in saved[pos + 1]["text"]
+            pg.reload()
+            expect(live_reply).to_have_attribute("data-reply-for", uid)
+            assert not errors
+        finally:
+            child_gate.set(); text_gate.set(); br.close()
+
+
+def test_terminal_live_controls_and_saved_attachment_preview(lab):
+    from test_attachments import PNG
+    import base64
+
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    gate = lab.mock.meter_continue = threading.Event()
+    cid = new(lab, "终端选项和图片")
+    term = f"chats/{cid}/terminal"
+    with sync_playwright() as pw:
+        br = browser(pw); pg, errors = window(br, lab)
+        try:
+            btn(pg, "终端选项和图片").click(); btn(pg, "会话详情").click()
+            pg.get_by_role("tab", name="原生终端").click(); btn(pg, "打开原生终端").click()
+            send = btn(pg, "发送到原生终端")
+            box = pg.get_by_role("textbox", name="消息", exact=True)
+            expect(send).to_have_attribute("data-terminal-ready", "true", timeout=16000)
+            lease = lab.api(term)["lease"]
+            box.fill("LIVE_METER_QA PINE-27"); send.click()
+            expect(btn(pg, "停止")).to_be_visible(timeout=12000)
+            pg.get_by_label("模型", exact=True).select_option("sonnet")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("已发送原生 /model")
+            pg.get_by_label("思考深度", exact=True).select_option("max")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("已发送原生 /effort")
+            pg.get_by_label("工具权限", exact=True).select_option("acceptEdits")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("所选权限下次连接终端生效")
+            pg.get_by_label("选择图片或文件").set_input_files({"name": "终端 队列图.png", "mimeType": "image/png", "buffer": base64.b64decode(PNG)})
+            box.fill("ATTACH_WIRE_QA terminal native image"); send.click()
+            expect(box).to_have_value("")
+            assert lab.api(term)["lease"] == lease and not lab.api("runs")["runs"]
+            gate.set()
+            expect(pg.locator("article.fromClaude").last.get_by_text("已收到原生附件验收请求。", exact=True)).to_be_visible(timeout=17000)
+            thumb = btn(pg.locator("article.fromUser").last, "预览图片：终端 队列图.png")
+            thumb.click()
+            viewer = pg.get_by_role("dialog", name="大图预览")
+            expect(viewer.get_by_role("img", name="终端 队列图.png")).to_be_visible()
+            pg.keyboard.press("Escape")
+            wire = next(c for c in reversed(lab.mock.calls) if "terminal native image" in c["prompt"] and "sonnet" in c["model"])
+            assert wire["effort"] == "max"
+            btn(pg, "结束终端连接").click()
+            expect(btn(pg, "发送")).to_be_visible(timeout=15000)
+            thumb.click()
+            expect(viewer.get_by_role("img", name="终端 队列图.png")).to_be_visible()
+            assert not errors
+        finally:
+            gate.set()
+            info = lab.api(term)
+            if info.get("lease"):
+                lab.api(f"{term}/{info['lease']}/close", "POST", {})
+            br.close()
+
+
+import pytest
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_print_supplement_moves_live_reply_below_its_last_native_input(lab, count):
+    from test_turn_recovery import wait_for
+
+    cid = new(lab, "补充实时反馈")
+    chat = f"chats/{cid}"
+    first_gate = lab.mock.meter_continue = threading.Event()
+    next_gate = lab.mock.followup_continue = threading.Event()
+    with sync_playwright() as pw:
+        br = browser(pw); pg, errors = window(br, lab)
+        try:
+            btn(pg, "补充实时反馈").click()
+            box = pg.get_by_role("textbox", name="消息", exact=True)
+            box.fill("LIVE_METER_QA PINE-27")
+            btn(pg, "发送").click()
+            user_rows = pg.locator("article.fromUser")
+            replies = pg.locator("article.fromClaude")
+            expect(replies.first).to_contain_text("第一段实时计量。", timeout=17000)
+            rid = lab.api("runs")["runs"][0]["id"]
+            messages = ["LIVE_FEEDBACK_QA 属于补充回复", "同一个原生回合的第二条  " ][:count]
+            for i, prompt in enumerate(messages):
+                box.fill(prompt); btn(pg, "发送").click()
+                expect(user_rows).to_have_count(i + 2)
+                expect(user_rows.last).to_contain_text("已送至 CLI · 排队中")
+            expect(replies).to_have_count(1)
+            first_gate.set()
+            expect(replies).to_have_count(2, timeout=12000)
+            last = replies.last
+            expect(last).to_contain_text("这是补充轮实时正文。", timeout=12000)
+            expect(last.locator(".typing")).to_have_text("正在生成")
+            expect(last.locator(".turnActivity summary")).to_contain_text("CLI 活动")
+            expect(replies.first.locator(".typing")).to_have_count(0)
+            last_user_id = user_rows.last.get_attribute("data-message-id")
+            assert last_user_id
+            expect(last).to_have_attribute("data-reply-for", last_user_id)
+            expect(last.locator("xpath=preceding-sibling::article[1]")).to_have_attribute("data-message-id", last_user_id)
+            assert lab.api(f"runs/{rid}")["meta"]["replyTo"] == last_user_id
+            expect(pg.get_by_label("会话用量")).to_contain_text("API ≈$")
+            receipt = last.get_by_role("group", name="此回复用量")
+            expect(receipt).to_contain_text("API ≈$")
+            expect(receipt).to_contain_text("tok/s")
+            expect(receipt).to_contain_text("缓存命中")
+            expect(replies.first.get_by_role("group", name="此回复用量")).to_contain_text("累计 API $")
+            if count == 2:
+                expect(user_rows.nth(1)).to_contain_text("已合并到下一轮")
+            next_gate.set()
+            final, _ = lab.finish(rid)
+            assert final["state"] == "done"
+            original = lab.api(chat)["messages"]
+            assert [m["role"] for m in original] == ["user", "assistant", *(["user"] * count), "assistant"]
+            assert [m["text"] for m in original[2:-1]] == messages
+            assert original[-1]["meta"]["replyTo"] == original[-2]["id"] and original[-1]["text"] == "这是补充轮实时正文。补充轮已完成。"
+            if count == 2:
+                assert original[2]["meta"]["mergedInto"] == original[3]["id"]
+            pg.reload()
+            expect(replies.last).to_have_attribute("data-reply-for", last_user_id)
+            expect(replies.last).to_contain_text("补充轮已完成。")
+            expect(receipt).to_contain_text("累计 API $")
+            assert [m["id"] for m in lab.api(chat)["messages"]] == [m["id"] for m in original] and not errors
+        finally:
+            first_gate.set(); next_gate.set(); br.close()
+
+
+def test_terminal_native_queue_keeps_two_user_messages_and_one_group_reply(lab):
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    cid = new(lab, "原生队列归属")
+    chat = f"chats/{cid}"
+    term = chat + "/terminal"
+    gate = lab.mock.meter_continue = threading.Event()
+    with sync_playwright() as pw:
+        br = browser(pw); pg, errors = window(br, lab)
+        try:
+            btn(pg, "原生队列归属").click(); btn(pg, "会话详情").click()
+            pg.get_by_role("tab", name="原生终端").click(); btn(pg, "打开原生终端").click()
+            send = btn(pg, "发送到原生终端")
+            expect(send).to_have_attribute("data-terminal-ready", "true", timeout=15000)
+            box = pg.get_by_role("textbox", name="消息", exact=True)
+            users = pg.locator("article.fromUser")
+            replies = pg.locator("article.fromClaude")
+            box.fill("LIVE_METER_QA PINE-27"); send.click()
+            expect(btn(pg, "停止")).to_be_visible(timeout=14000)
+            for i, text in enumerate(("RECALL_MARKER 补充甲", "同一组的补充乙")):
+                box.fill(text); send.click()
+                expect(users).to_have_count(i + 2, timeout=12000)
+                expect(users.last).to_contain_text("已送至 CLI · 排队中")
+            last = users.last.get_attribute("data-message-id")
+            assert last
+            expect(replies).to_have_count(1)
+            gate.set()
+            expect(replies).to_have_count(2, timeout=17000)
+            expect(replies.last.locator(".md")).to_contain_text("记得：PINE-27。", timeout=14000)
+            expect(users.nth(1)).to_contain_text("已合并到下一轮")
+            expect(users.last).to_have_attribute("data-message-id", last)
+            expect(replies.last).to_have_attribute("data-reply-for", last)
+            expect(replies.last.locator("xpath=preceding-sibling::article[1]")).to_have_attribute("data-message-id", last)
+            expect(replies.last.locator(".typing")).to_have_count(0)
+            expect(replies.last.get_by_role("group", name="此回复用量")).to_contain_text("API ≈$")
+            rows = lab.api(chat)["messages"]
+            assert [m["role"] for m in rows] == ["user", "assistant", "user", "user", "assistant"]
+            assert rows[2]["meta"]["mergedInto"] == rows[3]["id"] and rows[3]["id"] == rows[-1]["meta"]["replyTo"]
+            btn(pg, "结束终端连接").click()
+            expect(btn(pg, "发送")).to_be_visible(timeout=15000)
+            pg.reload()
+            expect(replies.last).to_have_attribute("data-reply-for", last)
+            expect(replies.last.get_by_role("group", name="此回复用量")).to_contain_text("累计 API $")
+            expect(replies.first.get_by_role("group", name="此回复用量")).to_contain_text("API ≈$")
+            assert not errors
+        finally:
+            gate.set()
+            info = lab.api(term)
+            if info.get("lease"):
+                lab.api(f"{term}/{info['lease']}/close", "POST", {})
             br.close()

@@ -41,6 +41,8 @@ class Mock(BaseHTTPRequestHandler):
             if m.get("role") == "user"
         ]
         last = user[-1] if user else ""
+        followup_stream = "LIVE_FEEDBACK_QA" in last
+        live_meter = followup_stream or "LIVE_METER_QA" in last
         tail = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), [])
         permission_result = next((b for b in tail if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(tail, list) else None
         prior_input = user[-2] if permission_result and len(user) >= 2 else ""
@@ -138,6 +140,25 @@ class Mock(BaseHTTPRequestHandler):
             txt = ""
         elif permission_result and "INK_BG_" in prior_input:
             txt = "主回复已产生，后台任务仍在执行。"
+        elif "IMAGE_READ_QA" in last or "IMAGE_READ_QA" in prior_input:
+            if permission_result:
+                self.server.image_read_on_wire = any(isinstance(b, dict) and b.get("type") == "image" for b in permission_result.get("content", []) if isinstance(permission_result.get("content"), list))
+                txt = "已用原生 Read 读取图片。"
+            else:
+                project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Read", "input": {
+                    "file_path": str(self.server.preview_folder / "相对图.png")}}
+                txt = ""
+        elif "IMAGE_OUTPUT_QA" in last or "IMAGE_OUTPUT_QA" in prior_input:
+            if permission_result:
+                name = (self.server.preview_folder / "相对图.png").as_posix()
+                outside = (self.server.preview_folder.parent / "external.png").as_posix()
+                txt = ("![相对路径](<./相对图.png>)\n\n" + f"![绝对路径](<{name}>)\n\n"
+                       + f"[![远程图片](http://127.0.0.1:{self.server.server_port}/public-image.png)](https://example.invalid/details)\n\n"
+                       + f"![绝对项目外](<{outside}>)\n\n![越界相对路径](../external.png)\n\n[产出的图片](<生成图 像.png>)")
+            else:
+                project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Bash", "input": {
+                    "command": "cp './相对图.png' './生成图 像.png'"}}
+                txt = ""
         elif "LINK_READ_QA" in last or "LINK_READ_QA" in prior_input:
             if permission_result:
                 txt = "已原生读取链接目标记录。" if "SYNTHETIC_LINK_FILE_BLUE_19" in json.dumps(permission_result) else "未找到链接目标记录。"
@@ -238,6 +259,8 @@ class Mock(BaseHTTPRequestHandler):
         elif "SLASH_LITERAL_QA" in last:
             texts = [b.get("text", "") for b in tail if isinstance(b, dict)] if isinstance(tail, list) else [tail]
             txt = "收到字面斜杠。" if " /compact SLASH_LITERAL_QA" in texts else "字面斜杠已改变。"
+        elif followup_stream:
+            txt = "这是补充轮实时正文。补充轮已完成。"
         elif "RECALL_MARKER" in last:
             txt = (
                 "记得：PINE-27。"
@@ -269,7 +292,7 @@ class Mock(BaseHTTPRequestHandler):
             "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0,
         }
-        if "LIVE_METER_QA" in last:
+        if live_meter:
             usage.update(input_tokens=30000, cache_read_input_tokens=90000, cache_creation_input_tokens=10000,
                          cache_creation={"ephemeral_1h_input_tokens": 4000, "ephemeral_5m_input_tokens": 6000})
         msg = {
@@ -342,12 +365,12 @@ class Mock(BaseHTTPRequestHandler):
                     index=0,
                     content_block={"type": "text", "text": ""},
                 )
-                if "LIVE_METER_QA" in last:
-                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": "第一段实时计量。"})
+                if live_meter:
+                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": "这是补充轮实时正文。" if followup_stream else "第一段实时计量。"})
                     emit("message_delta", delta={"stop_reason": None, "stop_sequence": None}, usage={"output_tokens": 30})
-                    if gate := getattr(self.server, "meter_continue", None):
+                    if gate := getattr(self.server, "followup_continue" if followup_stream else "meter_continue", None):
                         gate.wait(30)
-                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": "第二段实时计量。"})
+                    emit("content_block_delta", index=0, delta={"type": "text_delta", "text": "补充轮已完成。" if followup_stream else "第二段实时计量。"})
                 elif MARKDOWN_STREAM_PROMPT in last:
                     # Exercise the service's real snapshot throttle, not one burst
                     # that might be coalesced with the CLI initialize event.
@@ -372,13 +395,21 @@ class Mock(BaseHTTPRequestHandler):
                     "stop_reason": "tool_use" if project_tool else "end_turn",
                     "stop_sequence": None,
                 },
-                usage={"output_tokens": 50 if "LIVE_METER_QA" in last else 18},
+                usage={"output_tokens": 50 if live_meter else 18},
             )
             emit("message_stop")
         except (BrokenPipeError, ConnectionError, OSError):
             pass
 
     def do_GET(self):
+        if self.path == "/public-image.png" and (data := getattr(self.server, "preview_image", None)):
+            self.server.preview_headers = {k.lower(): v for k, v in self.headers.items()}
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.sendjson(404, {"type": "not_found"})
 
 

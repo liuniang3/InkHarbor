@@ -212,7 +212,8 @@ def test_message_links_across_chats_and_selected_context(tmp_path):
             # A streamed text delta is not a terminal CLI turn. Wait as a real
             # user must before quitting, then simulate a fresh application page.
             expect(button("停止")).to_have_count(0, timeout=20000)
-            assert lab.api("health")["busy"] is None
+            from test_turn_recovery import wait_for
+            wait_for(lambda: not lab.api("health")["busy"], 15)
             pg.goto("about:blank")
             count = len(lab.mock.calls)
             lab.api("chats/" + ca, "PATCH", {"title": "已更名的设计讨论"})

@@ -67,6 +67,7 @@ def test_assistant_markdown_math_and_raw_history(lab, tmp_path):
         errors, requests, fonts = [], [], []
         pg.on("pageerror", lambda e: errors.append(str(e)))
         pg.on("request", lambda r: requests.append(r.url))
+        pg.route("https://example.invalid/image.png", lambda r: r.abort())
         pg.on("response", lambda r: fonts.append(r) if r.request.resource_type == "font" else None)
         pg.goto(lab.origin + "/#key=" + lab.key)
         btn(pg, title).click()
@@ -90,8 +91,8 @@ def test_assistant_markdown_math_and_raw_history(lab, tmp_path):
         expect(body.get_by_text("金额 $5 和 $10，转义 $20；有数字的公式", exact=False)).to_be_visible()
         expect(body.locator("code").first).to_have_text(r"$code$ \(x\) \[y\]")
         expect(body.locator("pre code")).to_have_text(r"$$literal$$ \(x\) \[y\]")
-        expect(body.get_by_text("[图片：不会加载]", exact=True)).to_be_visible()
-        expect(body.locator("img, script, [onerror]")).to_have_count(0)
+        expect(body.get_by_role("button", name="预览图片：不会加载")).to_be_visible()
+        expect(body.locator('img[src$="/raw.png"], img[src$="/tex.png"], script, [onerror]')).to_have_count(0)
         expect(body.get_by_role("link")).to_have_count(1)
         expect(body.get_by_role("link")).to_have_attribute("href", "https://example.invalid/safe")
         expect(part(pg, invalid).locator(".katex-error")).to_contain_text(r"\frac{1")
@@ -135,7 +136,7 @@ def test_assistant_markdown_math_and_raw_history(lab, tmp_path):
         assert pg.evaluate("document.documentElement.scrollWidth <= innerWidth")
         pg.reload()
         expect(body.locator(".katex-display")).to_have_count(6)
-        assert all(u.startswith(lab.origin + "/") for u in requests)
+        assert all(u.startswith(lab.origin + "/") or u == "https://example.invalid/image.png" for u in requests)
         assert not errors
         br.close()
 

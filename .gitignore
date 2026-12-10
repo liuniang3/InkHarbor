@@ -9,6 +9,7 @@
 !/VERIFICATION.md
 !/app_version.py
 !/attachments.py
+!/image_preview.py
 !/cli_control.py
 !/engine.py
 !/folders.py
@@ -152,5 +153,6 @@ __pycache__/
 !/diagnostics.py
 !/tests/test_turn_recovery.py
 !/ui/Activity.jsx
+!/ui/ImagePreview.jsx
 .qa/
 !/tests/test_turn_browser.py

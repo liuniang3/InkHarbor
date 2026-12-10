@@ -211,6 +211,13 @@ class Meter:
                 out["estimatedCostUsd"] = round(sum(v for v in estimates if v is not None), 9)
             if not all(v is not None for v in estimates):
                 out["estimateIncomplete"] = True
+        if self.settled and self.final is None:
+            # A terminal cost checkpoint settles several replies at once.
+            # Retain their own estimates for individual receipts, but never
+            # add those estimates to the already reported session total.
+            price = [estimate(r["model"], r) for r in rows if any(r.get(k, 0) for k in FIELDS)]
+            if known := [v for v in price if v is not None]:
+                out["replyEstimatedCostUsd"] = round(sum(known), 9)
         if res.get("hasUnknownModelCost") is True:
             out["reportedCostIncomplete"] = True
         last = self.requests.get(self.latest, {})

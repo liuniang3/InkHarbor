@@ -19,7 +19,6 @@ import {
   Download,
   Feather,
   FileText,
-  Image as ImageIcon,
   ClipboardPaste,
   FolderOpen,
   FolderPlus,
@@ -51,7 +50,8 @@ import { QuotaCard } from './QuotaCard.jsx';
 import { NativeTerminal } from './NativeTerminal.jsx';
 import { SessionTabs, Transcript, SessionDetails } from "./dsh/Conversation.jsx";
 import { accessOptions, accessName } from "./permissions.js";
-import { attachmentLimitLabel, clipboardFiles, isImage, MAX_TOTAL, readFiles } from "./attachments.js";
+import { attachmentLimitLabel, clipboardFiles, MAX_TOTAL, readFiles } from "./attachments.js";
+import { draftImage, ImagePreviewProvider, ImageThumb } from "./ImagePreview.jsx";
 import { useSlashMenu } from "./dsh/SlashMenu.jsx";
 import sidebarCss from "./dsh/SidebarRoot.module.css";
 import headerCss from "./dsh/HeaderLeadingControls.module.css";
@@ -104,6 +104,21 @@ async function api(path, method = "GET", data, signal) {
     throw e;
   }
   return j;
+}
+async function fetchPreview(path, signal) {
+  const r = await fetch("/api/" + path, { signal, headers: token ? { Authorization: "Bearer " + token } : {} });
+  if (!r.ok || !r.headers.get("Content-Type")?.startsWith("image/")) throw Error("图片无法加载。");
+  return r.blob();
+}
+function orderMessages(rows) {
+  const users = new Set(rows.filter(row => row.role === "user").map(row => row.id));
+  const after = new Map(), base = [];
+  for (const row of rows) {
+    const replyTo = row.role === "assistant" && row.meta?.replyTo;
+    if (users.has(replyTo)) after.set(replyTo, [...(after.get(replyTo) || []), row]);
+    else base.push(row);
+  }
+  return base.flatMap(row => [row, ...(after.get(row.id) || [])]);
 }
 const samples = [
   {
@@ -356,6 +371,7 @@ function App() {
     [sideCollapsed, setSideCollapsed] = useState(() => readSession("inkharbor-dsh-rail", false)),
     [detailsWidth, setDetailsWidth] = useState(() => readSession("inkharbor-details-width", null)),
     [terminalView, setTerminalView] = useState(null),
+    [optionNotes, setOptionNotes] = useState({}),
     [runView, setRunView] = useState(null),
     [sideWidth, setSideWidth] = useState(() => readSession("inkharbor-dsh-width", 258)),
     [task, setTask] = useState(null),
@@ -411,6 +427,7 @@ function App() {
     fileReads = useRef(new Set()),
     pasteFallback = useRef(null),
     sidebarWrites = useRef(new Set()),
+    optionWrites = useRef(new Map()),
     detailsDrag = useRef(null),
     tref = useRef(null),
     searchInput = useRef(null),
@@ -477,7 +494,9 @@ function App() {
   const activeInfo = runs.find(run => run.chat === cid);
   const active = activeInfo?.id || detail?.active;
   const currentRun = active && runView?.id === active ? runView : null;
-  const printGenerating = active && (currentRun?.phase ?? activeInfo?.phase ?? detail?.activePhase ?? "generating") === "generating" && currentRun?.state !== "done";
+  const runPhase = currentRun?.phase ?? activeInfo?.phase ?? detail?.activePhase ?? "generating";
+  const printGenerating = active && runPhase === "generating" && currentRun?.state !== "done";
+  const printWorking = !!(active && (printGenerating || runPhase === "background"));
   if (active && cid) busyIds.add(cid);
   if (printGenerating && cid) runningIds.add(cid);
   const background = currentRun?.background || [];
@@ -518,7 +537,7 @@ function App() {
   useComposerHeight(input, draft.text, true);
   const slash = useSlashMenu({
     text: draft.text, draftKey: dk, enabled: canEditSlash, input, onChange: updateText, notify,
-    nativeOnly: terminalBusy || !!active, terminal: terminalBusy,
+    nativeOnly: terminalBusy || printWorking, terminal: terminalBusy,
     nativeCommands: health?.slashCommands || [],
     models: modelNames, efforts: Object.fromEntries(["auto", ...(health?.efforts || [])].map(key => [key, effortNames[key]])),
     skillRows: skillCatalogue?.skills || [], skillStatus: !health?.cli || !health.skillsAvailable ? "unavailable" : skillCatalogue?.status,
@@ -528,7 +547,7 @@ function App() {
   useEffect(() => {
     if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.cli && health.skillsAvailable) fetchSkills();
   }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.cli, health?.skillsAvailable]);
-  const indentedSkill = !terminalBusy && !active && !!slash.intent?.indented;
+  const indentedSkill = !terminalBusy && !printWorking && !!slash.intent?.indented;
   const commandHint = indentedSkill
     ? `/${slash.intent.name} 前有空白。请选择「执行 Skill」或「按原文发送」。`
     : slash.intent?.entry?.hint;
@@ -712,7 +731,7 @@ function App() {
             }
             const reply = rows.get(r.message);
             if (reply) rows.set(reply.id, { ...reply, meta: { ...reply.meta, awaitingApproval: !!r.approvals?.length } });
-            return { ...old, activePhase: r.phase, messages: [...rows.values()] };
+            return { ...old, activePhase: r.phase, messages: orderMessages([...rows.values()]) };
           });
           if (r.state !== "running") {
             ST(false);
@@ -750,7 +769,7 @@ function App() {
               if (old?.id !== cid || old.terminalLease !== terminalLease) return old;
               const rows = new Map(old.messages.map(m => [m.id, m]));
               for (const m of r.messages) rows.set(m.id, m);
-              return { ...old, messages: [...rows.values()] };
+              return { ...old, messages: orderMessages([...rows.values()]) };
             });
             if (initial) {
               initial = false;
@@ -955,12 +974,36 @@ function App() {
       ["在文件资源管理器中显示", FolderOpen, () => outputAction(chat, mid, file, "reveal")],
     ]));
   }
-  function chooseAccess(mode) {
-    if (composerRestoring || busy.current || active) return;
-    if (mode === "bypassPermissions" && !fullConfirmed) {
+  function editOption(key, value) {
+    if (composerRestoring) return;
+    if (key === "access" && value === "bypassPermissions" && !fullConfirmed) {
       setFullRequest({ key: dk }); M("fullAccess"); return;
     }
-    setAccessSelections(old => ({ ...old, [dk]: { mode } }));
+    if (key === "access") setAccessSelections(old => ({ ...old, [dk]: { mode: value } }));
+    else patch({ [key]: value });
+    applyOption(key, value);
+  }
+  function applyOption(key, value) {
+    const id = cid;
+    if (!id || !(active || terminalBusy)) return;
+    const field = { model: "模型", effort: "思考深度", access: "权限" }[key];
+    const previous = optionWrites.current.get(id) || Promise.resolve();
+    const note = text => setOptionNotes(old => ({ ...old, [id]: { key, text } }));
+    note(`正在应用${field}…`);
+    const change = previous.then(async () => {
+      if (terminalBusy && (key !== "access" || value === "plan")) revealTerminal();
+      try {
+        const { applied } = await api(`chats/${id}/options`, "POST", { key, value });
+        if (applied === "terminal") note(key === "model" ? "已发送原生 /model；如果终端要求确认，请在右侧操作。" : key === "effort" ? "已发送原生 /effort。" : "已发送原生 /plan。" );
+        else if (applied === "reconnect") note("所选权限下次连接终端生效；当前可在终端按 Shift+Tab 切换。");
+        else if (applied === "live") note(key === "access" ? "已将权限交给当前 CLI。" : `${field}将在下一次模型请求生效。`);
+        else note(`${field}在下一轮新建 CLI 进程时生效。`);
+      } catch (e) {
+        note(`${e.message} ${field}选择已保留。`);
+      }
+    });
+    optionWrites.current.set(id, change);
+    change.finally(() => { if (optionWrites.current.get(id) === change) optionWrites.current.delete(id); });
   }
   async function confirmAccess() {
     if (fullRequest?.key === dk) {
@@ -968,6 +1011,7 @@ function App() {
         await api("preferences", "PATCH", { fullAccessConfirmed: true });
         setFullConfirmed(true);
         setAccessSelections(old => ({ ...old, [dk]: { mode: "bypassPermissions" } }));
+        applyOption("access", "bypassPermissions");
       } catch (e) { notify(e.message); }
     }
     setFullRequest(null); M("");
@@ -1010,6 +1054,7 @@ function App() {
     busy.current = true; P(true);
     const target = dk;
     try {
+      await optionWrites.current.get(cid);
       await api(`chats/${cid}/terminal/${terminalLease}/send`, "POST", {
         text: nativeCommand ?? draft.text,
         files: nativeCommand ? [] : draft.files.map(({ name, data }) => ({ name, data })),
@@ -1036,7 +1081,7 @@ function App() {
     if (!indentedSkill && slashDelivery) return;
     const literal = slashDelivery === "literal";
     let skill = null;
-    if (!active && slash.intent && !literal) {
+    if (!printWorking && slash.intent && !literal) {
       const { name, args } = slash.intent;
       const entry = slash.intent.entry;
       if (!name) { slash.show(); return; }
@@ -1063,7 +1108,7 @@ function App() {
       skill = entry?.kind === "skill" || indentedSkill ? name : null;
     }
     if (!health?.cli) { M("setup"); return; }
-    const quotes = active ? [] : Object.entries(draft.quotes);
+    const quotes = printWorking ? [] : Object.entries(draft.quotes);
     ++navEpoch.current;
     setAnchor(null); setJump(null); setTrail([]); setView("chat");
     busy.current = true;
@@ -1076,6 +1121,7 @@ function App() {
       effort: draft.effort,
       access,
       ...(skill ? { skill } : {}),
+      ...(printWorking ? { supplement: true } : {}),
       project,
       files: draft.files.map(({ name, data }) => ({ name, data })),
       ...(quotes.length ? { quotedReferences: quotes.map(([uri, q]) => ({ uri, start: q.start, end: q.end })) } : {}),
@@ -1093,11 +1139,12 @@ function App() {
           const next = { ...old, [newId]: old[src] }; delete next[src]; return next;
         });
       }
+      await optionWrites.current.get(id);
       await api("chats/" + id + "/turn", "POST", body);
       W((old) => {
         const next = { ...old };
         delete next[src];
-        next[id] = { ...EMPTY, model: body.model, effort: body.effort, ...(active ? { quotes: draft.quotes } : {}) };
+        next[id] = { ...EMPTY, model: body.model, effort: body.effort, ...(printWorking ? { quotes: draft.quotes } : {}) };
         return next;
       });
       await Promise.all([load(id), listRefresh(), healthRefresh()]);
@@ -1548,20 +1595,20 @@ function App() {
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
-                <small>{terminalBusy || active ? "此通道将正文原样送给 Claude；需要引用内容时请先粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
+                <small>{terminalBusy || printWorking ? "此通道将正文原样送给 Claude；需要引用内容时请先粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
                 {refs.map(r => <div className="draftRef" key={r.uri}>
                   <span title={titles.get(r.cid)}><Link2 size={13}/> {r.mid ? `${++quoteNumber}. ` : "会话 · "}{titles.get(r.cid) || (r.mid ? "本机消息" : "本机会话")}</span>
                   <button type="button" disabled={posting} onClick={() => openRef(r)}>{r.mid ? "定位原文" : "打开会话"}</button>
                   {r.mid && (draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
-                    !terminalBusy && !active && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
+                    !terminalBusy && !printWorking && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
                 </div>)}
               </section>}
               {draft.files.length > 0 && (
-                <div className="chips">
-                  {draft.files.map((f, i) => (
-                    <span key={i}>
-                      {isImage(f) ? <ImageIcon size={13} /> : <FileText size={13} />}
-                      <b title={f.name}>{f.name}</b>
+                <div className="chips" data-image-gallery>
+                  {draft.files.map((f, i) => {
+                    const image = draftImage(f);
+                    return <span key={i} className={image ? "draftImageChip" : undefined}>
+                      {image ? <ImageThumb image={image}/> : <><FileText size={13} /><b title={f.name}>{f.name}</b></>}
                       <button
                         disabled={readingFiles} aria-label={"移除 " + f.name}
                         onClick={() =>
@@ -1572,8 +1619,8 @@ function App() {
                       >
                         <X size={12} />
                       </button>
-                    </span>
-                  ))}
+                    </span>;
+                  })}
                 </div>
               )}
               {!!draft.files.length && terminalBusy && <div className="attachmentHint" id="attachment-hint">
@@ -1632,13 +1679,13 @@ function App() {
                     title="粘贴从文件资源管理器复制的本机文件" disabled={composerRestoring || posting || readingFiles}
                     onClick={() => addFiles(null, true, true)}><ClipboardPaste size={16} /></button>}
                   <i />
-                  <label className="modelpick concreteModel" title={modelNames[draft.model]}>
+                  <label className="modelpick concreteModel" title={terminalBusy ? "使用原生 /model；CLI 可能保存为新会话默认值。" : modelNames[draft.model]}>
                     <span className="modeldot" />
                     <select
                       aria-label="模型"
                       value={draft.model}
-                      onChange={(e) => patch({ model: e.target.value })}
-                      disabled={composerRestoring || !!active || terminalBusy}
+                      onChange={(e) => editOption("model", e.target.value)}
+                      disabled={composerRestoring}
                     >
                       {Object.entries(modelNames).map(([k, v]) => (
                         <option key={k} value={k}>
@@ -1657,8 +1704,8 @@ function App() {
                     <select
                       aria-label="思考深度"
                       value={draft.effort}
-                      onChange={(e) => patch({ effort: e.target.value })}
-                      disabled={composerRestoring || !!active || posting || terminalBusy}
+                      onChange={(e) => editOption("effort", e.target.value)}
+                      disabled={composerRestoring}
                     >
                       {["auto", ...(health?.efforts || [])].map((k) => (
                         <option key={k} value={k}>
@@ -1669,11 +1716,11 @@ function App() {
                     <ChevronDown size={13} />
                   </label>
                   <i className="accessDivider" />
-                  <label className={cx("modelpick", "accesspick", (active ? detail?.activeAccess : access) === "bypassPermissions" && "fullAccessPick")}
+                  <label className={cx("modelpick", "accesspick", access === "bypassPermissions" && "fullAccessPick")}
                     title={accessOptions[access]?.[1] || "遵循当前 Claude Code CLI 的原生权限模式。"}>
                     <ShieldCheck size={15}/>
-                    <select aria-label="工具权限" value={active ? detail?.activeAccess || "manual" : access} onChange={e => chooseAccess(e.target.value)}
-                      disabled={composerRestoring || !!active || posting || terminalBusy || !!requestedApproval}>
+                    <select aria-label="工具权限" value={access} onChange={e => editOption("access", e.target.value)}
+                      disabled={composerRestoring}>
                       {!health?.permissionModes?.length && <option value="manual" disabled>等待 CLI 权限列表</option>}
                       {!!Object.keys(health?.nativePermissionModes || {}).length && <optgroup label="Claude Code 原生权限">
                         {Object.entries(health.nativePermissionModes).map(([key, native]) =>
@@ -1699,18 +1746,19 @@ function App() {
                     className="send"
                     onClick={() => send(indentedSkill ? "skill" : null)}
                     data-terminal-ready={terminalBusy ? !!terminalPromptReady : undefined}
-                    aria-label={terminalBusy ? "发送到原生终端" : active ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
+                    aria-label={terminalBusy ? "发送到原生终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                   >
                     {posting ? (
                       <LoaderCircle className="spin" size={16} />
                     ) : (
                       <ArrowUp size={18} />
                     )}
-                    {terminalBusy ? "发送至终端" : active ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
+                    {terminalBusy ? "发送至终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"}
                   </button>
                 </div>
               </div>
             </div>
+            {(active || terminalBusy) && optionNotes[cid]?.text && <div className="composerOptionNote" role="status">{optionNotes[cid].text}</div>}
             {background.length > 0 && <details className="backgroundStatus">
               <summary>后台任务 {background.length} 项运行中</summary>
               {background.map(t => <div key={t.id}><span>{t.label}</span><button type="button" className="quiet" onClick={() => stopTask(t.id)} aria-label={`停止后台任务：${t.label}`}>停止此任务</button></div>)}
@@ -2089,4 +2137,4 @@ function App() {
     </ModalFeedback.Provider>
   );
 }
-createRoot(document.getElementById("root")).render(<App />);
+createRoot(document.getElementById("root")).render(<ImagePreviewProvider fetchImage={fetchPreview}><App /></ImagePreviewProvider>);
