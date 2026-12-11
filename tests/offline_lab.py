@@ -133,7 +133,13 @@ class Mock(BaseHTTPRequestHandler):
         # CLI may coalesce a previous local command and the next user block. A
         # prior command's arguments are context, not another requested write.
         prelude = ""
-        if "RETRY_FINAL_QA" in last and not permission_result:
+        if hasattr(self.server,'frontstage_target') and ('FRONTSTAGE_DELEGATE_QA' in last or 'CX_FINISHED_QA' in last) and not permission_result:
+            correcting='CX_FINISHED_QA' in last
+            project_tool={'id':'toolu_'+uuid.uuid4().hex,'name':'mcp__frontstage-codex__codex_send','input':{'thread':self.server.frontstage_target,'message':'请核对第二项' if correcting else getattr(self.server,'frontstage_initial','开始合成任务'),'requestId':'correction' if correcting else 'initial'}}
+            txt=''
+        elif hasattr(self.server,'frontstage_target') and permission_result:
+            txt='收到协作回执。'
+        elif "RETRY_FINAL_QA" in last and not permission_result:
             prelude = "429 之前已收到的正文。"
             project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Read", "input": {
                 "file_path": str(self.server.retry_source)}}
@@ -513,6 +519,7 @@ class Lab:
                 "APPDATA": str(self.home / "roaming-appdata"),
                 "CLAUDE_CONFIG_DIR": str(self.cfg),
                 "GH_CONFIG_DIR": str(self.home / "offline-gh"),
+                "CODEX_HOME": os.environ.get("CCFRONTSTAGE_QA_CODEX_HOME") or str(self.home / "offline-codex"),
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "CLAUDE_CODE_DISABLE_POLICY_SKILLS": "1",  # Never read host-provisioned Skills in fixtures.
                 "DISABLE_AUTOUPDATER": "1",
@@ -626,8 +633,9 @@ class Lab:
     def halt(self):
         if self.proc and self.proc.poll() is None:
             try:
-                self.api("quit", "POST", {})
-                self.proc.wait(timeout=10)
+                # This is our private fixture, including any still-settling MCP or CLI child.
+                self.api("quit", "POST", {"stop": True})
+                self.proc.wait(timeout=18)
             except Exception:
                 self.proc.kill()
                 self.proc.wait()

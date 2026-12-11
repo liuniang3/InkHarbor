@@ -65,6 +65,7 @@ export function useSlashMenu({ text, draftKey, enabled, input, nativeCommands, m
     shortcut("help", "打开斜杠命令列表"),
     shortcut("skills", "查看 Claude Code 的本机 Skills"),
     shortcut("reload-skills", "重新发现已安装和当前项目的 Skills")] : []),
+    shortcut("codex", "打开本会话的 Codex 协作侧栏"),
     ...(skillRows || []).map(row => ({ ...row, kind: "skill", acceptsArgs: true,
       hint: row.argument ? `参数：${row.argument} · 由 Claude Code 原生加载 Skill。可换行输入。` : "由 Claude Code 原生加载 Skill；可在名称后空格或换行输入参数。" })),
   ];

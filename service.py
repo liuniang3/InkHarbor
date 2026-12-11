@@ -1,4 +1,5 @@
 """Run native CLI turns independently, with one writer per native session."""
+from codex_collab import Collaboration
 
 import json, os, queue, re, subprocess, threading, time, traceback
 from pathlib import Path
@@ -41,7 +42,7 @@ from quota import Quota
 from folders import local_folder, choose_folder
 from skills_catalog import skill_profile, native_skill_entries
 from store import Store, order_messages, uid
-from references import prepare_references
+from references import compose_with_report
 from output_files import OPEN_TYPES, OutputTracker, checked_file, reveal_file, snapshot as file_snapshot
 
 
@@ -138,7 +139,7 @@ class Job:
             if self.proc and self.proc.stdin:
                 self.proc.stdin.close()
 
-    def submit(self, store, text, files, staged, slash, skill, images=(), compose=None):
+    def submit(self, store, text, files, staged, slash, skill, images=(), compose=None, report=None, journal=None):
         with self.cond:
             if not self.input_open or not self.accepting or self.stop_reason:
                 return False
@@ -155,11 +156,13 @@ class Job:
                     self.proc.stdin.write(cli_stdin(prompt, True, staged.blocks, user_id=mid))
                     self.proc.stdin.flush()
             except (OSError, ValueError):
+                if report: journal.settle(report,"unknown")
                 self.deliveries.pop(mid, None)
                 store.stream_input_state(mid, "error", "未能写入 Claude Code。")
                 self.publish(row={**row, "state": "error", "note": "未能写入 Claude Code。"})
                 raise Problem("未能写入 Claude Code。", 409) from None
             self.input_activity = time.monotonic()
+            if report: row["meta"]["codexReport"] = report["body"]
             self.publish(row=row)
             return True
 
@@ -347,6 +350,7 @@ class Desk:
         self.quota = Quota(root)
         self.closing = False
         self.efforts, self.features, self.permissions = [], set(), {}
+        self.codex = Collaboration(self)
         self.folder_lock = threading.Lock()
         self.clipboard_lock = threading.Lock()
         self.cmd, self.version = cli_info(self.workspace, self.efforts, self.features, self.permissions)
@@ -363,7 +367,7 @@ class Desk:
                 self.index_cond.wait_for(lambda: after != self.index_rev, 12)
             rev = self.index_rev
         with self.lock:
-            return {"rev": rev, "runs": [j.index() for j in self.active.values()],
+            return {"rev": rev, "codexPending":self.codex.pending_counts(), "codexFocus":{r["chat"]:r["focus"] for r in self.codex.db.get("select chat,focus from cx_chats where enabled and focus>0")}, "runs": [j.index() for j in self.active.values()],
                     "terminalChats": [t.chat for t in self.terminals.values() if not t.released]}
 
     def has_activity(self):
@@ -536,6 +540,7 @@ class Desk:
                 "--permission-mode", self.permissions.get(access, "default" if access == "manual" else access),
                 *([] if model == "default" else ["--model", model]), *([] if effort == "auto" else ["--effort", effort]),
             ]
+            if not ext: args += self.codex.config(cid)
             journal = TerminalJournal(folder, native, route, capture_images=lambda blocks: self.images.blocks(cid, blocks),
                                       track_outputs=access != "plan")
             term = Console(cid, route, [*self.cmd, *args], folder, mode, data)
@@ -559,6 +564,7 @@ class Desk:
         # (or /resume selection) as a turn in this chat.
         turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
+        if changes: self.codex.decorate(t.chat,changes)
         t.update_view(changes, status=status, sessionChanged=switched, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
                       background=0 if switched else t.journal.background_count, done=closing)
 
@@ -598,7 +604,17 @@ class Desk:
             t.journal.uploads.update(images)
             return {"paths": paths}
 
-    def terminal_send(self, t, data):
+    def terminal_send(self, t, data, report=None, idle_only=False):
+        if report is None and self.codex.db.enabled(t.chat):
+            self.codex.holds[t.chat]=time.monotonic()+1
+            with self.codex.lock(t.chat):
+                if str(data.get('text', '')).strip() and not str(data['text']).lstrip().startswith('/'):
+                    report=self.codex.db.prepare(t.chat,cause='user')
+                data={**data,'text':data['text']+'\n\n'+report['body']} if report else data
+                return self._terminal_send(t,data,report,idle_only)
+        return self._terminal_send(t,data,report,idle_only)
+
+    def _terminal_send(self, t, data, report, idle_only):
         text = data.get("text", "")
         if not isinstance(text, str):
             raise Problem("输入须为文本。")
@@ -609,8 +625,11 @@ class Desk:
                     local, paths, images = self._stage_terminal(t, data)
                     t.journal.uploads.update(images)
                     text += ("\n" if text else "") + "\n".join(paths)
-                t.submit(text)
-            except Exception:
+                if idle_only: t.submit(text,idle_only=True)
+                else: t.submit(text)
+                if report: self.codex.db.settle(report,"delivered")
+            except Exception as exc:
+                if report: self.codex.db.settle(report,'failed' if isinstance(exc,Problem) else 'unknown')
                 if local:
                     local.close()
                     for path in paths:
@@ -735,6 +754,7 @@ class Desk:
                 for row in r["messages"]:
                     row.update(updates.get(row["id"], {}))
                 r["messages"] = order_messages(r["messages"])
+            self.codex.decorate(cid,r['messages'])
             historical_reply_costs(r["messages"])
         if r["nativeReady"]:
             restore_question_receipts(r["messages"], Path(folder), r["nativeId"])
@@ -836,6 +856,17 @@ class Desk:
         return {"applied": "terminal", **saved}
 
     def submit(self, cid, data):
+        if not self.codex.db.enabled(cid): return self._submit(cid,data)
+        self.codex.holds[cid]=time.monotonic()+1
+        with self.codex.lock(cid):
+            text=data.get('text'); report=None
+            if isinstance(text,str) and text.strip() and not text.lstrip().startswith('/'):
+                report=self.codex.db.prepare(cid,cause='user')
+            try: return self._submit(cid,{**data,'text':text+'\n\n'+report['body']} if report else data,report)
+            except Exception:
+                self.codex.db.settle(report,'failed'); raise
+
+    def _submit(self, cid, data, report=None):
         text, files, prompt, model = user_turn(data)
         names = [item.name for item in files]
         if "access" in data and not isinstance(data["access"], str):
@@ -856,7 +887,7 @@ class Desk:
                         raise Problem("此原生会话正在使用。", 409)
                     access = self.checked_access(data.get("access", chat["access"] or "manual"),
                                                  confirm=data.get("confirmFullAccess") is True)
-                    return self._start_print(cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation)
+                    return self._start_print(cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation, report)
                 if not isinstance(owner, Job) or owner.chat != cid:
                     raise Problem("此原生会话正在使用。", 409)
             if not owner.input_ready.wait(12):
@@ -876,9 +907,10 @@ class Desk:
                     raise Problem(str(exc)) from None
                 keep = False
                 try:
-                    compose = None if data.get("supplement") else lambda: prepare_references(self.store, text, prompt, data, self.workspace)
-                    keep = owner.submit(self.store, text, names, staged, slash, skill, self.images.attachments(cid, files), compose)
+                    compose = None if data.get("supplement") else lambda: compose_with_report(self.store, text, prompt, data, self.workspace,report)
+                    keep = owner.submit(self.store, text, names, staged, slash, skill, self.images.attachments(cid, files), compose, report, self.codex.db)
                     if keep:
+                        if report: self.codex.db.settle(report,"delivered")
                         return owner.id
                 finally:
                     if not keep:
@@ -886,15 +918,16 @@ class Desk:
             if not owner.done.wait(2):
                 raise Problem("Claude Code 尚未开放后续输入。", 409)
 
-    def _start_print(self, cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation):
+    def _start_print(self, cid, data, chat, folder, text, prompt, names, files, model, access, skill, slash, invocation, report=None):
         effort = data.get("effort", chat["effort"])
         if not isinstance(effort, str) or effort not in ("auto", *EFFORTS):
             raise Problem("思考深度无效。")
         if not self.cmd:
             raise Problem(self.version, 412)
+        cx_config = self.codex.config(cid)
         route = self.guard.check()["routeId"]
         prompt, quotes, additions = ((text, (), []) if data.get("supplement") else
-                                    prepare_references(self.store, text, prompt, data, self.workspace))
+                                    compose_with_report(self.store, text, prompt, data, self.workspace,report))
         fork = None
         if not chat["native"] and chat.get("fork_native"):
             fork = (chat["fork_native"], chat["fork_anchor"])
@@ -908,13 +941,14 @@ class Desk:
         try:
             mid, native, resume = self.store.begin(
                 cid, text, names, model, effort, route, quotes, slash=slash,
-                skill=skill, access=access, additions=additions, images=self.images.attachments(cid, files)
+                skill=skill, access=access, additions=additions, images=self.images.attachments(cid, files), codex_report=report["body"] if report else None
             )
         except Exception:
             staged.close()
             raise
         j = Job(cid, mid, access, route, self.index_changed)
         j.native = native
+        j.codex_report = report
         j.model_selection = model
         j.selection = {"model": model, "effort": effort, "access": access}
         j.live_options = "live-options" in self.features
@@ -942,6 +976,7 @@ class Desk:
             access=j.access, native_access=self.permissions.get(j.access, "default" if j.access == "manual" else j.access), literal_slash=not invocation and prompt.lstrip().startswith("/"),
             attachment_dir=staged.folder, stream_features=self.features,
         )
+        args += cx_config
         threading.Thread(
             target=self._run, args=(j, args, prompt, native, folder, slash, skill, staged), daemon=True
         ).start()
@@ -965,6 +1000,7 @@ class Desk:
             self.terminals.pop(cid, None)
 
     def shutdown(self):
+        self.codex.shutdown()
         with self.lock:
             self.closing = True
             jobs = list(self.active.values())
@@ -993,6 +1029,7 @@ class Desk:
         goodnative = None
         phase = "generating"
         initialized = False
+        report=getattr(j,"codex_report",None); writing_report=False
         native_foreground = False
         user_id = None
         costs = ReplyLedger(None if "--resume" in args else 0)
@@ -1201,9 +1238,11 @@ class Desk:
                     if j.stop_reason:
                         break
                     with j.cond, j.input_lock:
+                        writing_report=True
                         proc.stdin.write(cli_stdin(prompt, True, staged.blocks if staged else (), user_id=user_id))
                         proc.stdin.flush()
                         initialized = True
+                        if report: self.codex.db.settle(report,"delivered")
                         j.input_ready.set()
                     continue
                 typ, subtype = ev.get("type"), ev.get("subtype")
@@ -1351,6 +1390,7 @@ class Desk:
                 proc.stdout.close()
                 if stderr_thread is None or not stderr_thread.is_alive():
                     proc.stderr.close()
+            if report and not initialized: self.codex.db.settle(report,"unknown" if writing_report else "failed")
             out = foreground.out
             if foreground.slash != "context" and out.result is None and initialized and out.init_sid == native:
                 if any(mid and confirmed_turn(folder, native, mid) for mid in foreground.users):

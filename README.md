@@ -123,3 +123,7 @@ CC Frontstage从本机 `claude --help` 读取 `--permission-mode` 的选项，�
 原版 CLI 的 [`--print`、`stream-json` 和 `--resume`](https://code.claude.com/docs/en/headless) 是公开接口；命令和 `attach` 见 [CLI reference](https://code.claude.com/docs/en/cli-reference)。CC Frontstage不分发或修改 Anthropic 二进制、不禁用其认证方法、不提供共享账号/额度池，也不代用户付费。调用这些命令本身不是对整个产品或供应商的授权。
 
 按 [Legal and compliance：产品集成和凭证](https://code.claude.com/docs/en/legal-and-compliance)，除非另有协议，在产品中运行 Claude Code 需接受并遵守[商业条款](https://www.anthropic.com/legal/commercial-terms)，且终端用户应使用自己的凭证并直接承担费用。本人在未修改的 CLI 内登录，与第三方应用提供 Claude.ai 登录或代用户路由个人订阅凭证不同；后者不允许。开发集成优先用本人的 API Key 或列明支持的云平台。**未核实 PingCodes 的上游合同或转授权**；此只读卡片不构成 Anthropic 认可或合作声明。如要商业部署，请向 Anthropic 及相应供应商书面确认。
+
+### Codex 协作
+
+右侧 **Codex** 标签可选择性关联桌面聊天，按进度、审批和完成状态向当前 Claude 回复。普通聊天默认不加载插件。自动写入需要已连接的桌面中继，未连接时可用公开深度链接手动处理。见 [配置与交付语义](CODEX_COLLABORATION.md)。

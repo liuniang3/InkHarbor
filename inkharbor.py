@@ -115,6 +115,15 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         p = u.path
         method = self.command
+        broker = re.fullmatch(r"/frontstage/codex/(peer|[0-9a-f-]{36})", p)
+        if broker and method == "POST":
+            cx = self.server.desk.codex; cid = broker[1]
+            if not cx.authorized(cid, self.headers.get("Authorization", "")):
+                raise Problem("协作连接未授权。", 403)
+            body = self.body(); args = body.get("arguments") or {}
+            if not isinstance(args, dict): raise Problem("参数无效。")
+            result = cx.peer(body.get("name"), args) if cid == "peer" else cx.tool(cid, body.get("name"), args)
+            return self.reply(200, result)
         if p.startswith("/api/"):
             provided = self.headers.get("Authorization", "").encode("utf-8")
             expected = ("Bearer " + self.server.token).encode()
@@ -124,6 +133,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("此操作须从工作台发起。", 403)
             self.server.touched = time.monotonic()
             d = self.server.desk
+            cx = re.fullmatch("/api/chats/" + UUID + "/codex/([a-z]+)", p)
+            if cx and (method == "POST" or (method == "GET" and cx[2] == "state")):
+                return self.reply(200, d.codex.ui(cx[1], cx[2], self.body() if method == "POST" else {}))
             if p == "/api/health" and method == "GET":
                 return self.reply(
                     200, {**d.health(), "lastUpdate": status_file(d.root), "desktop": bool(getattr(self.server, "desktop", None))}
@@ -409,6 +421,9 @@ def existing(roots, args, *, products):
 
 
 def main():
+    if len(sys.argv)==3 and sys.argv[1]=='--frontstage-codex-mcp':
+        from codex_mcp import serve
+        return serve(sys.argv[2])
     parser = argparse.ArgumentParser(description="CC Frontstage · Claude Code CLI 工作台")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--action", choices=ACTIONS, default="open", help="打开已有窗口或执行桌面快捷操作")
@@ -448,6 +463,7 @@ def main():
         d.profile_fallback = profile.fallback
         server = open_local_server(Server, Handler)
         server.desk = d
+        d.codex.bind(server.server_port)
         server.updater = Updater(root, launch_args)
         server.token = secrets.token_urlsafe(36)
         server.touched = time.monotonic()
@@ -476,7 +492,7 @@ def main():
             while not d.closing:
                 time.sleep(30)
                 with d.lock:
-                    if time.monotonic() - server.touched > 15 * 60 and not d.has_activity():
+                    if time.monotonic() - server.touched > 15 * 60 and not d.has_activity() and not d.codex.db.tracks():
                         d.closing = True
                     else:
                         continue

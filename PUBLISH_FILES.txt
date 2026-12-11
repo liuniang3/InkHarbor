@@ -1,5 +1,6 @@
 .gitattributes
 .gitignore
+CODEX_COLLABORATION.md
 DESKTOP.md
 DSH_SESSION_MATRIX.md
 PUBLISH_FILES.txt
@@ -10,6 +11,11 @@ activity.py
 app_version.py
 attachments.py
 cli_control.py
+codex_collab.py
+codex_desktop.py
+codex_events.py
+codex_journal.py
+codex_mcp.py
 desktop/brand.rc
 desktop/frame.cpp
 desktop/frame.h
@@ -63,6 +69,7 @@ terminal_journal.py
 tests/offline_lab.py
 tests/test_attachments.py
 tests/test_browser.py
+tests/test_codex_collab.py
 tests/test_desktop.py
 tests/test_dsh_browser.py
 tests/test_dsh_sessions.py
@@ -91,6 +98,7 @@ tests/test_turn_browser.py
 tests/test_turn_recovery.py
 tests/test_updater.py
 ui/Activity.jsx
+ui/CodexPanel.jsx
 ui/ComposerTools.jsx
 ui/ImagePreview.jsx
 ui/Metrics.jsx
@@ -99,6 +107,7 @@ ui/NativeTerminal.jsx
 ui/QuotaCard.jsx
 ui/app.jsx
 ui/attachments.js
+ui/codex-panel.css
 ui/desktop-sidebar.css
 ui/dsh/ChatView.module.css
 ui/dsh/Conversation.jsx

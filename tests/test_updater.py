@@ -345,3 +345,28 @@ def test_old_identity_only_at_legacy_handoff(signed):
     with pytest.raises(Problem): crypto.manifest(*canonical, "v" + VERSION, legacy=True)
     assert "/liuniang3/cc-frontstage/releases/latest/download/frontstage-update.json" in network.target(network.LATEST, None)
     with pytest.raises(ValueError): network.asset_path("v" + VERSION, LEGACY_EXE)
+
+
+def test_only_transient_failed_segment_is_retried(monkeypatch):
+    import io
+    from collections import Counter
+    calls=Counter(); sleeps=[]; chunk=512*1024; payload=b'A'*chunk+b'B'*chunk+b'C'
+    def read(path,n,*,timeout,byte_range):
+        a,b=byte_range; calls[a]+=1
+        if a==chunk and calls[a]==1: raise Problem('transient',503)
+        return payload[a:b+1]
+    monkeypatch.setattr(network,'query',read); monkeypatch.setattr(network.time,'sleep',sleeps.append)
+    out=io.BytesIO(); assert network.Feed().download('v2.0.0',len(payload),out)==len(payload)
+    assert out.getvalue()==payload and calls=={0:1,chunk:2,2*chunk:1} and len(sleeps)==1
+
+
+def test_update_transport_keeps_stdlib_system_proxy_resolution(monkeypatch):
+    import io,urllib.request
+    host='http://127.0.0.1:3128';monkeypatch.setattr(urllib.request,'getproxies',lambda:{'https':host})
+    class Response(io.BytesIO):
+        status=200;headers={'Content-Length':'2'}
+        def geturl(self):return 'https://github.com/example'
+    def opener(*handlers):
+        op=urllib.request.build_opener(*handlers);assert any(isinstance(h,urllib.request.ProxyHandler) and h.proxies.get('https')==host for h in op.handlers)
+        return SimpleNamespace(open=lambda *a,**kw: Response(b'ok'))
+    monkeypatch.setattr(network,'build_opener',opener); assert network.query(network.LATEST,100)==b'ok'

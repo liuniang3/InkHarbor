@@ -1,3 +1,4 @@
+import { CodexReport } from "../CodexPanel.jsx";
 /**
  * DeepSeek Harness Web session display adapter (MIT): conversation view tabs,
  * ChatView flow/width, TurnNavigator ladder/preview and sticky Trajectory turns.
@@ -137,6 +138,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
           {detail.fork_source && <button className="dshForkBack" type="button" onClick={() => onOpenRef({ cid: detail.fork_source })}><GitFork size={14}/> 打开来源会话</button>}
           {detail.messages.map(m => {
             const text = m.text || "", user = m.role === "user", focused = anchor?.mid === m.id;
+            const reportOnly = user && m.meta?.codexReport && text === m.meta.codexReport;
             const outputs = m.meta?.outputs || EMPTY_OUTPUTS;
             const findOutput = href => outputAt(outputs, href, detail.workspace?.path);
             const outputButton = (file, children) => <FileAction key={file.id} file={file}
@@ -145,7 +147,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
             const refButton = (reference, label, key) => <RefButton key={key} reference={reference} title={titles.get(reference.cid)} open={() => onOpenRef(reference, m.id)}>{label}</RefButton>;
             return <article className={cx("msg", user ? "fromUser" : "fromClaude", focused && "refTarget")} key={m.id}
               data-message-id={m.id} data-reply-for={m.meta?.replyTo} data-image-gallery tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
-              <div className="msgAuthor">{user ? <span className="person">你</span> : <Mark small />}<b>{user ? "你" : (m.meta?.slash || m.meta?.skill) ? `Claude Code · /${m.meta.slash || m.meta.skill}` : "Claude"}</b>
+              <div className="msgAuthor">{user ? <span className="person">{reportOnly ? "C" : "你"}</span> : <Mark small />}<b>{user ? (reportOnly ? "Codex" : "你") : (m.meta?.slash || m.meta?.skill) ? `Claude Code · /${m.meta.slash || m.meta.skill}` : "Claude"}</b>
                 {!user && <span className="microlabel">{m.meta?.access && m.meta.access !== "read" ? accessName(m.meta.access) : "CLAUDE CODE"}</span>}
                 {user && m.state === "queued" && <span className="microlabel">已送至 CLI · 排队中</span>}
                 {user && m.meta?.mergedInto && <span className="microlabel">已合并到下一轮</span>}
@@ -153,7 +155,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
                 <time title={labelDate(m.created)}>{labelDate(m.created)}</time>
               </div>
               {!!m.meta?.tools?.length && <details className="dshProcess"><summary>CLI 工具 · {m.meta.tools.length} 次</summary><ul>{m.meta.tools.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
-              {user ? <div className="userbody">{refParts(text).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div> :
+              {user ? <><div className="userbody">{refParts(m.meta?.codexReport ? text.replace(m.meta.codexReport, "").trimEnd() : text).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div>{m.meta?.codexReport&&<CodexReport body={m.meta.codexReport}/>}</> :
                 <ReplyLinks.Provider value={{ findOutput, refButton, outputButton, chat: detail.id }}>
                   <ReplyMarkdown text={text} streaming={m.state === "running"} outputs={outputs} workspace={detail.workspace?.path} />
                 </ReplyLinks.Provider>}
@@ -219,7 +221,7 @@ function Trajectory({ turns, open, allowFork, onFork }) {
     {!displayed.length && <p className="loading">没有符合筛选的回合。</p>}
   </section>;
 }
-export function SessionDetails({ terminal, detail, width, tab, setTab, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu, copyResume }) {
+export function SessionDetails({ codex, terminal, detail, width, tab, setTab, full, setFull, close, copy, show, archive, go, onOutput, onOutputMenu, copyResume }) {
   const rows = detail.messages.filter(m => m.role === "assistant");
   const files = detail.messages.flatMap(m => [
     ...(m.files || []).filter(name => !m.meta?.images?.some(image => image.name === name)).map((name, i) => ({ name, key: m.id+":"+i, mid: m.id })),
@@ -229,8 +231,8 @@ export function SessionDetails({ terminal, detail, width, tab, setTab, full, set
   const measure = field => rows.some(r => Number.isInteger(r.meta?.[field])) ? rows.reduce((v, r) => v + (r.meta?.[field] || 0), 0) : null;
   return <aside className={cx("dshDetails", tab==="terminal" && "dshTerminalPanel", full && "dshDetailsFull")} style={width ? { "--details-width": `${width}px` } : undefined} aria-label="会话详情面板">
     <div className="dshDetailsHead"><b>会话详情</b><button type="button" className="icon" aria-pressed={full} aria-label={full ? "退出全屏详情" : "全屏查看详情"} onClick={() => setFull(!full)}><Scan size={17}/></button><button type="button" className="icon" aria-label="关闭会话详情" onClick={close}><X size={17}/></button></div>
-    <div className="dshDetailsTabs" role="tablist" aria-label="详情视图">{[["details", "详情"], ["files", "附件"], ["terminal", "原生终端"]].map(([id, text]) => <button type="button" key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>)}</div>
-    {tab === "terminal" ? terminal : tab === "details" ? <div className={panel.details} data-session-panel-details="">
+    <div className="dshDetailsTabs" role="tablist" aria-label="详情视图">{[["details", "详情"], ["files", "附件"], ["terminal", "原生终端"],["codex", "Codex"]].map(([id, text]) => <button type="button" key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>)}</div>
+    {tab === "codex" ? codex : tab === "terminal" ? terminal : tab === "details" ? <div className={panel.details} data-session-panel-details="">
       <b className={panel.title}>{detail.title}</b><div className={panel.line}>创建：{labelDate(detail.created)}</div><div className={panel.line}>更新：{labelDate(detail.updated)}</div>
       <div className={panel.line}>项目：{detail.workspace?.name || "普通对话"}</div>{detail.workspace && <div className={panel.line}>{detail.workspace.path}</div>}
       <div className={panel.status}>{detail.archived ? "已归档 · 只读" : detail.activePhase === "generating" ? "正在生成" : detail.activePhase === "background" ? "后台任务运行中" : detail.pendingFork ? "分叉待续聊" : "可继续"}</div>

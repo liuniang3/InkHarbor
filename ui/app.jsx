@@ -1,3 +1,4 @@
+import { CodexPanel } from "./CodexPanel.jsx";
 import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -495,6 +496,11 @@ function App() {
   const setView = (view, id = cid) => { if (id) setPanelState(prev => ({ ...prev, [id]: { ...prev[id], view } })); };
   const showDetails = value => { if (cid) setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid], details: value } })); };
   const showDetailsTab = tab => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid], detailsTab: tab } }));
+  const revealCodex = () => { if(cid)setPanelState(prev=>({...prev,[cid]:{...prev[cid],details:prev[cid]?.details||'open',detailsTab:'codex'}})); };
+  const codexFocus = useRef(null);
+  useEffect(()=>{if(!runIndex)return; const next=runIndex.codexFocus||{}; const last=codexFocus.current; codexFocus.current=next;
+    if(last) for(const [id,n] of Object.entries(next)) if(n>(last[id]||0)) setPanelState(prev=>({...prev,[id]:{...prev[id],details:prev[id]?.details||'open',detailsTab:'codex'}}));
+  },[runIndex]);
   const revealTerminal = () => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid],
     details: prev[cid]?.details || "open", detailsTab: "terminal" } }));
   const popRef = useRef(null);
@@ -1140,6 +1146,18 @@ function App() {
     catch (e) { notify(e.message); }
   }
   async function send(slashDelivery = null) {
+    if (!slashDelivery && draft.text.trim()==='/codex' && !draft.files.length) {
+      if (busy.current) return;
+      if (cid) { revealCodex(); patch({text:''});return; }
+      busy.current=true;
+      try {
+        await permissionWrite.current; const id=(await api('chats','POST',{project})).id;
+        selected.current=id; C(id); sessionStorage.setItem('inkharbor-chat',id);
+        W(prev=>({...prev,[dk]:{...draft,text:''},[id]:{...draft,text:''}}));
+        setPanelState(prev=>({...prev,[id]:{...prev[id],details:'open',detailsTab:'codex'}}));
+        await Promise.all([load(id),listRefresh()]);
+      } catch(e) {notify(e.message)} finally {busy.current=false} return;
+    }
     if (composerRestoring || busy.current) return;
     if (terminalBusy) { await sendToTerminal(); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
@@ -1768,6 +1786,7 @@ function App() {
               disabled={posting} onClick={() => !busy.current && sendToTerminal("/tasks")}>后台任务 {nativeTerminal.background} 项运行中 · 管理</button>}
             {terminalBusy && ["waiting", "waiting_for_input", "blocked", "needs_attention"].includes(nativeTerminal?.status) &&
               <button type="button" className="questionTerminalHint" onClick={revealTerminal}>Claude Code 等待操作 · 去原生终端处理</button>}
+            {!!runIndex?.codexPending?.[cid] && <button type="button" className="backgroundStatus quiet" onClick={revealCodex}>Codex 有 {runIndex.codexPending[cid]} 条新回报 · 查看</button>}
             <div className="composerfoot compactFoot">
               {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${terminalBusy}`}
                 detail={detail} selection={terminalBusy ? null : draft.model} selectedLabel={terminalBusy ? "原生终端" : modelNames[draft.model]}
@@ -1797,7 +1816,7 @@ function App() {
           {detailsMode !== "full" && <div className="dshDetailsResize" role="separator" aria-label="调整右侧面板宽度" title="拖动调整右侧面板宽度，双击恢复默认"
             aria-orientation="vertical" tabIndex={0} onPointerDown={resizeDetails} onPointerMove={resizeDetails}
             onPointerUp={resizeDetails} onPointerCancel={resizeDetails} onDoubleClick={() => persistDetailsWidth(0)} onKeyDown={resizeDetailsKeys}/>}
-          <SessionDetails copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
+          <SessionDetails codex={<CodexPanel key={cid} cid={cid} api={api} notify={notify}/>} copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
             terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort }} beforeStart={() => optionWrites.current.get(cid)}
               status={nativeTerminal} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}
             key={cid} detail={detail} width={detailsWidth} tab={detailsTab} setTab={showDetailsTab}

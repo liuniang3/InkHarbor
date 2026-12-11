@@ -71,3 +71,13 @@ def prepare_references(store, text, prompt, data, workspace=None):
 
     sent = LINKS.sub(append_locator, prompt) + "".join(parts)
     return sent, receipt, [uri + locators[uri] for uri in locators if uri in added] + parts
+
+
+def compose_with_report(store, text, prompt, data, workspace, report=None):
+    """Only the user's own text opts into reference resolution, never a peer's quoted report."""
+    suffix = "\n\n" + report["body"] if report else ""
+    if suffix and text.endswith(suffix) and prompt.endswith(suffix):
+        user = text[:-len(suffix)]
+        rendered, quotes, extras = prepare_references(store, user, prompt[:-len(suffix)], {**data,"text":user}, workspace)
+        return rendered + suffix, quotes, extras
+    return prepare_references(store, text, prompt, data, workspace)

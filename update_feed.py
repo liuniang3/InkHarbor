@@ -15,7 +15,7 @@ ASSETS = frozenset((EXE, UPDATE_STEM + ".json", UPDATE_STEM + ".sig"))
 TAG_PATTERN = r"v(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}"
 TAG = re.compile(TAG_PATTERN)
 DOWNLOAD = re.compile(rf"download/({TAG_PATTERN})/(?:" + "|".join(map(re.escape, sorted(ASSETS))) + ")")
-UNAVAILABLE = "无法访问 GitHub 公开发布。请检查网络能否访问 GitHub 的发行附件，或从发布页手动下载安装。"
+UNAVAILABLE = "无法下载 GitHub 发行附件。请检查网络或系统代理，或从发布页下载安装包。"
 LATEST = f"latest/download/{UPDATE_STEM}.json"
 BAD_FEED = "GitHub 稳定版缺少完整的签名更新文件，未安装。"
 
@@ -146,10 +146,18 @@ class Feed:
 
         def part(start):
             n = min(size - start, chunk)
-            data = query(path, n, timeout=90, byte_range=(start, start + n - 1))
-            if len(data) != n:
-                raise Problem("更新下载不完整，未安装。", 422)
-            return data
+            for attempt in range(3):
+                try:
+                    data = query(path, n, timeout=90, byte_range=(start, start + n - 1))
+                    if len(data) != n:
+                        raise Problem("分段下载未完成。", 503)
+                    return data
+                except Problem as exc:
+                    if exc.status != 503:
+                        raise
+                    if attempt == 2:
+                        raise Problem(UNAVAILABLE, 503) from None
+                    time.sleep((0.35, 1.0)[attempt])
 
         # Bound memory and concurrent requests. Hash the reassembled image before execution.
         try:

@@ -279,7 +279,7 @@ class Console:
             return {**self.view, "rev": self.view_rev,
                     "messages": [msg for v, msg in self.view_rows.values() if v > after]}
 
-    def submit(self, text):
+    def submit(self, text, *, idle_only=False):
         if not isinstance(text, str) or not text.strip():
             raise Problem("请先输入消息。")
         try:
@@ -294,6 +294,7 @@ class Console:
                 raise Problem("终端已退出或切换会话。", 409)
             # The 2.1.337 editor stays open during work and owns its queue.
             # Its registration marks native menus and approvals as waiting.
+            if idle_only and r["status"] != "idle": raise Problem("Codex 回报等终端空闲后送入。",409)
             if not self.bracketed or r["status"] not in INPUT_STATUS:
                 raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A

@@ -535,7 +535,7 @@ class Store:
             native = msg['native_session'] or (chat['native'] if anchor else None)
             return {**dict(chat), "sessions": [native] if native else [], "anchor": anchor}
 
-    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="manual", additions=(), images=()):
+    def begin(self, cid, text, names, model, effort="auto", route=None, quotes=(), *, slash=None, skill=None, access="manual", additions=(), images=(), codex_report=None):
         mid = uid()
         stamp = now()
         meta = {**({"slash": slash} if slash else {}), **({"skill": skill} if skill else {}),
@@ -576,7 +576,7 @@ class Store:
                         "",
                         stamp,
                         json.dumps(quotes),
-                        json.dumps({**({"sendAdditions": additions} if additions else {}),
+                        json.dumps({**({"codexReport": codex_report} if codex_report else {}), **({"sendAdditions": additions} if additions else {}),
                                     **({"images": images} if images else {})}, ensure_ascii=False),
                     ),
                     (mid, cid, "assistant", "", "[]", "running", "", stamp, "[]", json.dumps(meta)),
