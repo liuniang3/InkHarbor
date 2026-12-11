@@ -578,8 +578,26 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                 )
                 pg.reload()
                 pg.get_by_role("button", name="协作面板验收", exact=True).click()
-                expect(pg.locator(".cxReport").first).to_be_visible(timeout=12000)
+                report = pg.locator("article.msg").filter(has=pg.locator(".cxReport"))
+                expect(report.locator(".cxReport")).to_be_visible(timeout=12000)
+                expect(report.locator(".userbody")).to_have_count(0)
                 emit(pg, "Codex-回报卡片.png")
+                # A genuine user turn can carry a report too: only the report-only bubble disappears.
+                def linked():
+                    return lab.api("chats/" + cid + "/codex/state")["links"][0]
+
+                before = linked()["head"]
+                # A persisted report row appears before the CLI's confirmed write. Exercise the
+                # next independent turn only after its predecessor was actually delivered.
+                wait_for(lambda: linked()["seen"] == before, 20)
+                append(p, item("AgentMessage", phase="commentary", text="第二组检查仍在进行。"))
+                wait_for(lambda: linked()["head"] > before, 12)
+                lab.finish(lab.turn(cid, "保留我的正文"))
+                pg.reload()
+                btn(pg, "协作面板验收").click()
+                expect(report).to_have_count(2)
+                expect(report.last.locator(".userbody")).to_have_text("保留我的正文")
+                expect(report.last.locator(".cxReport")).to_contain_text("第二组检查仍在进行。")
                 assert not errors
             finally:
                 br.close()

@@ -345,10 +345,33 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
 
     def click_visible(kind, name):
         target = control(app, kind, name)
-        rect = target.rectangle()
-        point = ((rect.left + rect.right)//2, (rect.top + rect.bottom)//2)
-        until(lambda: g.GetForegroundWindow() == w and g.GetAncestor(g.WindowFromPoint(point), c.GA_ROOT) == w)
-        mouse.click(coords=point)
+        # WebView can finish laying out the composer after its HWND becomes ready.
+        # A point somewhere in the right top-level window is not necessarily on the button.
+        screen = UI(backend="uia")
+        previous = None
+
+        def usable_point():
+            nonlocal previous
+            if g.GetForegroundWindow() != w or not target.is_enabled():
+                previous = None
+                return None
+            rect = target.rectangle()
+            point = ((rect.left + rect.right)//2, (rect.top + rect.bottom)//2)
+            if g.GetAncestor(g.WindowFromPoint(point), c.GA_ROOT) != w:
+                previous = None
+                return None
+            hit = screen.from_point(*point)
+            for _ in range(4):
+                if not hit: break
+                if hit.element_info == target.element_info:
+                    stable = previous == point
+                    previous = point
+                    return point if stable else None
+                hit = hit.parent()
+            previous = None
+            return None
+
+        mouse.click(coords=until(usable_point))
 
     UI(backend="win32").window(handle=w).set_focus()
     # Trusted clicks keep WebView's transient user activation for pickers and downloads.

@@ -138,7 +138,10 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
           {detail.fork_source && <button className="dshForkBack" type="button" onClick={() => onOpenRef({ cid: detail.fork_source })}><GitFork size={14}/> 打开来源会话</button>}
           {detail.messages.map(m => {
             const text = m.text || "", user = m.role === "user", focused = anchor?.mid === m.id;
-            const reportOnly = user && m.meta?.codexReport && text === m.meta.codexReport;
+            const report = user && m.meta?.codexReport;
+            const reportAt = report ? text.lastIndexOf(report) : -1;
+            const userText = reportAt < 0 ? text : (text.slice(0, reportAt) + text.slice(reportAt + report.length)).trimEnd();
+            const reportOnly = !!report && !userText.trim();
             const outputs = m.meta?.outputs || EMPTY_OUTPUTS;
             const findOutput = href => outputAt(outputs, href, detail.workspace?.path);
             const outputButton = (file, children) => <FileAction key={file.id} file={file}
@@ -155,7 +158,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
                 <time title={labelDate(m.created)}>{labelDate(m.created)}</time>
               </div>
               {!!m.meta?.tools?.length && <details className="dshProcess"><summary>CLI 工具 · {m.meta.tools.length} 次</summary><ul>{m.meta.tools.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
-              {user ? <><div className="userbody">{refParts(m.meta?.codexReport ? text.replace(m.meta.codexReport, "").trimEnd() : text).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div>{m.meta?.codexReport&&<CodexReport body={m.meta.codexReport}/>}</> :
+              {user ? <>{!reportOnly && <div className="userbody">{refParts(userText).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div>}{report && <CodexReport body={report}/>}</> :
                 <ReplyLinks.Provider value={{ findOutput, refButton, outputButton, chat: detail.id }}>
                   <ReplyMarkdown text={text} streaming={m.state === "running"} outputs={outputs} workspace={detail.workspace?.path} />
                 </ReplyLinks.Provider>}
