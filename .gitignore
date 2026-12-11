@@ -17,7 +17,7 @@
 !/output_files.py
 !/package-lock.json
 !/package.json
-!/packaging/inkharbor.ico
+!/packaging/ccfrontstage.ico
 !/packaging/notices/CPython-and-bundled-libraries.txt
 !/packaging/notices/DeepSeek-Harness-MIT.txt
 !/packaging/notices/KaTeX-fonts-OFL.txt
@@ -160,3 +160,11 @@ __pycache__/
 !/tests/test_turn_browser.py
 
 !/tests/test_responsive_browser.py
+
+!/profiles.py
+!/desktop/frame.h
+!/desktop/frame.cpp
+!/ui/window-frame.css
+!/web/frontstage.png
+!/tests/test_profiles.py
+!/scripts/verify-bridge-upgrade.py

@@ -3,13 +3,14 @@
 import contextlib, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from engine import HIDDEN, Problem, kill_owned
-from app_version import VERSION
+from app_version import LEGACY_EXE, PROGRAM_NAMES, VERSION
 from update_crypto import manifest, sha_file, version_key
 from update_feed import Feed
+from profiles import OLD_NAMES, update_status_root
 
 STAGE = re.compile(r"\.inkharbor-update-[0-9a-f]{32}\Z")
 FILES = {
-    "InkHarbor.exe",
+    *PROGRAM_NAMES,
     "update.json",
     "update.sig",
     "from.sha256",
@@ -23,7 +24,7 @@ FILES = {
 RESULTS = {
     "ok": "更新已安装。",
     "restored": "新版未能正常启动，已经恢复旧版。",
-    "unchanged": "程序未被替换。请关闭其他 InkHarbor 窗口，或检查安装目录写权限，然后再试。",
+    "unchanged": "程序未被替换。请关闭其他 CC Frontstage 窗口，或检查安装目录写权限，然后再试。",
     "recovery": "自动恢复未完成。请关闭工作台，使用同一目录下更新暂存文件夹中的 previous.bak 恢复，或重新解压便携包。",
 }
 
@@ -138,7 +139,7 @@ class Updater:
                 "installable": bool(
                     getattr(sys, "frozen", False)
                     and os.name == "nt"
-                    and Path(sys.executable).name.lower() == "inkharbor.exe"
+                    and Path(sys.executable).name in PROGRAM_NAMES
                 ),
             }
 
@@ -147,8 +148,8 @@ class Updater:
         if not getattr(sys, "frozen", False) or os.name != "nt":
             raise Problem("自动安装只用于 Windows 便携版，请从发行包启动。", 409)
         target = Path(sys.executable)
-        if target.name.lower() != "inkharbor.exe" or not regular(target):
-            raise Problem("请保留可执行文件名 InkHarbor.exe 或手动解压新版。", 409)
+        if target.name not in PROGRAM_NAMES or not regular(target):
+            raise Problem("请保留原可执行文件名，或手动解压新版。", 409)
         with self.once():
             with d.lock:
                 idle(d)
@@ -162,7 +163,7 @@ class Updater:
             proc = None
             try:
                 stage = new_stage(target.parent)
-                candidate = stage / "InkHarbor.exe"
+                candidate = stage / target.name
                 (stage / "update.json").write_bytes(raw)
                 (stage / "update.sig").write_bytes(sig)
                 with candidate.open("xb") as f:
@@ -235,7 +236,7 @@ def swap_and_restart(stage, target, info, args, root):
         if any(p.exists() for p in (backup, new, stage / "ack")):
             raise ValueError()
         shutil.copyfile(target, backup)
-        shutil.copyfile(stage / "InkHarbor.exe", new)
+        shutil.copyfile(stage / target.name, new)
         if (
             sha_file(backup) != old
             or sha_file(new) != info["sha256"]
@@ -246,14 +247,17 @@ def swap_and_restart(stage, target, info, args, root):
         swapped = True
         child = start_app(target, [*args, "--update-receipt", stage.name])
         ack = stage / "ack"
+        # A brand transition may copy the legacy browser and image profiles
+        # before the first launch acknowledges. The old data remains intact.
+        ready_timeout = 180 if root.name in OLD_NAMES else 55
         if (
-            not spin(lambda: ack.exists() or child.poll() is not None, 55)
+            not spin(lambda: ack.exists() or child.poll() is not None, ready_timeout)
             or not ack.exists()
             or ack.read_text("ascii") != info["version"]
             or child.poll() is not None
         ):
             raise RuntimeError()
-        status_file(root, "ok")
+        status_file(update_status_root(root), "ok")
         (stage / "installed").touch()
         return "ok"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
@@ -286,12 +290,17 @@ def finish_update(parent, root, args):
         return 1
     exe = Path(sys.executable)
     stage = exe.parent
-    target = stage.parent / "InkHarbor.exe"
-    if exe.name != "InkHarbor.exe" or not good_stage(stage) or not regular(target):
+    target = stage.parent / exe.name
+    if exe.name not in PROGRAM_NAMES or not good_stage(stage) or not regular(target):
         return 1
-    m = manifest(
-        (stage / "update.json").read_bytes(), (stage / "update.sig").read_bytes()
-    )
+    raw, sig = (stage / "update.json").read_bytes(), (stage / "update.sig").read_bytes()
+    try:
+        m = manifest(raw, sig)
+    except Problem:
+        if exe.name != LEGACY_EXE:
+            raise
+        # Compatibility applies only to an old updater's local handoff, never discovery.
+        m = manifest(raw, sig, legacy=True)
     if (
         m["version"] != VERSION
         or exe.stat().st_size != m["bytes"]
@@ -343,7 +352,7 @@ def acknowledge(name):
             if not (stage / "installed").is_file():
                 continue
             try:
-                (stage / "InkHarbor.exe").unlink()
+                (stage / target.name).unlink()
             except PermissionError:
                 continue
             except FileNotFoundError:

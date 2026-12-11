@@ -68,7 +68,7 @@ class DesktopLab(Lab):
             g.EnumWindows(
                 lambda w, _: (
                     found.append(w)
-                    if g.GetClassName(w) == "InkHarbor.Desktop"
+                    if g.GetClassName(w) == "CCFrontstage.Desktop"
                     and proc.GetWindowThreadProcessId(w)[1] == pid
                     else None
                 ),
@@ -179,10 +179,10 @@ def test_desktop_window_shell_and_real_session(desktop, tmp_path):
         shell.IID_IShellLink,
     )
     link.QueryInterface(pythoncom.IID_IPersistFile).Load(
-        str(lab.data / "墨港 InkHarbor.lnk")
+        str(lab.data / "CC Frontstage.lnk")
     )
     assert Path(link.GetPath(0)[0]).name.lower() == (
-        "inkharbor.exe" if lab.exe else "pythonw.exe"
+        Path(lab.exe).name.lower() if lab.exe else "pythonw.exe"
     )
     assert str(lab.data) in link.GetArguments() and "#key=" not in link.GetArguments()
     aid = (
@@ -190,7 +190,7 @@ def test_desktop_window_shell_and_real_session(desktop, tmp_path):
         .GetValue(pscon.PKEY_AppUserModel_ID)
         .GetValue()
     )
-    assert aid.startswith("InkHarbor.Desktop.")
+    assert aid.startswith("CCFrontstage.Desktop.")
     assert (
         propsys.SHGetPropertyStoreForWindow(w, propsys.IID_IPropertyStore)
         .GetValue(pscon.PKEY_AppUserModel_ID)
@@ -205,7 +205,7 @@ def test_desktop_window_shell_and_real_session(desktop, tmp_path):
     pretty = ctypes.create_unicode_buffer(256)
     assert (
         ctypes.windll.shlwapi.SHLoadIndirectString(indirect, pretty, 256, None) == 0
-        and pretty.value == "墨港 InkHarbor"
+        and pretty.value == "CC Frontstage"
     )
     taskfiles = list(
         (lab.home / "AppData/Roaming/Microsoft/Windows/Recent/CustomDestinations").glob(
@@ -225,13 +225,13 @@ def test_desktop_window_shell_and_real_session(desktop, tmp_path):
         lab.key not in " ".join(p.cmdline()) for p in processes if p.is_running()
     )
     assert tray_labels(w) == [
-        "打开墨港",
+        "打开 CC Frontstage",
         "新建对话",
         "添加项目文件夹…",
         "搜索会话",
         "连接与设置",
         "软件更新",
-        "退出墨港…",
+        "退出 CC Frontstage…",
     ]
     box = control(app, "Edit", "消息")
     box.set_edit_text("未发送的桌面草稿")
@@ -334,8 +334,7 @@ def complete_file_dialog(dialog, path):
 def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
     import threading
     import win32gui as g, win32con as c
-    from pywinauto import Desktop as UI
-    from concurrent.futures import ThreadPoolExecutor
+    from pywinauto import Desktop as UI, mouse
 
     lab = desktop
     w = lab.window()
@@ -343,25 +342,27 @@ def test_desktop_export_attachment_and_resident_generation(desktop, tmp_path):
     until(lambda: lab.api("desktop/preferences")["ready"])
     sample = tmp_path / "桌面附件.txt"
     sample.write_text("南山样本", "utf8")
-    with ThreadPoolExecutor(1) as workers:
-        invoke = workers.submit(control(app, "Button", "添加材料").invoke)
-        complete_file_dialog(file_dialog(lab), sample)
-        invoke.result(timeout=8)
-        control(app, "Button", "移除 桌面附件.txt")
-        send_desktop_text(app, "FILE_MARKER")
-        control(app, "Text", "材料摘要：南山样本。", 30)
-        until(lambda: not lab.api("health")["busy"])
-        # The WebView menu exposes keyboard activation (not always InvokePattern).
-        control(app, "Button", "对话选项").type_keys("{ENTER}")
-        export = control(app, "MenuItem", "导出 Markdown")
-        invoke = workers.submit(export.type_keys, "{ENTER}")
-        out = tmp_path / "导出 样本.md"
-        complete_file_dialog(file_dialog(lab, "导出会话为 Markdown"), out)
-        invoke.result(timeout=8)
-        until(
-            lambda: out.is_file()
-            and "材料摘要：南山样本。" in out.read_text("utf-8-sig")
-        )
+
+    def click_visible(kind, name):
+        target = control(app, kind, name)
+        rect = target.rectangle()
+        point = ((rect.left + rect.right)//2, (rect.top + rect.bottom)//2)
+        until(lambda: g.GetForegroundWindow() == w and g.GetAncestor(g.WindowFromPoint(point), c.GA_ROOT) == w)
+        mouse.click(coords=point)
+
+    UI(backend="win32").window(handle=w).set_focus()
+    # Trusted clicks keep WebView's transient user activation for pickers and downloads.
+    click_visible("Button", "添加材料")
+    complete_file_dialog(file_dialog(lab), sample)
+    control(app, "Button", "移除 桌面附件.txt")
+    send_desktop_text(app, "FILE_MARKER")
+    control(app, "Text", "材料摘要：南山样本。", 30)
+    until(lambda: not lab.api("health")["busy"])
+    click_visible("Button", "对话选项")
+    click_visible("MenuItem", "导出 Markdown")
+    out = tmp_path / "导出 样本.md"
+    complete_file_dialog(file_dialog(lab, "导出会话为 Markdown"), out)
+    until(lambda: out.is_file() and "材料摘要：南山样本。" in out.read_text("utf-8-sig"))
     gate = lab.mock.markdown_continue = threading.Event()
     try:
         send_desktop_text(app, "MARKDOWN_STREAM_QA")
@@ -437,4 +438,96 @@ def test_webview_zoom_shortcuts_resize_native_controls(desktop):
     send("^0"); until(lambda: abs(height() - original) <= 1)
     send("^{VK_SUBTRACT}"); until(lambda: height() < original - 1)
     send("^0"); until(lambda: abs(height() - original) <= 1)
+    assert not desktop.mock.calls
+
+
+
+def test_custom_caption_preserves_window_semantics(desktop):
+    import win32gui as g, win32api as a, win32con as c
+    from pywinauto import Desktop as UI, keyboard, mouse
+
+    w = desktop.window(); app = UI(backend="uia").window(handle=w)
+    until(lambda: desktop.api("desktop/preferences")["ready"])
+    g.SetWindowPos(w, None, 100, 94, 900, 630, c.SWP_NOZORDER)
+    UI(backend="win32").window(handle=w).set_focus()
+    dpi = ctypes.windll.user32.GetDpiForWindow(w)
+    px = lambda n: (n*dpi+48)//96
+    normal = g.GetWindowRect(w)
+    assert g.GetClientRect(w)[3] == normal[3]-normal[1]  # no stock caption
+    assert g.GetWindowText(w) == "CC Frontstage"
+    x0, y0, x1, y1 = normal
+    y = y0 + px(25); edge = x1-px(6); ww = px(46)
+    maximize, close, drag = (edge-ww-ww//2, y), (edge-ww//2, y), (edge-3*ww-px(18), y)
+    hit = lambda p: g.SendMessage(w, c.WM_NCHITTEST, 0, a.MAKELONG(*p))
+    assert hit(maximize) == c.HTMAXBUTTON  # Win11 Snap Layouts contract
+    assert hit(close) == c.HTCLOSE and hit(drag) == c.HTCAPTION
+    assert hit((x1-2, (y0+y1)//2)) == c.HTRIGHT and hit((x0+70,y0+1)) == c.HTTOP
+    assert g.WindowFromPoint(maximize) == w
+    brand = (x0+px(24), y)
+    mouse.press(coords=brand)
+    try:
+        time.sleep(.12)
+        mouse.move(coords=(brand[0]+9,brand[1]+3))
+        time.sleep(.23)
+        mouse.move(coords=(brand[0]+48,brand[1]+21))
+        time.sleep(.18)
+    finally:
+        mouse.release(coords=(brand[0]+48,brand[1]+21))
+    until(lambda: g.GetWindowRect(w)[0] >= x0 + 25)
+    left, top, right, _ = g.GetWindowRect(w)
+    drag = (right-px(6)-3*ww-px(18),top+px(25))
+    assert hit(drag) == c.HTCAPTION and g.WindowFromPoint(drag) == w
+    mouse.move(coords=drag)
+    time.sleep(ctypes.windll.user32.GetDoubleClickTime()/1000 + .1)
+    mouse.double_click(coords=drag)
+    until(lambda: ctypes.windll.user32.IsZoomed(w))
+    monitor = a.GetMonitorInfo(a.MonitorFromWindow(w, c.MONITOR_DEFAULTTONEAREST))["Work"]
+    client = g.GetClientRect(w)
+    assert g.ClientToScreen(w, (0,0)) == monitor[:2]
+    assert g.ClientToScreen(w, client[2:]) == monitor[2:]
+    # Restore via the actual native caption button; then verify WebView buttons
+    # share the top bar but still accept click/keyboard interaction.
+    point=(monitor[2]-ww-ww//2,monitor[1]+px(22))
+    mouse.click(coords=point); until(lambda: not ctypes.windll.user32.IsZoomed(w))
+    left, top, _, _ = g.GetWindowRect(w)
+    click_brand=(left+px(24),top+px(25))
+    mouse.move(coords=click_brand); time.sleep(.22)
+    mouse.double_click(coords=click_brand)
+    until(lambda: ctypes.windll.user32.IsZoomed(w))
+    mouse.click(coords=point); until(lambda: not ctypes.windll.user32.IsZoomed(w))
+    control(app,"Button","切换项目").click_input()
+    control(app,"Button","关闭弹窗").invoke()
+    control(app,"Edit","消息").set_focus()
+    # The fixture machine already registers Alt+Space globally; post the real
+    # Win32 key message without interfering with that unrelated hotkey owner.
+    from ctypes import wintypes
+    from win32process import GetWindowThreadProcessId
+
+    class GuiThreadInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD)] + [
+            (name, wintypes.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")
+        ] + [("rcCaret", wintypes.RECT)]
+
+    info = GuiThreadInfo(); info.cbSize = ctypes.sizeof(info)
+    thread, _ = GetWindowThreadProcessId(w)
+    def system_menu_open():
+        # On newer Windows the native menu can sit on DWM's composed surface;
+        # observe the owning GUI thread, not a desktop-global #32768 lookup.
+        return bool(ctypes.windll.user32.GetGUIThreadInfo(thread, ctypes.byref(info))
+                    and info.flags & c.GUI_INMENUMODE and info.menu == w)
+
+    anchor = control(app,"Edit","消息").rectangle()
+    mouse.click(coords=(anchor.left+15, anchor.top+10))
+    until(lambda: g.GetForegroundWindow() == w)
+    time.sleep(.2)
+    g.PostMessage(w, c.WM_SYSKEYDOWN, c.VK_SPACE, 1 << 29)
+    try:
+        until(system_menu_open,8)
+    finally:
+        keyboard.send_keys("{ESC}",vk_packet=False,turn_off_numlock=False)
+    until(lambda: not system_menu_open())
+    mouse.click(coords=(g.GetWindowRect(w)[2]-px(6)-ww//2,g.GetWindowRect(w)[1]+px(25)))
+    until(lambda: not g.IsWindowVisible(w))
+    assert desktop.second("open") == 0
+    until(lambda: g.IsWindowVisible(w))
     assert not desktop.mock.calls

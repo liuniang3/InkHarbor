@@ -1,4 +1,4 @@
-InkHarbor — third-party notices
+CC Frontstage — third-party notices
 The upstream projects below remain under their respective licenses. The Claude Code CLI is installed separately and is not distributed in this product.
 
 ==== @ungap/structured-clone 1.4.0 (ISC) ====

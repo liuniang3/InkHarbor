@@ -164,7 +164,7 @@ class Mock(BaseHTTPRequestHandler):
                 txt = "已原生读取链接目标记录。" if "SYNTHETIC_LINK_FILE_BLUE_19" in json.dumps(permission_result) else "未找到链接目标记录。"
             else:
                 import re
-                files = re.search(r'墨港定位信息：(.*?)〕', "\n".join(b.get('text', '') for b in tail if isinstance(b, dict) and b.get('type') == 'text'))
+                files = re.search(r'CC Frontstage 定位信息：(.*?)〕', "\n".join(b.get('text', '') for b in tail if isinstance(b, dict) and b.get('type') == 'text'))
                 locator = json.loads(files[1]) if files else {}
                 sessions = locator.get("Claude Code 原生会话", [])
                 paths = [p for session in sessions for p in session.get("jsonl", [])]
@@ -268,7 +268,7 @@ class Mock(BaseHTTPRequestHandler):
                 else "没有见过这个标记。"
             )
         elif "CHECK_LOCAL_REFERENCE" in last:
-            if "NEVER_INCLUDE_" in last or not ("inkharbor://" in last and "墨港定位信息" in last):
+            if "NEVER_INCLUDE_" in last or not (any(scheme in last for scheme in ("ccfrontstage://", "inkharbor://")) and "CC Frontstage 定位信息" in last):
                 txt = "引用验收：发送了不应发送的内容。"
             elif "唯一允许的引文" in last:
                 txt = "引用验收：仅收到选定原文。"

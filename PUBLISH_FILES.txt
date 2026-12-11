@@ -11,6 +11,8 @@ app_version.py
 attachments.py
 cli_control.py
 desktop/brand.rc
+desktop/frame.cpp
+desktop/frame.h
 desktop/host.cpp
 desktop/shell.cpp
 desktop/shell.h
@@ -27,7 +29,7 @@ native_models.py
 output_files.py
 package-lock.json
 package.json
-packaging/inkharbor.ico
+packaging/ccfrontstage.ico
 packaging/notices/CPython-and-bundled-libraries.txt
 packaging/notices/DeepSeek-Harness-MIT.txt
 packaging/notices/KaTeX-fonts-OFL.txt
@@ -37,6 +39,7 @@ packaging/notices/Native-terminal-licenses.txt
 packaging/notices/PyInstaller-license-and-bootloader-exception.txt
 packaging/notices/npm-rehype-katex.txt
 packaging/windows.nsi
+profiles.py
 quota.py
 references.py
 routes.py
@@ -49,6 +52,7 @@ scripts/host_preflight.py
 scripts/package-release.py
 scripts/release-publish.ps1
 scripts/release-sign.ps1
+scripts/verify-bridge-upgrade.py
 scripts/verify-installer.py
 scripts/verify-private-upgrade.py
 scripts/verify_upgrade.py
@@ -68,11 +72,12 @@ tests/test_native_picker.py
 tests/test_native_status.py
 tests/test_output_files.py
 tests/test_permissions.py
+tests/test_profiles.py
 tests/test_project_browser.py
 tests/test_projects.py
 tests/test_reference_browser.py
-tests/test_responsive_browser.py
 tests/test_references.py
+tests/test_responsive_browser.py
 tests/test_routes.py
 tests/test_session_tools.py
 tests/test_session_tools_browser.py
@@ -117,10 +122,11 @@ ui/dsh/design-platform.css
 ui/dsh/mathCompatibility.ts
 ui/dsh/scrollbar.css
 ui/permissions.js
-ui/responsive.css
 ui/references.jsx
+ui/responsive.css
 ui/sidebar.jsx
 ui/style.css
+ui/window-frame.css
 update_crypto.py
 update_feed.py
 update_install.py
@@ -147,6 +153,7 @@ web/fonts/KaTeX_Size2-Regular.woff2
 web/fonts/KaTeX_Size3-Regular.woff2
 web/fonts/KaTeX_Size4-Regular.woff2
 web/fonts/KaTeX_Typewriter-Regular.woff2
+web/frontstage.png
 web/index.html
 web/mark.svg
 web/notices.txt

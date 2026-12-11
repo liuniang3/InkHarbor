@@ -1,7 +1,7 @@
 /**
  * DeepSeek Harness Web session display adapter (MIT): conversation view tabs,
  * ChatView flow/width, TurnNavigator ladder/preview and sticky Trajectory turns.
- * The only data source is InkHarbor's projection of Claude Code stream-json.
+ * The only data source is CC Frontstage's projection of Claude Code stream-json.
  */
 import React, { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
@@ -235,7 +235,7 @@ export function SessionDetails({ terminal, detail, width, tab, setTab, full, set
       <div className={panel.facts}><span className={panel.fact}>{rows.length} 轮</span><span className={panel.fact}>输入 {integer(measure("input"))}</span><span className={panel.fact}>输出 {integer(measure("output"))}</span><span className={panel.fact}>耗时 {duration(measure("durationMs"))}</span></div>
       {detail.nativeId && <div className={panel.line}>
         Claude Code 原生会话 ID：<code>{detail.nativeId}</code>
-        <div className="desc">若 /resume 列表不显示，可在 PowerShell 中按 ID 续聊。请先停止墨港内的同一会话。</div>
+        <div className="desc">若 /resume 列表不显示，可在 PowerShell 中按 ID 续聊。请先停止CC Frontstage内的同一会话。</div>
         <button type="button" className="copy" onClick={() => copyResume(detail.resumeCommand)}>复制终端续聊命令</button>
       </div>}
       <div className="dshDetailsActions"><button className="copy" type="button" onClick={copy}><Link2 size={14}/> 复制会话链接</button>

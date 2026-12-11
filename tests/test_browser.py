@@ -156,3 +156,26 @@ def test_browser_workflows(tmp_path):
             browser.close()
     finally:
         lab.close()
+
+
+def test_about_brand_art_is_decoded_and_disclaimer_visible(tmp_path):
+    from offline_lab import Lab
+    from playwright.sync_api import sync_playwright, expect
+    import os
+
+    lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge" if os.name == "nt" else "chromium", headless=True)
+            pg = browser.new_page(color_scheme="dark", locale="zh-CN")
+            pg.goto(lab.origin + "/#key=" + lab.key)
+            expect(pg).to_have_title("CC Frontstage · 本地 CLI 工作台")
+            pg.get_by_role("button", name="连接与设置", exact=True).click()
+            pg.get_by_text("关于 CC Frontstage", exact=True).click()
+            expect(pg.get_by_text("非官方第三方工具，与 Anthropic 无关联。", exact=False)).to_be_visible()
+            pg.wait_for_function("document.querySelector('.appAbout img')?.naturalWidth === 768")
+            image = pg.request.get(lab.origin + "/frontstage.png")
+            assert image.ok and image.headers['content-type'] == 'image/png' and image.body().startswith(b'\x89PNG\r\n\x1a\n')
+            browser.close()
+    finally:
+        lab.close()

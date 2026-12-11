@@ -9,7 +9,6 @@ from playwright.sync_api import sync_playwright, expect
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from routes import RouteGuard, CLOUDS
 from offline_lab import Lab
-from inkharbor import default_data_root
 
 
 @pytest.fixture
@@ -81,19 +80,6 @@ def test_endpoint_path_bound_but_never_displayed(cfg):
         and "client-one" not in json.dumps(a)
         and "test-only" not in json.dumps(a)
     )
-
-
-def test_exact_data_location_legacy(tmp_path, monkeypatch):
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert default_data_root() == tmp_path / "InkHarbor"
-    old = tmp_path / "PingDesk"
-    old.mkdir()
-    (old / "history.sqlite3").touch()
-    assert default_data_root() == old
-    new = tmp_path / "InkHarbor"
-    new.mkdir()
-    (new / "history.sqlite3").touch()
-    assert default_data_root() == new
 
 
 def test_general_cc_switch_routing_and_resume_after_change(tmp_path):

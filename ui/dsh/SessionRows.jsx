@@ -1,7 +1,7 @@
 /**
  * Adapted from DeepSeek Harness ui-workspace/rows/Rows.tsx (MIT).
  * Row layout, hover action/resting seats, status rail and drag marks retain
- * the upstream component structure; the callbacks now target InkHarbor.
+ * the upstream component structure; the callbacks now target CC Frontstage.
  */
 import React, { useEffect, useRef, useState } from "react";
 import { Archive, ArchiveRestore, ChevronRight, Folder, FolderOpen, MessageSquare, MoreHorizontal, Pin, PinOff, SquarePen } from "lucide-react";

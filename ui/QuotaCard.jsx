@@ -213,7 +213,7 @@ export function QuotaCard({ api, Modal }) {
         >
           <p className="desc">
             仅查看本人的 Claude 订阅；与当前模型连接无关。凭证由当前 Windows
-            用户加密保存，不发给墨港或 GitHub。
+            用户加密保存，不发给CC Frontstage或 GitHub。
           </p>
           <button
             className="quiet"

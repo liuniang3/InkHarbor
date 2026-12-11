@@ -6,7 +6,7 @@ from urllib import request
 from playwright.sync_api import sync_playwright, expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app_version import VERSION
+from app_version import EXE, PROGRAM_NAMES, VERSION
 from engine import kill_owned
 from update_crypto import version_key, sha_file
 
@@ -42,7 +42,7 @@ def main():
     other.mkdir()
     inst = root / "便携 程序"
     inst.mkdir()
-    exe = inst / "InkHarbor.exe"
+    exe = inst / (args.old.name if args.old.name in PROGRAM_NAMES else EXE)
     shutil.copy2(args.old.resolve(strict=True), exe)
     expected = sha_file(args.expected_exe.resolve(strict=True))
     marker = data / "instance.json"

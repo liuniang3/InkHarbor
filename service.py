@@ -329,11 +329,11 @@ class Job:
 
 
 class Desk:
-    def __init__(self, root):
+    def __init__(self, root, *, workspace=None):
         self.guard = RouteGuard()
         self.root = root
         self.images = ImageVault(root)
-        self.workspace = root / "workspace"
+        self.workspace = workspace or root / "workspace"
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.store = Store(root / "history.sqlite3")
         self.lock = threading.RLock()
@@ -395,6 +395,7 @@ class Desk:
             "ccSwitch": bool(cc_switch_exe()),
             "version": self.version,
             "appVersion": VERSION,
+            "profileFallback": getattr(self, "profile_fallback", False),
             "efforts": list(self.efforts),
             "fork": "fork" in self.features,
             "permissionModes": list(self.permissions),

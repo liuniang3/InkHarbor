@@ -65,7 +65,7 @@ def fetch(path, token):
         method="POST" if renew else "GET",
         headers={
             "Accept": "application/json",
-            "User-Agent": "InkHarbor quota monitor",
+            "User-Agent": "CC Frontstage quota monitor",
             **(
                 {"Content-Type": "application/json"}
                 if renew

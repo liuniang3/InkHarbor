@@ -1,12 +1,14 @@
-"""InkHarbor desktop launcher + authenticated loopback web server."""
+"""CC Frontstage desktop launcher + authenticated loopback web server."""
 
 import argparse, errno, hmac, json, mimetypes, os, re, secrets, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
+from app_version import DISPLAY_NAME, PRODUCT
 from engine import Problem, WIN, open_switch
+from profiles import ProfileBusy, choose_profile, default_data_root, instance_lock
 from quota import PORTAL
-from desktop_host import ACTIONS, Desktop, activate_existing
+from desktop_host import ACTIONS, Desktop, activate_existing, refresh_legacy_install
 from service import Desk
 from attachments import MAX_TURN_BODY
 from image_preview import IMAGE_ID, image_type
@@ -43,7 +45,7 @@ def open_local_server(server_class, handler_class):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "InkHarbor"
+    server_version = PRODUCT
     sys_version = ""
     protocol_version = "HTTP/1.0"
 
@@ -345,6 +347,7 @@ class Handler(BaseHTTPRequestHandler):
             "/app.js": "app.js",
             "/app.css": "app.css",
             "/mark.svg": "mark.svg",
+            "/frontstage.png": "frontstage.png",
             "/notices.txt": "notices.txt",
         }
         if method == "GET" and p in files:
@@ -354,9 +357,10 @@ class Handler(BaseHTTPRequestHandler):
                 ".css": "text/css",
                 ".html": "text/html",
                 ".svg": "image/svg+xml",
+                ".png": "image/png",
                 ".txt": "text/plain",
             }[f.suffix]
-            return self.reply(200, f.read_bytes(), mime + "; charset=utf-8")
+            return self.reply(200, f.read_bytes(), mime if mime.startswith("image/") else mime + "; charset=utf-8")
         if method == "GET" and KATEX_FONT.fullmatch(p):
             f = ASSETS / p[1:]
             if f.is_file():
@@ -378,35 +382,6 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PATCH = do_DELETE = do_OPTIONS = handle_method
 
 
-def instance_lock(root):
-    f = (root / "instance.lock").open("a+b")
-    if f.tell() == 0:
-        f.write(b"0")
-        f.flush()
-    f.seek(0)
-    try:
-        if WIN:
-            import msvcrt
-
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.close()
-        return None
-    return f
-
-
-def default_data_root():
-    base = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share")
-    new, old = base / "InkHarbor", base / "PingDesk"
-    if not (new / "history.sqlite3").is_file() and (old / "history.sqlite3").is_file():
-        return old  # Legacy plain-chat CLI cwd must stay the same for native resume.
-    return new
-
-
 def native_notice(message, *, error=False):
     from ctypes import WinDLL, wintypes
 
@@ -414,52 +389,63 @@ def native_notice(message, *, error=False):
     box.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
     box.restype = wintypes.INT
     foreground, topmost = 0x00010000, 0x00040000
-    box(None, message, "墨港 InkHarbor", foreground | topmost | (0x10 if error else 0x40))
+    box(None, message, DISPLAY_NAME, foreground | topmost | (0x10 if error else 0x40))
+
+
+
+def existing(roots, args, *, products):
+    for _ in range(30):
+        for root in roots:
+            try:
+                info = json.loads((root / "instance.json").read_text("utf-8"))
+                if info.get("app") not in products or not 0 < int(info["port"]) < 65536 or not re.fullmatch(r"[A-Za-z0-9_-]{40,90}", info["key"]):
+                    continue
+                if args.no_browser or not WIN or activate_existing(info, args.action):
+                    return True
+            except (OSError, AttributeError, KeyError, ValueError, TypeError):
+                pass
+        time.sleep(0.2)
+    return False
 
 
 def main():
-    parser = argparse.ArgumentParser(description="InkHarbor 本机 Claude 工作台")
+    parser = argparse.ArgumentParser(description="CC Frontstage · Claude Code CLI 工作台")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--action", choices=ACTIONS, default="open", help="打开已有窗口或执行桌面快捷操作")
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--finish-update", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--update-receipt", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    root = Path(args.data_dir or default_data_root()).resolve()
-    launch_args = (["--no-browser"] if args.no_browser else []) + [
-        "--data-dir",
-        str(root),
-    ]
+    original = (args.data_dir or default_data_root()).resolve()
+    launch_args = (['--no-browser'] if args.no_browser else []) + ['--data-dir', str(original)]
     if args.finish_update is not None:
-        return finish_update(args.finish_update, root, launch_args)
+        # The old process still owns the profile. Migrate only when the newly
+        # installed app starts after it has exited, not in the staged helper.
+        return finish_update(args.finish_update, original, launch_args)
+    try:
+        profile = choose_profile(args.data_dir)
+    except ProfileBusy as busy:
+        if existing(busy.roots, args, products={PRODUCT}):
+            return 0
+        if WIN and not args.no_browser:
+            native_notice("请先从通知区退出旧版，再打开 CC Frontstage。已有对话会保留。")
+        return 1
+    with_profile_lock = profile.leases[0] if profile.fallback and profile.leases else None
+    root = profile.root
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = instance_lock(root)
+    lock = with_profile_lock or instance_lock(root)
     marker = root / "instance.json"
     if lock is None:
-        for _ in range(60):
-            try:
-                info = json.loads(marker.read_text())
-                assert 0 < int(info["port"]) < 65536 and re.fullmatch(
-                    r"[A-Za-z0-9_-]{40,90}", info["key"]
-                )
-                break
-            except (OSError, KeyError, ValueError, AssertionError):
-                time.sleep(0.2)
-        else:
-            raise RuntimeError("另一个工作台正在启动，请稍后再试。")
-        if info.get("app") != "InkHarbor" and root.name == "PingDesk":
-            if WIN and not args.no_browser:
-                native_notice(
-                    "请先在旧工作台中点击「连接与设置 → 退出工作台」，再打开墨港。已有历史不会改变。"
-                )
-            return 1
-        if not args.no_browser and WIN and not activate_existing(info, args.action):
-            native_notice("已有工作台没有可唤醒的桌面窗口。请先在旧版或无窗口实例中退出，再重新打开。")
-            return 1
-        return
+        try:
+            return 0 if existing((root,), args, products={PRODUCT}) else 1
+        finally:
+            profile.close()
+    # A fallback restart should retry migration, not assume a partial new profile.
+    launch_args = (['--no-browser'] if args.no_browser else []) + ['--data-dir', str(root)]
     try:
         marker.unlink(missing_ok=True)
-        d = Desk(root)
+        d = Desk(root, workspace=profile.workspace)
+        d.profile_fallback = profile.fallback
         server = open_local_server(Server, Handler)
         server.desk = d
         server.updater = Updater(root, launch_args)
@@ -476,12 +462,15 @@ def main():
                 native_notice("无法加载桌面组件。便携版请重新下载；源码版请先运行 scripts/build-desktop.ps1。", error=True)
                 return 1
         server.desktop = desktop
-        info = {"desktop": bool(desktop), "pid": os.getpid(), "port": server.server_port, "key": server.token, "app": "InkHarbor"}
+        info = {"desktop": bool(desktop), "pid": os.getpid(), "port": server.server_port, "key": server.token, "app": PRODUCT}
         temp = root / "instance.tmp"
         temp.write_text(json.dumps(info), "ascii")
         if not WIN:
             os.chmod(temp, 0o600)
         temp.replace(marker)
+
+        if args.update_receipt or not args.no_browser and root == default_data_root():
+            refresh_legacy_install()
 
         def idle():
             while not d.closing:
@@ -520,7 +509,9 @@ def main():
             d.store.db.close()
     finally:
         marker.unlink(missing_ok=True)
-        lock.close()
+        if lock is not with_profile_lock:
+            lock.close()
+        profile.close()
 
 
 if __name__ == "__main__":

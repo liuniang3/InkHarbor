@@ -1,6 +1,6 @@
-/* InkHarbor bridge for the imported DeepSeek Harness Web component styles.
+/* CC Frontstage bridge for the imported DeepSeek Harness Web component styles.
    DSH owns typography tokens, row geometry, focus surfaces and tab indicators;
-   this file binds missing runtime slots and styles InkHarbor-only affordances. */
+   this file binds missing runtime slots and styles CC Frontstage-only affordances. */
 body {
   --bg: var(--dsw-alias-bg-layer-1);
   --panel: var(--dsw-specific-sidebar-fill);

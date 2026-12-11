@@ -239,7 +239,7 @@ export function NativeTerminal({ api, detail, health, options, beforeStart, chan
             </p>
           ) : kind === "owned" ? (
             <p>
-              原生会话已由墨港中的另一个入口接管。请在原会话中管理终端。
+              原生会话已由CC Frontstage中的另一个入口接管。请在原会话中管理终端。
             </p>
           ) : kind === "external" ? (
             <p>

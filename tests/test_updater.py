@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import update_crypto as crypto, update_feed as network, update_install as install
-from app_version import REPOSITORY, VERSION
+from app_version import EXE, LEGACY_EXE, LEGACY_PRODUCT, LEGACY_REPOSITORY, PRODUCT, REPOSITORY, VERSION
 from engine import Problem
 from offline_lab import Lab
 
@@ -32,12 +32,12 @@ def signed(monkeypatch):
     def make(**kw):
         d = {
             "schema": 1,
-            "product": "InkHarbor",
+            "product": PRODUCT,
             "repository": REPOSITORY,
             "channel": "stable",
             "platform": "windows-x64",
             "version": "2.0.0",
-            "asset": "InkHarbor.exe",
+            "asset": EXE,
             "bytes": 4,
             "sha256": hashlib.sha256(b"good").hexdigest(),
             **kw,
@@ -86,7 +86,7 @@ def test_even_signed_invalid_metadata_rejected(signed, fields):
 def test_public_latest_verifies_at_fixed_tag(signed, monkeypatch):
     raw, sig = signed()
     paths = []
-    parts = {network.LATEST: raw, "download/v2.0.0/update.sig": sig}
+    parts = {network.LATEST: raw, "download/v2.0.0/frontstage-update.sig": sig}
 
     def query(path, limit):
         paths.append((path, limit))
@@ -94,7 +94,7 @@ def test_public_latest_verifies_at_fixed_tag(signed, monkeypatch):
 
     monkeypatch.setattr(network, "query", query)
     assert network.Feed().latest()[-1] == "v2.0.0" and paths == [
-        (network.LATEST, crypto.MANIFEST_LIMIT), ("download/v2.0.0/update.sig", crypto.SIG_BYTES),
+        (network.LATEST, crypto.MANIFEST_LIMIT), ("download/v2.0.0/frontstage-update.sig", crypto.SIG_BYTES),
     ]
     paths.clear()
     parts[network.LATEST] = b'{"version":"../../external.invalid/file"}'
@@ -128,11 +128,11 @@ def test_anonymous_transport_does_not_attach_credentials(monkeypatch):
         return SimpleNamespace(open=open_response)
 
     monkeypatch.setattr(network, "build_opener", opener)
-    for path in (network.LATEST, "download/v2.0.0/update.sig"):
+    for path in (network.LATEST, "download/v2.0.0/frontstage-update.sig"):
         assert network.query(path, 3) == b"abc"
     assert [link for link,_,_ in called] == [
         f"https://github.com/{REPOSITORY}/releases/{network.LATEST}",
-        f"https://github.com/{REPOSITORY}/releases/download/v2.0.0/update.sig",
+        f"https://github.com/{REPOSITORY}/releases/download/v2.0.0/frontstage-update.sig",
     ]
     for _,headers,timeout in called:
         assert set(headers) == {"user-agent", "accept", "accept-encoding"}
@@ -285,7 +285,7 @@ def test_public_binary_response_is_bounded_and_range_checked(monkeypatch, kind):
         return Response(b"abcd" if kind == "too_big" else b"abc")
 
     monkeypatch.setattr(network, "build_opener", lambda *_: SimpleNamespace(open=open_response))
-    path = "download/v2.0.0/InkHarbor.exe"
+    path = "download/v2.0.0/CCFrontstage.exe"
     if kind == "good":
         assert network.query(path, 3, byte_range=(2,4)) == b"abc"
     else:
@@ -303,7 +303,7 @@ def test_segmented_downloader_preserves_order_and_bounds(monkeypatch):
 
     def chunk(path, cap, **kw):
         a, b = kw["byte_range"]
-        assert path == "download/v2.0.0/InkHarbor.exe" and b - a + 1 == cap <= 512 * 1024
+        assert path == "download/v2.0.0/CCFrontstage.exe" and b - a + 1 == cap <= 512 * 1024
         with lock:
             seen.add(a)
         return data[a : b + 1]
@@ -333,3 +333,15 @@ def test_segmented_downloader_protocol_fallback_and_short(monkeypatch):
     monkeypatch.setattr(network, "query", lambda *a, **kw: b"")
     with pytest.raises(Problem):
         network.Feed().download("v2.0.0", size, io.BytesIO())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CNG")
+def test_old_identity_only_at_legacy_handoff(signed):
+    old = signed(product=LEGACY_PRODUCT, repository=LEGACY_REPOSITORY, asset=LEGACY_EXE, version=VERSION)
+    canonical = signed(version=VERSION)
+    assert crypto.manifest(*old, "v" + VERSION, legacy=True)["asset"] == LEGACY_EXE
+    assert crypto.manifest(*canonical, "v" + VERSION)["asset"] == EXE
+    with pytest.raises(Problem): crypto.manifest(*old, "v" + VERSION)
+    with pytest.raises(Problem): crypto.manifest(*canonical, "v" + VERSION, legacy=True)
+    assert "/liuniang3/cc-frontstage/releases/latest/download/frontstage-update.json" in network.target(network.LATEST, None)
+    with pytest.raises(ValueError): network.asset_path("v" + VERSION, LEGACY_EXE)

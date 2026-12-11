@@ -1,0 +1,52 @@
+/* The WebView's upper-right notch is a real Win32 non-client region.
+   Physical caption size stays constant during Ctrl +/-; reserve it in CSS px. */
+.dshShell.desktopFrame {
+  display: grid;
+  grid-template: var(--frame-height) minmax(0, 1fr) / max-content max-content minmax(0, 1fr);
+  --frame-active: #f9faf8;
+  --frame-inactive: #f4f5f3;
+}
+body[data-ds-dark-theme] .desktopFrame { --frame-active: #1b1e1b; --frame-inactive: #242724; }
+.desktopFrame > .inkSidebar, .desktopFrame > .dshCollapsedRail { grid-column: 1; grid-row: 2; min-height: 0; }
+.desktopFrame > .dshCollapsedRail { width: 43px; }
+.desktopFrame > .dshResize { width: 5px; grid-column: 2; grid-row: 2; }
+.desktopFrame > .main { grid-column: 3; grid-row: 2; min-height: 0; }
+.desktopFrame > .appTitlebar {
+  position: relative; grid-area: 1 / 1 / 2 / -1; z-index: 7;
+  min-width: 0; min-height: 0; display: flex; align-items: center; gap: 7px;
+  padding-inline: 10px var(--frame-inset);
+  background: var(--frame-active);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+}
+.desktopFrame > .appTitlebar[data-active=false] { color: var(--muted); background: var(--frame-inactive); }
+.appTitlebarBrand { display: flex; flex: none; align-items: center; gap: 6px; white-space: nowrap; font-size: 13px; }
+.appTitlebarBrand strong { font-weight: 650; }
+.appTitlebarBrand .mark.small { width: min(23px, calc(var(--frame-height) - 5px)); height: auto; }
+.appTitlebar .crumb { flex: 1 1 auto; min-width: 0; height: 100%; align-items: center; }
+.desktopFrame .appTitlebar .dshSideToggle { display: grid; }
+.desktopFrame .appTitlebar :is(.dshSideToggle, .righthead > .icon, .projectCrumb) { height: min(29px, calc(var(--frame-height) - 3px)); }
+.appTitlebar .righthead { flex-shrink: 0; }
+.appTitlebar .righthead button:focus-visible { outline-offset: -2px; }
+.desktopFrame .main > header.appViewTabs { min-height: 0; padding: 0 12px; }
+.captionKeyboard { position: absolute; inset-inline-end: var(--frame-inset); inset-block-start: 100%; }
+.captionKeyboard:not(:focus-within) { clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
+.captionKeyboard:focus-within { display: flex; z-index: 1; background: var(--frame-active); border: 1px solid var(--line); border-radius: 5px; }
+.captionKeyboard button { min-height: 28px; padding: 3px 7px; white-space: nowrap; }
+.appAbout div { display: flex; align-items: center; gap: 12px; }
+.appAbout img { flex: none; }
+@media (max-width: 720px) {
+  .desktopFrame > :is(.inkSidebar,.sideShade) { top: var(--frame-height); }
+  .desktopFrame .appTitlebar .connectionLabel, .desktopFrame .appTitlebar .approvalLabel { display: none; }
+}
+@media (max-width: 580px) {
+  .desktopFrame > .appTitlebar { padding-inline-start: 6px; gap: 4px; }
+  .desktopFrame .appTitlebarBrand strong, .desktopFrame .appTitlebar .projectCrumb span, .desktopFrame .appTitlebar .sep { display: none; }
+  .desktopFrame .appTitlebar .crumb { gap: 2px; }
+  .desktopFrame .appTitlebar .righthead { gap: 1px; }
+}
+@media (max-width: 360px) {
+  .desktopFrame .appTitlebarBrand { display: none; }
+  .desktopFrame .appTitlebar :is(.dshSideToggle,.righthead > .icon) { width: 24px; }
+  .desktopFrame .appTitlebar .projectCrumb { max-width: none; width: 21px; }
+}

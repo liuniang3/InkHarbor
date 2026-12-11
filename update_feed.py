@@ -6,17 +6,17 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from app_version import REPOSITORY, VERSION
+from app_version import EXE, PRODUCT, REPOSITORY, UPDATE_STEM, VERSION
 from engine import Problem
 from update_crypto import MAX_EXE, MANIFEST_LIMIT, SIG_BYTES, manifest
 
 HOSTS = frozenset(("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"))
-ASSETS = frozenset(("InkHarbor.exe", "update.json", "update.sig"))
+ASSETS = frozenset((EXE, UPDATE_STEM + ".json", UPDATE_STEM + ".sig"))
 TAG_PATTERN = r"v(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}"
 TAG = re.compile(TAG_PATTERN)
-DOWNLOAD = re.compile(rf"download/({TAG_PATTERN})/(InkHarbor\.exe|update\.json|update\.sig)")
+DOWNLOAD = re.compile(rf"download/({TAG_PATTERN})/(?:" + "|".join(map(re.escape, sorted(ASSETS))) + ")")
 UNAVAILABLE = "无法访问 GitHub 公开发布。请检查网络能否访问 GitHub 的发行附件，或从发布页手动下载安装。"
-LATEST = "latest/download/update.json"
+LATEST = f"latest/download/{UPDATE_STEM}.json"
 BAD_FEED = "GitHub 稳定版缺少完整的签名更新文件，未安装。"
 
 
@@ -60,7 +60,7 @@ def query(path, limit, output=None, timeout=45, byte_range=None):
     headers = {
         "Accept": "application/octet-stream",
         "Accept-Encoding": "identity",
-        "User-Agent": "InkHarbor/" + VERSION,
+        "User-Agent": PRODUCT + "/" + VERSION,
     }
     if byte_range is not None:
         start, end = byte_range
@@ -128,14 +128,14 @@ class Feed:
             if not isinstance(info, dict) or not isinstance(info.get("version"), str):
                 raise ValueError()
             tag = "v" + info["version"]
-            sig = query(asset_path(tag, "update.sig"), SIG_BYTES)
+            sig = query(asset_path(tag, UPDATE_STEM + ".sig"), SIG_BYTES)
             return manifest(raw, sig, tag), raw, sig, tag
         except (KeyError, ValueError, TypeError):
             raise Problem(BAD_FEED, 422) from None
 
     def download(self, tag, size, fp):
         try:
-            path = asset_path(tag, "InkHarbor.exe")
+            path = asset_path(tag, EXE)
         except ValueError:
             raise Problem("无效的更新版本。", 422) from None
         chunk = 512 * 1024

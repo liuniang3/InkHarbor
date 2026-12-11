@@ -61,6 +61,7 @@ import "./style.css";
 import "./dsh/adapter.css";
 import "./desktop-sidebar.css";
 import "./responsive.css";
+import "./window-frame.css";
 const readSession = (key, fallback) => {
   try { return JSON.parse(sessionStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 };
@@ -97,7 +98,7 @@ async function api(path, method = "GET", data, signal) {
   try {
     j = await r.json();
   } catch {
-    throw Error("本机工作台没有响应，请重新双击 InkHarbor。");
+    throw Error("本机工作台没有响应，请重新双击 CC Frontstage。");
   }
   if (!r.ok) {
     const e = Error(j.error || "操作没有完成。");
@@ -212,7 +213,7 @@ function NativeQuestions({input, respond, busy}) {
 }
 function Mark({ small = false }) {
   return (
-    <img className={"mark " + (small ? "small" : "")} src="/mark.svg" alt="" />
+    <img className={"mark " + (small ? "small" : "")} src="/mark.svg" alt="" draggable={false} />
   );
 }
 const ModalFeedback = createContext("");
@@ -263,7 +264,7 @@ function OpenLinkDialog({ open, close }) {
     if (opening) return;
     const target = parseRef(value.trim());
     if (!target) {
-      setError("请粘贴完整的墨港会话或消息链接，不要使用浏览器启动地址。");
+      setError("请粘贴完整的 CC Frontstage 会话或消息链接，不要使用浏览器启动地址。");
       return;
     }
     setOpening(true);
@@ -271,8 +272,8 @@ function OpenLinkDialog({ open, close }) {
     finally { setOpening(false); }
   }
   return (
-    <Modal title="打开墨港链接" close={close}>
-      <p className="desc">粘贴从墨港复制的会话链接，直接打开整段对话。也可以打开旧的消息链接。</p>
+    <Modal title="打开 CC Frontstage 链接" close={close}>
+      <p className="desc">粘贴从 CC Frontstage 复制的会话链接，直接打开整段对话。也可以打开旧的消息链接。</p>
       <form onSubmit={submit}>
         <label className="fieldlabel">
           会话或消息链接
@@ -859,7 +860,7 @@ function App() {
   }, [term]);
   function toggleSidebar() {
     if (matchMedia("(max-width: 720px)").matches) MB(!mobile);
-    else {setSideCollapsed(!sideCollapsed);requestAnimationFrame(()=>document.querySelector(sideCollapsed?'.dshSideToggle':'.dshCollapsedRail button')?.focus());}
+    else {setSideCollapsed(!sideCollapsed);if(!inDesktop) requestAnimationFrame(()=>document.querySelector(sideCollapsed?'.dshSideToggle':'.dshCollapsedRail button')?.focus());}
   }
   function moveSidebar(e) {
     if (e.button !== 0) return;
@@ -868,6 +869,9 @@ function App() {
   useEffect(() => {
     const f = e => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (inDesktop && e.altKey && !e.ctrlKey && e.code === "Space") {
+        e.preventDefault(); window.chrome.webview.postMessage("frame:menu"); return;
+      }
       if (e.key === "Escape") { closePopup(); MB(false); }
       if (modal) return;
       if (e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyL") { e.preventDefault(); openLinkDialog(); }
@@ -882,6 +886,11 @@ function App() {
   });
   // Commands are an enum from the local native shell, never text for Claude.
   const desktopHandler = useRef(null), updateSection = useRef(null);
+  const [frame, setFrame] = useState({ zoom: 1, active: true, maximized: false });
+  const inDesktop = !!(health?.desktop && window.chrome?.webview);
+  const frameAction = cmd => window.chrome.webview.postMessage(`frame:${cmd}`);
+  const titlePointer = useRef(null);
+  const isCaption = e => !e.target.closest("button,a,input,[tabindex]");
   desktopHandler.current = cmd => {
     if (updating || picking || ["fullAccess", "confirmUpdate"].includes(modal)) return;
     if (cmd === "quit") { M("quit"); return; }
@@ -895,9 +904,16 @@ function App() {
   useEffect(() => {
     const host = window.chrome?.webview;
     if (!health?.desktop || !sidebar || !host) return;
-    const receive = e => desktopHandler.current(e.data);
-    host.addEventListener("message", receive); host.postMessage("ready");
-    return () => host.removeEventListener("message", receive);
+    const receive = e => {
+      const m = typeof e.data === "string" && /^frame:([0-9.]+):([01]):([01])$/.exec(e.data);
+      if (m) setFrame({ zoom: Number(m[1]) || 1, maximized: m[2] === "1", active: m[3] === "1" });
+      else desktopHandler.current(e.data);
+    };
+    const theme = () => host.postMessage(prefersDark.matches ? "frame:dark" : "frame:light");
+    host.addEventListener("message", receive);
+    prefersDark.addEventListener("change", theme);
+    theme(); host.postMessage("ready");
+    return () => { host.removeEventListener("message", receive); prefersDark.removeEventListener("change", theme); };
   }, [health?.desktop, !!sidebar]);
   useEffect(() => { if (updateFocus && updateSection.current) {
     updateSection.current.scrollIntoView({ block: "nearest" }); updateSection.current.querySelector("button")?.focus();
@@ -922,7 +938,7 @@ function App() {
     const isSession = !parseRef(uri).mid;
     try {
       await navigator.clipboard.writeText(uri);
-      notify(isSession ? "已复制会话链接，可在墨港中打开整段对话。" : "已复制消息链接，粘贴到另一段墨港对话即可定位原文。");
+      notify(isSession ? "已复制会话链接，可在 CC Frontstage 中打开整段对话。" : "已复制消息链接，粘贴到另一段 CC Frontstage 对话即可定位原文。");
     } catch {
       setManualLink({ uri, isSession });
       M("copyRef");
@@ -1422,7 +1438,7 @@ function App() {
   async function copyIdentity(chat) {
     try {
       const { id, native } = await api(`chats/${chat.id}/identity`);
-      try { await navigator.clipboard.writeText(id); notify(native ? "已复制原生 Claude Code Session ID。" : "已复制墨港会话 ID（此会话尚无原生 ID）。"); }
+      try { await navigator.clipboard.writeText(id); notify(native ? "已复制原生 Claude Code Session ID。" : "已复制 CC Frontstage 会话 ID（此会话尚无原生 ID）。"); }
       catch { setManualLink({ uri: id, identity: true, native }); M("copyRef"); }
     } catch(e) { notify(e.message); }
   }
@@ -1453,6 +1469,35 @@ function App() {
   }
   const title = detail?.title || list.find((i) => i.id === cid)?.title || "新对话";
   const connectionLabel = !health ? "正在检测" : health.ready ? "CLI 已就绪" : "连接待设置";
+  const headerControls = <>
+          <div className="crumb">
+            <button className={cx("icon dshSideToggle", headerCss.iconButton)} type="button" onClick={toggleSidebar}
+              title={sideCollapsed ? "打开侧栏" : "显示或收起侧栏"} aria-label="打开侧栏" aria-expanded={mobile || !sideCollapsed}><PanelLeft size={17} /></button>
+            <button
+              className="crumbroot projectCrumb"
+              onClick={openProjects}
+              disabled={posting}
+              aria-label="切换项目"
+              title={thisProject ? `${thisProject.name} · ${thisProject.path}` : "选择项目或使用普通对话"}
+            >
+              <FolderOpen size={16} />
+              <span>{projectName}</span>
+            </button>
+            <span className="sep">/</span>
+            <b tabIndex={-1} ref={chatHeading} title={title}>{title}</b>
+          </div>
+          <div className="righthead">
+            {!!approvalQueue.length && <button type="button" className="approvalQueueButton" aria-label={`待审批 ${approvalQueue.length}`} title={`待审批 ${approvalQueue.length}`} onClick={showApprovalQueue}><ShieldCheck size={15}/><span className="approvalLabel">待审批 </span>{approvalQueue.length}</button>}
+            <button
+              className={"status " + (health?.ready ? "ready" : "")}
+              aria-label={connectionLabel} title={connectionLabel} onClick={() => M("setup")}
+            ><i /><span className="connectionLabel">{connectionLabel}</span></button>
+            {cid && detail && <>
+              <button type="button" className="icon" aria-expanded={!!detailsMode} aria-label="会话详情" title="会话详情" onClick={() => showDetails(detailsMode ? "" : "open")}><PanelRight size={18}/></button>
+              <button type="button" className="icon" aria-label="对话选项" aria-haspopup="menu" aria-expanded={popup?.kind === "header"} onClick={e => openChatMenu(e, detail, true)}><MoreHorizontal /></button>
+            </>}
+          </div>
+  </>;
   let quoteNumber = 0;
   if (updating) return <main className="locked"><Mark/><h1>正在重启工作台</h1><p>新版本会在新的页面打开，可以关闭此页。若未自动打开，请稍后双击原来的启动文件。</p></main>;
   if (fatal || shutdown)
@@ -1461,13 +1506,38 @@ function App() {
         <Mark />
         <h1>{shutdown ? "工作台已退出" : "需要重新打开工作台"}</h1>
         <p>
-          {shutdown ? "对话已保存在本机。下次双击墨港即可继续。" : fatal}
+          {shutdown ? "对话已保存在本机。下次双击 CC Frontstage 即可继续。" : fatal}
         </p>
       </main>
     );
   return (
     <ModalFeedback.Provider value={toast}>
-    <div className={cx("shell dshShell", sideCollapsed && "dshRail")} style={{ "--ink-sidebar-width": `${Math.min(410, Math.max(210, Number(sideWidth) || 258))}px` }}>
+    <div className={cx("shell dshShell", sideCollapsed && "dshRail", inDesktop && "desktopFrame")} style={{
+      "--ink-sidebar-width": `${Math.min(410, Math.max(210, Number(sideWidth) || 258))}px`,
+      "--frame-inset": `${183 / frame.zoom}px`, "--frame-height": `${42 / frame.zoom}px`,
+    }}>
+      {inDesktop && <header className="appTitlebar" aria-label="CC Frontstage 标题栏" data-active={frame.active}
+        onPointerDown={e => {
+          if (e.button !== 0 || e.pointerType !== "mouse" || !isCaption(e)) return;
+          titlePointer.current = { id: e.pointerId, x: e.screenX, y: e.screenY };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }} onPointerMove={e => {
+          const p = titlePointer.current;
+          if (!p || p.id !== e.pointerId || !(e.buttons & 1)) return;
+          if (Math.max(Math.abs(e.screenX - p.x), Math.abs(e.screenY - p.y)) < 4) return;
+          titlePointer.current = null;
+          e.currentTarget.releasePointerCapture(e.pointerId);
+          frameAction("drag");
+        }} onLostPointerCapture={() => { titlePointer.current = null; }}
+        onDoubleClick={e => { if (isCaption(e)) frameAction("toggle"); }}>
+        <div className="appTitlebarBrand" title="CC Frontstage"><Mark small /> <strong>CC Frontstage</strong></div>
+        {headerControls}
+        <div className="captionKeyboard" aria-label="窗口控件">
+          <button onClick={() => frameAction("minimize")}>最小化窗口</button>
+          <button onClick={() => frameAction("toggle")}>{frame.maximized ? "还原窗口" : "最大化窗口"}</button>
+          <button onClick={() => frameAction("close")}>关闭窗口</button>
+        </div>
+      </header>}
       {mobile && (
         <button
           className="sideShade"
@@ -1476,13 +1546,13 @@ function App() {
         />
       )}
       <aside aria-label="工作台侧栏" className={cx("side inkSidebar", sidebarCss.root, mobile && "show")}>
-        <div className="brand">
+        {!inDesktop && <div className="brand">
           <Mark />
           <div>
-            <strong>墨港 <span className="englishBrand">InkHarbor</span></strong>
+            <strong>CC Frontstage</strong>
             <small>本地 CLI 工作台</small>
           </div>
-        </div>
+        </div>}
         <nav className="inkPrimary" aria-label="工作台导航">
         <button
           className={cx("newchat", sidebarCss.newSession)}
@@ -1503,7 +1573,7 @@ function App() {
           <div className={cx(toolbarCss.sectionHeader, "dshToolbar")}>
             <span className={toolbarCss.sectionLabel}>{listView.archive === "only" ? "归档会话" : "会话"}</span>
             <div className="sideCommands">
-            <button className="sideAddProject sideOpenLink" title="打开墨港链接 · Alt+L" aria-label="打开墨港链接" type="button" onClick={openLinkDialog} disabled={posting || !sidebar}>
+            <button className="sideAddProject sideOpenLink" title="打开 CC Frontstage 链接 · Alt+L" aria-label="打开 CC Frontstage 链接" type="button" onClick={openLinkDialog} disabled={posting || !sidebar}>
               <Link2 size={15} aria-hidden="true" />
             </button>
             <button className="sideAddProject" type="button" aria-label="会话列表选项" title="会话列表选项" aria-haspopup="menu" aria-expanded={popup?.kind === "view"}
@@ -1550,7 +1620,7 @@ function App() {
         </div>
       </aside>
       {sideCollapsed && <div className="dshCollapsedRail" aria-label="快捷侧栏">
-        <button type="button" className="icon" aria-label="展开会话侧栏" title="展开会话侧栏" onClick={toggleSidebar}><PanelLeft size={17} /></button>
+        {!inDesktop && <button type="button" className="icon" aria-label="展开会话侧栏" title="展开会话侧栏" onClick={toggleSidebar}><PanelLeft size={17} /></button>}
         <button type="button" className="icon" aria-label="快速新建对话" title="新建对话" onClick={() => newChatIn(thisProject?.listed === 0 ? null : project)} disabled={posting}><Plus size={18} /></button>
         <button type="button" className="icon" aria-label="快速搜索会话" title="搜索会话" onClick={() => { setSideCollapsed(false); requestAnimationFrame(() => searchInput.current?.focus()); }}><Search size={17} /></button>
         <button type="button" className="icon" aria-label="打开连接与设置" title="连接与设置" onClick={() => M("setup")}><Settings2 size={17} /></button>
@@ -1559,36 +1629,10 @@ function App() {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) setSideWidth(Math.min(410, Math.max(210, Math.round(e.clientX))));
       }} onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); setSideWidth(w => Math.min(410, Math.max(210, w + (e.key === "ArrowLeft" ? -12 : 12)))); } }} />}
       <main className="main">
-        <header>
-          <div className="crumb">
-            <button className={cx("icon dshSideToggle", headerCss.iconButton)} type="button" onClick={toggleSidebar}
-              title={sideCollapsed ? "打开侧栏" : "显示或收起侧栏"} aria-label="打开侧栏"><PanelLeft size={17} /></button>
-            <button
-              className="crumbroot projectCrumb"
-              onClick={openProjects}
-              disabled={posting}
-              aria-label="切换项目"
-              title={thisProject ? `${thisProject.name} · ${thisProject.path}` : "选择项目或使用普通对话"}
-            >
-              <FolderOpen size={16} />
-              <span>{projectName}</span>
-            </button>
-            <span className="sep">/</span>
-            <b tabIndex={-1} ref={chatHeading} title={title}>{title}</b>
-          </div>
-          <div className="righthead">
-            {!!approvalQueue.length && <button type="button" className="approvalQueueButton" aria-label={`待审批 ${approvalQueue.length}`} title={`待审批 ${approvalQueue.length}`} onClick={showApprovalQueue}><ShieldCheck size={15}/><span className="approvalLabel">待审批 </span>{approvalQueue.length}</button>}
-            <button
-              className={"status " + (health?.ready ? "ready" : "")}
-              aria-label={connectionLabel} title={connectionLabel} onClick={() => M("setup")}
-            ><i /><span className="connectionLabel">{connectionLabel}</span></button>
-            {cid && detail && <>
-              <button type="button" className="icon" aria-expanded={!!detailsMode} aria-label="会话详情" title="会话详情" onClick={() => showDetails(detailsMode ? "" : "open")}><PanelRight size={18}/></button>
-              <button type="button" className="icon" aria-label="对话选项" aria-haspopup="menu" aria-expanded={popup?.kind === "header"} onClick={e => openChatMenu(e, detail, true)}><MoreHorizontal /></button>
-            </>}
-          </div>
+        {(!inDesktop || cid && detail) && <header className={inDesktop ? "appViewTabs" : undefined}>
+          {!inDesktop && headerControls}
           {cid && detail && <SessionTabs view={sessionView} setView={setView} />}
-        </header>
+        </header>}
         <div className={cx("dshConversationBody", !cid && "dshBlankBody")}>
         <div className="content" inert={detailsMode === "full" || undefined}>
           {!!trail.length && <div className="refNav" role="navigation" aria-label="引用导航"><span><Link2 size={15}/> {anchor ? "正在查看引用原文" : "已打开链接中的会话"}</span><button type="button" disabled={posting} onClick={() => visitRef(trail.at(-1), null, true)}><Undo2 size={14}/> 返回引用处</button></div>}
@@ -1759,7 +1803,7 @@ function App() {
       <PopupMenu menu={popup} close={closePopup} />
       {modal === "copyRef" && manualLink && (
         <Modal title={manualLink.identity ? "复制会话 ID" : manualLink.isSession ? "复制会话链接" : "复制消息链接"} close={() => M("")}>
-          <p className="desc">浏览器未允许写入剪贴板。{manualLink.identity ? (manualLink.native ? "请手动复制原生 Claude Code Session ID。" : "请手动复制墨港会话 ID。") : "请手动复制下方链接，在墨港内打开。"}</p>
+          <p className="desc">浏览器未允许写入剪贴板。{manualLink.identity ? (manualLink.native ? "请手动复制原生 Claude Code Session ID。" : "请手动复制 CC Frontstage 会话 ID。") : "请手动复制下方链接，在 CC Frontstage 内打开。"}</p>
           <input className="manualRef" aria-label={manualLink.identity ? "会话 ID" : manualLink.isSession ? "内部会话链接" : "内部消息链接"} autoFocus readOnly value={manualLink.uri} onFocus={e => e.target.select()} />
         </Modal>
       )}
@@ -1901,18 +1945,18 @@ function App() {
                 try { setDesktopPrefs(await api("desktop/preferences", "PATCH", {closeToTray:e.target.checked})); }
                 catch (err) { notify(err.message); } finally { setDesktopSaving(false); }
               }}/></label>
-            <small>{desktopPrefs && !desktopPrefs.tray ? "通知区图标不可用，关闭窗口将改为询问退出。" : "单击通知区墨港图标恢复；右键可新建、搜索、设置或退出。"}</small>
-            <small>{desktopPrefs && !desktopPrefs.tasks ? "系统未启用任务栏快捷任务，仍可使用通知区菜单。" : "右键任务栏中的墨港图标可固定应用或使用快捷任务。"}</small>
+            <small>{desktopPrefs && !desktopPrefs.tray ? "通知区图标不可用，关闭窗口将改为询问退出。" : "单击通知区 CC Frontstage 图标恢复；右键可新建、搜索、设置或退出。"}</small>
+            <small>{desktopPrefs && !desktopPrefs.tasks ? "系统未启用任务栏快捷任务，仍可使用通知区菜单。" : "右键任务栏中的 CC Frontstage 图标可固定应用或使用快捷任务。"}</small>
           </section>}
           <section ref={updateSection} className="updateBox" aria-label="软件更新">
             <div className="updateRow"><div><b>软件更新</b><small>当前 v{health?.appVersion || "…"} · Windows 稳定版</small></div><button className="quiet" disabled={!!updateBusy} onClick={checkRelease}><RefreshCw size={14} className={updateBusy === "check" ? "spin" : ""}/>{updateBusy === "check" ? "正在检查" : "检查更新"}</button></div>
             <p>从公开的 GitHub 发布下载并验证签名，不需要 GitHub 登录、GitHub CLI 或模型 Key。网络不通时可手动下载便携包。</p>
-            <p><a className="localnotice" href="https://github.com/liuniang3/InkHarbor/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
+            <p><a className="localnotice" href="https://github.com/liuniang3/cc-frontstage/releases/latest" target="_blank" rel="noreferrer noopener">在浏览器查看发布页 ↗</a></p>
             {(updateNote || health?.lastUpdate) && <p className="updateNote" aria-live="polite">{updateNote || health.lastUpdate}</p>}
             {release?.available && (release.installable ? <button className="launchSwitch" disabled={!!updateBusy || hasActivity} onClick={() => M("confirmUpdate")}><Download size={15}/>下载并安装 v{release.latest}</button> : <p>源码运行不支持原位安装，请下载便携版。</p>)}
           </section>
           <h3>如何连接</h3>
-          <ol className="steps"><li>先让原版 Claude Code 能正常对话：请使用自己的 API Key 或受支持云平台；订阅登录仅在未修改的官方 CLI 内完成。墨港不提供 Claude.ai 登录，也不代收或路由个人订阅凭证。</li><li>若使用 CC Switch，在它的 Claude 页选择你想用的配置、关闭自动故障转移，再回到这里点「重新检测」。使用官方或直连接入时不需要 CC Switch。</li></ol>
+          <ol className="steps"><li>先让原版 Claude Code 能正常对话：请使用自己的 API Key 或受支持云平台；订阅登录仅在未修改的官方 CLI 内完成。CC Frontstage 不提供 Claude.ai 登录，也不代收或路由个人订阅凭证。</li><li>若使用 CC Switch，在它的 Claude 页选择你想用的配置、关闭自动故障转移，再回到这里点「重新检测」。使用官方或直连接入时不需要 CC Switch。</li></ol>
           {health?.ccSwitch && (
             <button
               className="launchSwitch"
@@ -1948,6 +1992,11 @@ function App() {
               CC Switch 项目 ↗
             </a>
           </p>
+          <details className="appAbout">
+            <summary>关于 CC Frontstage</summary>
+            <div><img src="/frontstage.png" alt="" width="48" height="48"/><p><b>CC Frontstage</b> · v{health?.appVersion}<br/>非官方第三方工具，与 Anthropic 无关联。名称中的 CC 指 Claude Code；请自行安装官方 Claude Code CLI。</p></div>
+          </details>
+          {health?.profileFallback && <p className="desc">旧数据仍在使用；本次未迁移。下次启动会重新尝试。</p>}
           <details>
             <summary>支持的材料与隐私</summary>
             <p>
@@ -1985,7 +2034,7 @@ function App() {
       </Modal>}
       {modal === "confirmUpdate" && release && (
         <Modal title="安装并重启工作台？" close={() => { if (!updateBusy) M("setup"); }}>
-          <p className="desc">从 v{health?.appVersion} 升级到 v{release.latest}。工作台会校验签名和文件，再替换本目录的程序。项目、已保存的对话和设置会保留；未发送草稿不会恢复。请先退出其他运行中的墨港实例。</p>
+          <p className="desc">从 v{health?.appVersion} 升级到 v{release.latest}。工作台会校验签名和文件，再替换本目录的程序。项目、已保存的对话和设置会保留；未发送草稿不会恢复。请先退出其他运行中的 CC Frontstage 实例。</p>
           {updateNote && <p className="desc" aria-live="polite">{updateNote}</p>}
           <div className="modalactions"><button className="quiet" disabled={!!updateBusy} onClick={() => M("setup")}>取消</button><button className="primary" disabled={!!updateBusy} onClick={installRelease}>{updateBusy === "install" ? "正在校验安装…" : "确认安装并重启"}</button></div>
         </Modal>
@@ -2042,7 +2091,7 @@ function App() {
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
-            {hasActivity ? `退出会停止 ${busyIds.size} 个会话的工作，并关闭 ${terminalChats.length} 个墨港终端连接。已收到的回复会保留；不退出可继续留在通知区。` : "这会关闭本机服务，保留对话。"}
+            {hasActivity ? `退出会停止 ${busyIds.size} 个会话的工作，并关闭 ${terminalChats.length} 个 CC Frontstage 终端连接。已收到的回复会保留；不退出可继续留在通知区。` : "这会关闭本机服务，保留对话。"}
           </p>
           <div className="modalactions">
             <button className="quiet" onClick={() => M("")}>
@@ -2064,12 +2113,12 @@ function App() {
       )}
       {modal === "fullAccess" && fullRequest && <Modal title="启用完全访问权限？" eyebrow="CLAUDE CODE 权限" close={() => { setFullRequest(null); M(""); }}>
         <p className="desc">完全访问使用 Claude Code 原生 bypassPermissions。模型可使用原生 CLI 提供的工具读取、修改或删除本机文件，以及运行命令，不再逐次询问一般工具权限。并不只限于「{projectName}」文件夹。</p>
-        <p className="desc">首次启用须确认，墨港会记住这项确认。新会话默认手动审批；此会话的选项在当前窗口刷新时保留，不会提升 Windows 系统权限。</p>
+        <p className="desc">首次启用须确认，CC Frontstage 会记住这项确认。新会话默认手动审批；此会话的选项在当前窗口刷新时保留，不会提升 Windows 系统权限。</p>
         <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
       </Modal>}
       {requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
         <p className="desc">会话：{titles.get(requestedApproval.chat) || (requestedApproval.chat === cid ? title : "其他会话")} · 工具：<strong>{requestedApproval.tool}</strong></p>
-        <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗会拒绝此次调用，墨港不会替你同意。</p>
+        <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗会拒绝此次调用，CC Frontstage 不会替你同意。</p>
         {requestedApproval.tool === "AskUserQuestion" ? <NativeQuestions key={requestedApproval.id} input={requestedApproval.input} respond={respondApproval} busy={!!approvalBusy}/> : <>
         <pre className="approvalInput" aria-label="工具调用参数">{requestedApproval.input}</pre>
         <div className="modalactions"><button className="quiet" disabled={!!approvalBusy} onClick={() => respondApproval("deny")} autoFocus>拒绝</button><button className="primary" disabled={!!approvalBusy} onClick={() => respondApproval("allow")}>仅允许此次</button></div>

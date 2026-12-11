@@ -141,8 +141,8 @@ def test_session_link_sends_address_not_context(lab):
     assert user["text"] == text
     (locator,) = user["meta"]["sendAdditions"]
     assert locator in lab.mock.calls[-1]["prompt"] and locator.startswith(uri)
-    payload = json.loads(locator.split("〔墨港定位信息：")[1][:-1])
-    assert payload["墨港 chat id"] == a and payload["标题"] == "来源"
+    payload = json.loads(locator.split("〔CC Frontstage 定位信息：")[1][:-1])
+    assert payload["CC Frontstage chat id"] == a and payload["标题"] == "来源"
     (session,) = payload["Claude Code 原生会话"]
     assert session["session id"] == lab.api(f"chats/{a}/identity")["id"]
     assert session["jsonl"][0].endswith(session["session id"] + ".jsonl")

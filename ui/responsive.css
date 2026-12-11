@@ -1,4 +1,4 @@
-/* InkHarbor shell: adapt to the pane that owns a control, not the screen width. */
+/* CC Frontstage shell: adapt to the pane that owns a control, not the screen width. */
 body {
   --dsh-scrollbar-width: 11px;
   --dsh-scrollbar-thumb-border: 1px;

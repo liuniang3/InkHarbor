@@ -208,6 +208,6 @@ def test_more_than_twelve_links_and_four_full_excerpts(tmp_path):
     sent, receipts, additions = prepare_references(db, raw, raw, {
         "quotedReferences": [{"uri": uri, "start": 0, "end": len(text)} for uri in uris[:7]],
     })
-    assert sent.count("墨港定位信息") == 14 and all(uri in sent for uri in uris)
+    assert sent.count("CC Frontstage 定位信息") == 14 and all(uri in sent for uri in uris)
     assert len(receipts) == 7 and len(additions) == 21
     assert sent.count(text) == 7

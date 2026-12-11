@@ -1,7 +1,7 @@
 """Verify a fixed ECDSA P-256 public key via Windows CNG. No signing ability in the app."""
 
 import base64, ctypes as c, hashlib, json, os, re
-from app_version import REPOSITORY
+from app_version import EXE, LEGACY_EXE, LEGACY_PRODUCT, LEGACY_REPOSITORY, PRODUCT, REPOSITORY
 from update_pin import PUBLIC_BLOB
 from engine import Problem
 
@@ -62,18 +62,18 @@ def verified_signature(raw, sig, public=PUBLIC_BLOB):
             close(alg, 0)
 
 
-def manifest(raw, sig, tag=None):
+def manifest(raw, sig, tag=None, *, legacy=False):
     if not verified_signature(raw, sig):
         raise Problem("更新签名无效，已拒绝安装。", 422)
     try:
         d = json.loads(raw)
         expected = {
             "schema": 1,
-            "product": "InkHarbor",
-            "repository": REPOSITORY,
+            "product": LEGACY_PRODUCT if legacy else PRODUCT,
+            "repository": LEGACY_REPOSITORY if legacy else REPOSITORY,
             "channel": "stable",
             "platform": "windows-x64",
-            "asset": "InkHarbor.exe",
+            "asset": LEGACY_EXE if legacy else EXE,
         }
         if (
             not isinstance(d, dict)

@@ -1,5 +1,8 @@
 // STA Win32 host. No scripting bridge, shell commands, remote UI or provider SDK.
 #include "shell.h"
+#include "frame.h"
+#include <dwmapi.h>
+#include <windowsx.h>
 #include <WebView2.h>
 #include <wrl.h>
 #include <shellapi.h>
@@ -16,9 +19,9 @@ using namespace ink;
 using Notify = int(WINAPI *)(int);
 namespace {
 constexpr UINT actionMsg = WM_APP + 41, trayMsg = WM_APP + 42, failMsg = WM_APP + 43, saveMsg = WM_APP + 44;
-constexpr UINT zoomMsg = WM_APP + 45;
+constexpr UINT zoomMsg = WM_APP + 45, frameMsg = WM_APP + 46;
 constexpr UINT startupTimer = 1, trayTimer = 2;
-constexpr PCWSTR title = L"墨港 InkHarbor";
+constexpr PCWSTR title = L"CC Frontstage";
 std::atomic<HWND> target{nullptr};
 std::atomic<unsigned> status{0}; // native handles never cross the HTTP API
 struct Text {
@@ -29,11 +32,12 @@ struct Text {
 };
 struct State {
     HWND window = nullptr;
-    HICON icon = nullptr;
-    bool ownedIcon = false, tray = false, closeToTray = true, ready = false;
+    HICON icon = nullptr, smallIcon = nullptr;
+    bool ownedIcon = false, ownedSmallIcon = false, tray = false, closeToTray = true, ready = false;
     UINT taskbarCreated = 0;
     int result = 0;
     ShellSpec spec;
+    Frame frame;
     Notify notify = nullptr;
     std::wstring origin, auth, profile;
     std::deque<int> queue;
@@ -59,7 +63,7 @@ void tray(bool add) {
     d.hWnd = h.window;
     d.uID = 1;
     d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
-    d.hIcon = h.icon;
+    d.hIcon = h.smallIcon;
     d.uCallbackMessage = trayMsg;
     wcscpy_s(d.szTip, title);
     h.tray = add && Shell_NotifyIconW(NIM_ADD, &d);
@@ -104,12 +108,17 @@ void action(int id) {
     } else if (h.view)
         h.view->PostWebMessageAsString(actionName(id));
 }
+void frameState() {
+    if (!h.view || !h.ctl || !h.ready) return;
+    double zoom = 1.0;
+    h.ctl->get_ZoomFactor(&zoom);
+    auto message = L"frame:" + std::to_wstring(zoom) + L":" + (IsZoomed(h.window) ? L"1:" : L"0:") + (h.frame.active ? L"1" : L"0");
+    h.view->PostWebMessageAsString(message.c_str());
+}
 void fit() {
-    if (h.ctl) {
-        RECT rc;
-        GetClientRect(h.window, &rc);
-        h.ctl->put_Bounds(rc);
-    }
+    if (!h.frame.surface || IsIconic(h.window)) return;
+    auto rc = h.frame.layout();
+    if (h.ctl) h.ctl->put_Bounds(rc);
 }
 void failed() {
     if (h.window)
@@ -192,10 +201,18 @@ HRESULT configure(ICoreWebView2Controller *controller) {
                    Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>([](auto *, auto *a) -> HRESULT {
                        COREWEBVIEW2_KEY_EVENT_KIND kind{};
                        UINT key = 0;
-                       if (FAILED(a->get_KeyEventKind(&kind)) || kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
-                           FAILED(a->get_VirtualKey(&key)) || !(GetKeyState(VK_CONTROL) & 0x8000) ||
-                           (GetKeyState(VK_MENU) & 0x8000))
+                       if (FAILED(a->get_KeyEventKind(&kind)) || FAILED(a->get_VirtualKey(&key))) return S_OK;
+                       COREWEBVIEW2_PHYSICAL_KEY_STATUS physical{};
+                       a->get_PhysicalKeyStatus(&physical);
+                       if (key == VK_SPACE && (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
+                           kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) &&
+                           (physical.IsMenuKeyDown || (GetKeyState(VK_MENU) & 0x8000))) {
+                           a->put_Handled(TRUE);
+                           PostMessageW(h.window, frameMsg, 4, 0);
                            return S_OK;
+                       }
+                       if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || !(GetKeyState(VK_CONTROL) & 0x8000) ||
+                           (GetKeyState(VK_MENU) & 0x8000)) return S_OK;
                        unsigned cmd = 0;
                        if (key == VK_OEM_PLUS || key == VK_ADD) cmd = 1;
                        if (key == VK_OEM_MINUS || key == VK_SUBTRACT) cmd = 2;
@@ -264,14 +281,24 @@ HRESULT configure(ICoreWebView2Controller *controller) {
                    Callback<ICoreWebView2WebMessageReceivedEventHandler>([](auto *, auto *a) -> HRESULT {
                        Text from, msg;
                        a->get_Source(&from);
-                       if (from.str() != h.origin + L"/" || FAILED(a->TryGetWebMessageAsString(&msg)) ||
-                           msg.str() != L"ready")
+                       if (from.str() != h.origin + L"/" || FAILED(a->TryGetWebMessageAsString(&msg))) return S_OK;
+                       auto cmd = msg.str();
+                       if (cmd != L"ready") {
+                           if (cmd == L"frame:dark") h.frame.color(true);
+                           if (cmd == L"frame:light") h.frame.color(false);
+                           if (cmd == L"frame:minimize") PostMessageW(h.window, frameMsg, 1, 0);
+                           if (cmd == L"frame:toggle") PostMessageW(h.window, frameMsg, 2, 0);
+                           if (cmd == L"frame:close") PostMessageW(h.window, frameMsg, 3, 0);
+                           if (cmd == L"frame:menu") PostMessageW(h.window, frameMsg, 4, 0);
+                           if (cmd == L"frame:drag") PostMessageW(h.window, frameMsg, 5, 0);
                            return S_OK;
+                       }
                        if (!h.ready) {
                            h.ready = true;
                            status.fetch_or(8);
                            KillTimer(h.window, startupTimer);
                            h.notify(Ready);
+                           frameState();
                            auto queued = std::move(h.queue);
                            h.queue.clear();
                            for (auto id : queued)
@@ -339,7 +366,7 @@ HRESULT startView() {
                 return S_OK;
             }
             hr = env->CreateCoreWebView2Controller(
-                h.window,
+                h.frame.surface,
                 Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([](HRESULT res,
                                                                                        auto *ctl) -> HRESULT {
                     if (h.window && (FAILED(res) || !ctl || FAILED(configure(ctl))))
@@ -357,6 +384,108 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (m) {
+    case WM_NCCALCSIZE:
+        if (wp && IsZoomed(w)) {
+            auto r = &reinterpret_cast<NCCALCSIZE_PARAMS *>(lp)->rgrc[0];
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mi)) {
+                RECT work{};
+                if (IntersectRect(&work, r, &mi.rcWork)) *r = work;
+            }
+        }
+        return 0;
+    case WM_NCHITTEST:
+        if (h.frame.window) return h.frame.hit({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        break;
+    case WM_NCMOUSEMOVE: {
+        TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE | TME_NONCLIENT, w, 0};
+        TrackMouseEvent(&t);
+        h.frame.hilite((int)wp);
+        // Win11 uses normal non-client hover processing for the Snap Layout flyout.
+        LRESULT result{};
+        if (DwmDefWindowProc(w, m, wp, lp, &result)) return result;
+        break;
+    }
+    case WM_NCMOUSELEAVE: {
+        h.frame.hilite(0);
+        LRESULT result{};
+        DwmDefWindowProc(w, m, wp, lp, &result);
+        break;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION) { h.frame.command(HTMAXBUTTON); return 0; }
+        break;
+    case WM_NCLBUTTONDOWN:
+        if (wp == HTMINBUTTON || wp == HTMAXBUTTON || wp == HTCLOSE) {
+            SetCapture(w); h.frame.press = (int)wp;
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (h.frame.press) {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ClientToScreen(w, &p);
+            h.frame.hilite(h.frame.hit(p));
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (h.frame.press) {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ClientToScreen(w, &p);
+            int down = h.frame.press, up = h.frame.hit(p);
+            ReleaseCapture();
+            h.frame.hilite(up);
+            if (down == up) h.frame.command(up);
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        h.frame.press = 0;
+        InvalidateRect(w, nullptr, FALSE);
+        break;
+    case WM_NCRBUTTONUP:
+        if (wp == HTCAPTION) { h.frame.menu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); return 0; }
+        break;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_SPACE && (lp & (1L << 29))) { PostMessageW(w, frameMsg, 4, 0); return 0; }
+        break;
+    case WM_SYSCOMMAND:
+        if ((wp & 0xfff0) == SC_KEYMENU && lp == L' ') { PostMessageW(w, frameMsg, 4, 0); return 0; }
+        break;
+    case WM_NCACTIVATE: {
+        h.frame.active = wp != FALSE;
+        InvalidateRect(w, nullptr, FALSE);
+        frameState();
+        return DefWindowProcW(w, m, wp, -1); // suppress non-client overpainting
+    }
+    case WM_ACTIVATE:
+        h.frame.active = LOWORD(wp) != WA_INACTIVE;
+        InvalidateRect(w, nullptr, FALSE);
+        frameState();
+        break;
+    case WM_ERASEBKGND:
+        if (h.frame.window) return 1;
+        break;
+    case WM_PAINT:
+        if (h.frame.window) { h.frame.paint(); return 0; }
+        break;
+    case frameMsg:
+        if (wp == 5) {
+            // Only the non-interactive portion of the WebView header requests
+            // a native move after a pointer gesture passes the drag threshold.
+            if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) && GetForegroundWindow() == w) {
+                POINT p{}; GetCursorPos(&p);
+                ReleaseCapture();
+                SendMessageW(w, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(p.x, p.y));
+            }
+        } else if (wp == 4) {
+            auto r = h.frame.viewRect(); POINT p{r.left, r.top + h.frame.px(Frame::titleHeight)};
+            ClientToScreen(w, &p); h.frame.menu(p);
+        } else if (wp >= 1 && wp <= 3) {
+            const int hits[] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
+            h.frame.command(hits[wp-1]);
+        }
+        return 0;
     case WM_TIMER:
         if (wp == startupTimer) {
             KillTimer(w, startupTimer);
@@ -367,19 +496,26 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         UINT dpi = GetDpiForWindow(w);
         auto a = reinterpret_cast<MINMAXINFO *>(lp);
-        a->ptMinTrackSize = {MulDiv(530, dpi, 96), MulDiv(410, dpi, 96)};
+        a->ptMinTrackSize = {MulDiv(470, dpi, 96), MulDiv(370, dpi, 96)};
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) {
+            a->ptMinTrackSize.x = std::min<LONG>(a->ptMinTrackSize.x, mi.rcWork.right - mi.rcWork.left);
+            a->ptMinTrackSize.y = std::min<LONG>(a->ptMinTrackSize.y, mi.rcWork.bottom - mi.rcWork.top);
+        }
         return 0;
     }
     case WM_DPICHANGED: {
         auto r = reinterpret_cast<RECT *>(lp);
         SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
+        fit();
         return 0;
     }
     case WM_SIZE:
         fit();
         if (h.ctl)
             h.ctl->put_IsVisible(wp != SIZE_MINIMIZED && IsWindowVisible(w));
+        frameState();
         return 0;
     case WM_MOVE:
         if (h.ctl)
@@ -431,7 +567,7 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                     if (wp == 1 && step > factor + .001) { next = step; break; }
                     if (wp == 2 && step < factor - .001) next = step;
                 }
-                if (next != factor) h.ctl->put_ZoomFactor(next);
+                if (next != factor) { h.ctl->put_ZoomFactor(next); frameState(); }
             }
         }
         return 0;
@@ -469,11 +605,13 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         h.view.Reset();
         h.ctl.Reset();
         h.window = nullptr;
+        h.frame.window = h.frame.surface = nullptr;
         PostQuitMessage(0);
         return 0;
     default:
-        return DefWindowProcW(w, m, wp, lp);
+        break;
     }
+    return DefWindowProcW(w, m, wp, lp);
 }
 } // namespace
 extern "C" __declspec(dllexport) unsigned WINAPI InkStatus() { return status.load(); }
@@ -498,29 +636,37 @@ extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, 
     WNDCLASSEXW cls{sizeof(cls)};
     cls.lpfnWndProc = proc;
     cls.hInstance = mod;
-    cls.lpszClassName = L"InkHarbor.Desktop";
-    if (_wcsicmp(PathFindExtensionW(icon), L".ico") == 0)
-        h.icon = (HICON)LoadImageW(nullptr, icon, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-    else
-        ExtractIconExW(icon, 0, &h.icon, nullptr, 1);
+    cls.lpszClassName = L"CCFrontstage.Desktop";
+    UINT dpi = GetDpiForSystem();
+    if (_wcsicmp(PathFindExtensionW(icon), L".ico") == 0) {
+        h.icon = (HICON)LoadImageW(nullptr, icon, IMAGE_ICON, GetSystemMetricsForDpi(SM_CXICON, dpi),
+                                  GetSystemMetricsForDpi(SM_CYICON, dpi), LR_LOADFROMFILE);
+        h.smallIcon = (HICON)LoadImageW(nullptr, icon, IMAGE_ICON, GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+                                       GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_LOADFROMFILE);
+    } else {
+        ExtractIconExW(icon, 0, &h.icon, &h.smallIcon, 1);
+    }
     h.ownedIcon = h.icon != nullptr;
-    if (!h.icon)
-        h.icon = LoadIconW(nullptr, IDI_APPLICATION);
-    cls.hIcon = cls.hIconSm = h.icon;
+    h.ownedSmallIcon = h.smallIcon != nullptr && h.smallIcon != h.icon;
+    if (!h.icon) h.icon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!h.smallIcon) h.smallIcon = h.icon;
+    cls.hIcon = h.icon;
+    cls.hIconSm = h.smallIcon;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassExW(&cls);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    UINT dpi = GetDpiForSystem();
     int width = std::min<LONG>(work.right - work.left, MulDiv(1180, dpi, 96)),
         height = std::min<LONG>(work.bottom - work.top, MulDiv(815, dpi, 96));
     HWND w = CreateWindowExW(WS_EX_APPWINDOW, cls.lpszClassName, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              work.left + (work.right - work.left - width) / 2,
                              work.top + (work.bottom - work.top - height) / 2, width, height, nullptr,
                              nullptr, mod, nullptr);
-    if (w) {
-        h.window = w;
+    h.window = w;
+    if (w && h.frame.attach(w, mod)) {
+        h.frame.layout();
+        SetWindowPos(w, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         target.store(w);
         h.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         auto registered = registerShell(w, h.spec);
@@ -537,10 +683,12 @@ extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, 
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    } else
+    } else {
         h.result = 1;
-    if (h.ownedIcon)
-        DestroyIcon(h.icon);
+        if (w) DestroyWindow(w);
+    }
+    if (h.ownedSmallIcon) DestroyIcon(h.smallIcon);
+    if (h.ownedIcon) DestroyIcon(h.icon);
     status = 0;
     h.auth.clear();
     OleUninitialize();

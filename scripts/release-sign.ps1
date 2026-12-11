@@ -24,22 +24,33 @@ try {
   if(([IO.File]::ReadAllText($pinFile)).Trim() -ne $expected){throw 'Signing identity does not match application trust pin.'}
   $version=[regex]::Match([IO.File]::ReadAllText((Join-Path $root 'app_version.py')),'(?m)^VERSION = "(\d+\.\d+\.\d+)"').Groups[1].Value
   if(!$version){throw 'Invalid version'}
-  $dir=(Resolve-Path -LiteralPath $ReleaseDirectory).Path; $f=Get-Item -LiteralPath (Join-Path $dir 'InkHarbor.exe')
+  $dir=(Resolve-Path -LiteralPath $ReleaseDirectory).Path
+  $f=Get-Item -LiteralPath (Join-Path $dir 'CCFrontstage.exe')
+  $hash=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()
+  function Write-Signed([string]$stem,$manifest) {
+    $raw=[Text.Encoding]::UTF8.GetBytes(($manifest | ConvertTo-Json -Compress -Depth 6))
+    $alg=[Security.Cryptography.ECDsaCng]::new($key)
+    try {
+      $alg.HashAlgorithm=[Security.Cryptography.CngAlgorithm]::Sha256
+      $sig=$alg.SignData($raw)
+      if($sig.Length -ne 64 -or !$alg.VerifyData($raw,$sig)){throw 'Signature self-check failed'}
+      [IO.File]::WriteAllBytes((Join-Path $dir "$stem.json"),$raw)
+      [IO.File]::WriteAllBytes((Join-Path $dir "$stem.sig"),$sig)
+    } finally {$alg.Dispose()}
+    "Signed CC Frontstage $version $stem manifest. Public signature only."
+  }
   if ($Packages) {
-    # Keep update.json schema 1 unchanged so existing installations still verify it.
-    $stem='downloads'
     $bundles = [ordered]@{}
-    foreach ($file in @("InkHarbor-Setup-$version-x64.exe","InkHarbor-$version-Windows.zip")) {
+    foreach ($file in @("CCFrontstage-Setup-$version-x64.exe","CCFrontstage-$version-Windows.zip")) {
       $p=Get-Item -LiteralPath (Join-Path $dir $file)
       $bundles[$file]=[ordered]@{bytes=$p.Length;sha256=(Get-FileHash -LiteralPath $p.FullName).Hash.ToLowerInvariant()}
     }
-    $manifest=[ordered]@{schema=1;product='InkHarbor';repository='liuniang3/InkHarbor';platform='windows-x64';version=$version;assets=$bundles}
+    Write-Signed 'downloads' ([ordered]@{schema=1;product='CCFrontstage';repository='liuniang3/cc-frontstage';platform='windows-x64';version=$version;assets=$bundles})
   } else {
-    $stem='update'
-    $manifest=[ordered]@{schema=1;product='InkHarbor';repository='liuniang3/InkHarbor';channel='stable';platform='windows-x64';version=$version;asset='InkHarbor.exe';bytes=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant()}
+    Write-Signed 'frontstage-update' ([ordered]@{schema=1;product='CCFrontstage';repository='liuniang3/cc-frontstage';channel='stable';platform='windows-x64';version=$version;asset='CCFrontstage.exe';bytes=$f.Length;sha256=$hash})
+    # Old clients cannot change their trusted manifest identity or asset URL.
+    # Keep both at the same latest stable release; the payload bytes are identical.
+    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dir 'InkHarbor.exe') -Force
+    Write-Signed 'update' ([ordered]@{schema=1;product='InkHarbor';repository='liuniang3/InkHarbor';channel='stable';platform='windows-x64';version=$version;asset='InkHarbor.exe';bytes=$f.Length;sha256=$hash})
   }
-  $raw=[Text.Encoding]::UTF8.GetBytes(($manifest | ConvertTo-Json -Compress)); $alg=[Security.Cryptography.ECDsaCng]::new($key)
-  try { $alg.HashAlgorithm=[Security.Cryptography.CngAlgorithm]::Sha256; $sig=$alg.SignData($raw); if($sig.Length -ne 64 -or !$alg.VerifyData($raw,$sig)){throw 'Signature self-check failed'}
-    [IO.File]::WriteAllBytes((Join-Path $dir "$stem.json"),$raw);[IO.File]::WriteAllBytes((Join-Path $dir "$stem.sig"),$sig)
-  } finally {$alg.Dispose()}; "Signed InkHarbor $version $stem manifest. Public signature only."
 } finally {$key.Dispose()}

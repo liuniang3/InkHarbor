@@ -105,13 +105,13 @@ def test_message_links_across_chats_and_selected_context(tmp_path):
 
             expect(title).to_have_text("设计讨论")
             row(mid).get_by_role("button", name="复制消息链接").click()
-            assert pg.evaluate("navigator.clipboard.readText()") == uri
+            assert pg.evaluate("navigator.clipboard.readText()") == uri.replace("inkharbor:", "ccfrontstage:")
             # No address, auth fragment, raw content, CLI native ID, or path on the clipboard.
             assert (
                 len(uri.split("/")) == 6 and lab.key not in uri and str(pa) not in uri
             )
             row(second).get_by_role("button", name="复制消息链接").click()
-            assert pg.evaluate("navigator.clipboard.readText()") == self_uri
+            assert pg.evaluate("navigator.clipboard.readText()") == self_uri.replace("inkharbor:", "ccfrontstage:")
             row(mid).get_by_role("button", name="复制消息链接").click()
             switch("验收笔记")
             expect(title).to_have_text("发布清单")
@@ -290,7 +290,7 @@ def test_manual_copy_slow_navigation_and_pending_attachment(tmp_path):
             msg = pg.get_by_role("textbox", name="消息", exact=True)
             button("长文").click()
             button("复制消息链接").click()
-            expect(pg.get_by_label("内部消息链接")).to_have_value(link)
+            expect(pg.get_by_label("内部消息链接")).to_have_value(link.replace("inkharbor:", "ccfrontstage:"))
             button("关闭弹窗").click()
             button("普通笔记").click()
             msg.fill(link)

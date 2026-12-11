@@ -1,17 +1,21 @@
 # 发布与更新维护
 
-## 日常发布
+## 1.11.0 品牌过渡（确认后执行）
 
-1. 在原发布者的 Windows 用户账号下，使用 GitHub CLI 登录有本仓库发布权限的账号。自 v1.6.1 起，安装端匿名访问公开发布，不需要登录 GitHub。**不要设置模型 Key、GitHub Token 或 CI 签名密钥给打包脚本**。
-2. 同步修改 `app_version.py`、`package.json` 和 `package-lock.json` 的项目版本，只用递增的 `MAJOR.MINOR.PATCH`。稳定版没有预发布后缀。运行 `npm ci`、`npm run build`；在 Windows x64 用 Python 3.12 和 `pyinstaller==6.22.3` 运行 `scripts/build-windows.ps1`。需有 MSVC C++ x64、Windows SDK；原生宿主使用校验 SHA-256 的固定 WebView2 SDK，无需向用户分发编译工具。可用 `-SdkPackage` 离线提供 NuGet 包。
-3. 运行 `python -m pytest -q tests`。以 `INKHARBOR_TEST_EXE` 指向新 EXE，再运行同套回归。桌面 UIA 用例需要登录、未锁屏的交互式桌面及 pywin32、pywinauto；运行前先 `./scripts/build-desktop.ps1` 编译源码宿主。测试依赖有 pytest、playwright、psutil、cryptography（仅测试动态生成无关的签名夹具）。不应为发更新而读取或调用用户模型账号。
-4. `./scripts/release-sign.ps1 -ReleaseDirectory <包含InkHarbor.exe的目录>` 生成 `update.json` 与原始 64 字节 `update.sig`。私钥只在原机器的 Windows CNG 当前用户密钥库中，设为不可导出；脚本比较已提交的公钥并在不匹配时拒绝签名。没有 `.pem` 或其他私钥文件可供上传。新终端不要重新初始化来替代已有密钥。
-5. 在装有 Unicode NSIS 3.x 的 Windows 上运行 `./scripts/build-installer.ps1 -Directory <发布目录> [-MakeNSIS <makensis.exe>]` 生成当前用户安装版。审计机需 7-Zip 来解包核对安装器内唯一应用载荷与签名哈希。在未安装墨港的测试账户运行 `python scripts/verify-installer.py --release <发布目录> --old <旧版EXE> --confirm-test-shortcuts`，会暂时使用、随后还原该账户快捷方式。再生成便携包：`python scripts/package-release.py <发布目录>`，它会重新验签、验证哈希并只打包白名单内容。接着运行 `./scripts/release-sign.ps1 -ReleaseDirectory <发布目录> -Packages`，用同一 CNG 密钥为安装包和便携 ZIP 生成单独的 `downloads.json` 与 `downloads.sig`。这是包哈希的分离签名，不是 Authenticode；不会改动旧版验证的 `update.json`。在**干净目录**核对 `PUBLISH_FILES.txt`，运行密钥扫描；用 `git ls-files` 人工复核清单。扫描并检查实际发布包，不要打包工作区、构建日志、个人指引、聊天记录、`.env`、CC Switch/Claude 配置或 GitHub 登录文件。
-6. 确认 Git 只包含发布所用的干净源码，提交到 `main`，创建相同版本标签（如 `v1.5.0`）并推送。生成候选草稿：`./scripts/release-publish.ps1 -Directory <发布目录>`。然后到 GitHub 检查草稿，或执行 `gh release edit v1.5.0 -R liuniang3/InkHarbor --draft=false --latest` 完成晋升。以实际版本号替换示例。脚本拒绝将已存在的标签资产覆盖。不要修改或替换已发布版本，应以更高版本更正。
-7. 在不登录 GitHub 的独立环境里，从「软件更新」检查一次；条件允许时，在临时复制的旧版上点安装，并验证重启后的版本号与 `history.sqlite3` 中的已保存记录。升级不会修改 CLI/CC Switch。记录核对的版本、返回码和哈希；不要记录凭据。
+1. 仍使用原仓库，不另建同名旧仓库。登录有权限的 GitHub CLI 后，核对 `liuniang3/InkHarbor` 的 `repository.id`、公开状态和 v1.10.5 发行附件。通过 GitHub 仓库 Settings 改名成 `cc-frontstage`，或用 `gh repo rename cc-frontstage --repo liuniang3/InkHarbor`。核对新仓库 ID 相同，并确认从未登录的客户端访问旧发布/下载地址能跟随重定向读取 v1.10.5 签名清单。**不要重新注册 `liuniang3/InkHarbor`**，否则会破坏旧链接。
+2. 改本地 `origin` 指向新仓库。把审计过的准确版本提交推送到 `main`，同一提交标记 `v1.11.0`。禁止强推、重写既有 tag 或修改已经发布的 v1.10.x。
+3. `scripts/release-publish.ps1 -Directory <待发布目录> -NotesFile <说明>` 创建草稿。对照全部 10 个上传附件的 SHA-256 和尺寸，确认草稿与测试版本完全一致，再用 `gh release edit v1.11.0 -R liuniang3/cc-frontstage --draft=false --latest` 将它设为最新稳定版。
+4. 从未登录的网络复核两个入口：旧 `liuniang3/InkHarbor` 最新版的 `update.json`、标签的 `update.sig`/`InkHarbor.exe`；新 `liuniang3/cc-frontstage` 的 `frontstage-update.json`/`.sig` 和 `CCFrontstage.exe`。仍用原固定公钥验证；在隔离 v1.10.5 副本实测在线升级、重启和保留合成会话，隔离新版复查最新版本。不要操作用户当前安装。如果旧 URL 重定向或清单验签异常，停止后续发布时间表，不改公开资产和签名根。
+
+v1.10.x 固定旧产品名、仓库名、文件名及公钥。`InkHarbor.exe` 是与 `CCFrontstage.exe` 字节完全相同的兼容别名；旧、新客户端从同一最新稳定版读取两份独立签名。v1.11 及以后客户端只从新仓库读取新身份清单。由于旧客户端用 `latest/download/update.json`，**后续稳定版也须随附旧桥接三件套**，直到不再支持从 v1.10.x 直接跳版。它不等于旧仓库仍可改名或重新注册。就地更新后的旧 EXE 名仍可继续升级，使用新版 Setup 时才改成规范文件名。
+
+## 构建与审计
+
+1. 同步 `app_version.py`、`package.json` 和 `package-lock.json` 的纯数字版本号。用 `npm ci`、`npm run build`，在 Windows x64、Python 3.12／PyInstaller 6.22.3、Visual Studio C++ x64／Windows SDK、Unicode NSIS 3.x 上运行 `scripts/build-windows.ps1`。显式输入 `-SdkPackage` 可离线用已校验的 WebView2 SDK，`-MakeNSIS` 可指定编译器；`pywinpty` 固定为 3.1.2。构建会将精简的注册过渡程序嵌入应用，仅当注册过的旧安装就地升级时才用它更新桌面和开始菜单项。
+2. `scripts/build-installer.ps1 -Directory <目录>` 构建安装器。用 7-Zip 单独提取 `CCFrontstage-install.tmp`，改名 `CCFrontstage.exe`。分别对源码（先 `scripts/build-desktop.ps1`）和提取的 EXE（`INKHARBOR_TEST_EXE`）运行 `python -m pytest -q tests`。桌面 UIA 需要登录且未锁屏的 Windows 桌面；卸载/快捷方式测试用单独注册表范围及目录，不能使用实际的当前安装。
+3. 在原发布者 Windows 账号下运行 `scripts/release-sign.ps1 -ReleaseDirectory <目录>`，生成新旧两组清单和兼容 EXE。`scripts/package-release.py <目录>` 生成便携包。最后 `scripts/release-sign.ps1 -ReleaseDirectory <目录> -Packages` 签名安装器与便携包的 `downloads.json`/`.sig`。这是固定公钥验证的 SHA-256 分离签名，不是 Authenticode。
+4. `scripts/audit-release.py --source . --assets <目录>` 核查 `PUBLISH_FILES.txt`、EXE、清单、嵌入程序及安装/便携载荷。Gitleaks 扫源码、待推送历史和十个附件，使用脱敏输出。签名候选可用 `scripts/verify-bridge-upgrade.py --old <官方v1.10.5已发布EXE> --release <目录> --work-dir <隔离目录>` 本地复验，不需要发布或接触用户的 CLI／GitHub 凭证，且不调用模型。不要打包工作区、测试截图、个人设置、会话、`.env`、CC Switch/Claude 配置或 GitHub 登录文件。
 
 ## 签名根与恢复
 
-仓库中 `update_pin.py` **仅是公钥**。不公开发布者密钥库或为 CI 解开不可导出限制。本机丢失、重装系统或者失去原 Windows 用户密钥后，不应伪称新密钥可以验证旧版：停止常规发布，公告并通过可信手工分发重新引导。对保有旧签名能力的计划轮换，应先用旧密钥签发包含新公钥的过渡版，再退休旧密钥。所有版本仅升级、不降级；紧急回退应给修复版本分配更高版本号。Windows 更新依赖可写的解压目录、能访问 GitHub 及其发行附件的网络。不要关闭安全软件或强制删除锁定中的 EXE。
-
-构建 1.9.x 原生终端：发布用 Python 环境安装 `pywinpty==3.1.2`；构建及审计会拒绝缺失的 ConPTY 组件。不得将本地数据目录、DPAPI 凭证或终端输出用作发布测试素材。
+`update_pin.py` 只含公钥。原私钥在发布者 Windows 账号的不可导出 CNG 密钥库中，不改名、不导出、不为 CI 读取。若丢失密钥，停止常规发布；须经可信手工分发方可重新引导。正常发布只升级、不降级；回退也须以更高版本修补。网络需可达 GitHub 及发行附件，目录须可写。不要关闭安全软件或强制删除锁定中的 EXE。

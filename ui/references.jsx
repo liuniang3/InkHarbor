@@ -3,12 +3,13 @@ import { Link2 } from "lucide-react";
 import { defaultUrlTransform } from "react-markdown";
 
 const id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const pattern = `(?:inkharbor://session/(${id})|inkharbor://chat/(${id})/message/(${id}))`;
+const scheme = "(?:ccfrontstage|inkharbor)://";
+const pattern = `${scheme}(?:session/(${id})|chat/(${id})/message/(${id}))`;
 const exact = new RegExp(`^${pattern}$`);
 const scan = new RegExp(`(?<![A-Za-z0-9_./:@%+?#=&-])${pattern}(?![A-Za-z0-9_/:@%+?#=&-]|\\.[A-Za-z0-9])`, "g");
 const target = ([, sid, cid, mid]) => sid ? { cid: sid, mid: null } : { cid, mid };
-export const sessionUri = cid => `inkharbor://session/${cid}`;
-export const uriFor = (cid, mid) => `inkharbor://chat/${cid}/message/${mid}`;
+export const sessionUri = cid => `ccfrontstage://session/${cid}`;
+export const uriFor = (cid, mid) => `ccfrontstage://chat/${cid}/message/${mid}`;
 export function parseRef(uri) {
   const m = typeof uri === "string" && exact.exec(uri);
   return m && m[0] === uri ? target(m) : null;
@@ -31,7 +32,7 @@ export function remarkInternalLinks() {
   function walk(node) {
     if (!node.children || skip.has(node.type)) return;
     node.children = node.children.flatMap(child => {
-      if (child.type !== "text" || !child.value.includes("inkharbor://")) { walk(child); return [child]; }
+      if (child.type !== "text" || !/(?:ccfrontstage|inkharbor):\/\//.test(child.value)) { walk(child); return [child]; }
       return refParts(child.value).map(p => p.uri ? { type: "link", url: p.uri, children: [{ type: "text", value: p.uri }] } : { type: "text", value: p.text });
     });
   }
@@ -43,7 +44,7 @@ export function RefButton({ reference, title, open, children }) {
   return (
     <button
       className="messageRef" type="button" data-ref-kind={message ? "message" : "session"}
-      title={`在墨港内${action} · ${title || "本机对话"}`} onClick={open}
+      title={`在 CC Frontstage 内${action} · ${title || "本机对话"}`} onClick={open}
     >
       <Link2 size={14} aria-hidden="true" />{children || title || action}
     </button>

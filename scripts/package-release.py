@@ -5,20 +5,20 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
-from app_version import VERSION
+from app_version import EXE, PRODUCT, UPDATE_STEM, VERSION
 from update_crypto import manifest, sha_file
 
 
 def package(d):
     m = manifest(
-        (d / "update.json").read_bytes(), (d / "update.sig").read_bytes(), "v" + VERSION
+        (d / (UPDATE_STEM + ".json")).read_bytes(), (d / (UPDATE_STEM + ".sig")).read_bytes(), "v" + VERSION
     )
-    exe = d / "InkHarbor.exe"
+    exe = d / EXE
     if exe.stat().st_size != m["bytes"] or sha_file(exe) != m["sha256"]:
         raise ValueError("Unsigned or mismatching EXE")
-    p = d / f"InkHarbor-{VERSION}-Windows.zip"
+    p = d / f"{PRODUCT}-{VERSION}-Windows.zip"
     with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        z.write(exe, "InkHarbor.exe")
+        z.write(exe, EXE)
         z.write(root / "README.md", "使用说明.md")
         z.write(root / "web/notices.txt", "第三方许可.txt")
     return p

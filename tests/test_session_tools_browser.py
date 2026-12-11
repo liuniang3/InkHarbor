@@ -438,7 +438,7 @@ def test_print_accepts_multiple_verbatim_supplements_in_same_native_run(lab):
         assert [m["text"] for m in rows[2:4]] == [second, third] and all(m["state"] == "done" for m in rows)
         assert "第一段实时计量" in rows[1]["text"] and rows[-1]["text"] == "记得：PINE-27。"
         wire = next(c for c in lab.mock.calls if "THIRD-QUEUE" in c["prompt"])
-        assert second in wire["prompt"] and third in wire["prompt"] and "墨港定位信息" not in wire["prompt"]
+        assert second in wire["prompt"] and third in wire["prompt"] and "CC Frontstage 定位信息" not in wire["prompt"]
         sid = lab.api(f"{chat}/identity")["id"]
         assert rows[1]["meta"]["nativeSession"] == rows[-1]["meta"]["nativeSession"] == sid
     finally:

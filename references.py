@@ -5,8 +5,9 @@ from native_history import UUID, display_path, transcript_paths
 from engine import Problem
 
 ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-MESSAGE_URI = rf"inkharbor://chat/({ID})/message/({ID})"
-SESSION_URI = rf"inkharbor://session/{ID}"
+SCHEME = r"(?:ccfrontstage|inkharbor)"
+MESSAGE_URI = rf"{SCHEME}://chat/({ID})/message/({ID})"
+SESSION_URI = rf"{SCHEME}://session/{ID}"
 # Keep the grammar in sync with ui/references.jsx. Never activate part of a larger URL.
 LINKS = re.compile(
     rf"(?<![A-Za-z0-9_./:@%+?#=&-])(?:(?P<session>{SESSION_URI})|{MESSAGE_URI})"
@@ -44,9 +45,9 @@ def prepare_references(store, text, prompt, data, workspace=None):
     for uri, match in links.items():
         cid, mid = (uri.rsplit("/", 1)[1], None) if match["session"] else match.groups()[1:]
         row = store.reference_location(cid, mid)
-        address = {"墨港 chat id": cid}
+        address = {"CC Frontstage chat id": cid}
         if mid:
-            address["墨港 message id"] = mid
+            address["CC Frontstage message id"] = mid
         if row:
             folder = row["path"] or workspace
             address.update({"标题": row["title"], "项目目录": str(folder) if folder else None})
@@ -58,7 +59,7 @@ def prepare_references(store, text, prompt, data, workspace=None):
                 address["native_anchor"] = row["anchor"]
         else:
             address["状态"] = "本机历史中没有找到目标"
-        locators[uri] = "〔墨港定位信息：" + json.dumps(address, ensure_ascii=False) + "〕"
+        locators[uri] = "〔CC Frontstage 定位信息：" + json.dumps(address, ensure_ascii=False) + "〕"
     added = set()
 
     def append_locator(match):

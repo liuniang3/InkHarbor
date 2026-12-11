@@ -68,7 +68,7 @@ def test_session_whole_link_copy_open_return_and_removed_target(lab):
         item(pg, "复制会话链接").click()
         expect(pg.locator(".toast")).to_contain_text("已复制会话链接")
         link = pg.evaluate("navigator.clipboard.readText()")
-        assert link == f"inkharbor://session/{a}" and native not in link and lab.key not in link
+        assert link == f"ccfrontstage://session/{a}" and native not in link and lab.key not in link
         btn(pg, "继续写作的会话").click()
         box.fill("这份草稿不要丢失：" + link)
         expect(btn(pg, "预览并附上原文")).to_have_count(0)
@@ -80,8 +80,8 @@ def test_session_whole_link_copy_open_return_and_removed_target(lab):
         btn(pg, "返回引用处").click()
         expect(title).to_have_text("继续写作的会话")
         expect(box).to_have_value("这份草稿不要丢失：" + link)
-        btn(pg, "打开墨港链接").click()
-        dlg = pg.get_by_role("dialog", name="打开墨港链接")
+        btn(pg, "打开 CC Frontstage 链接").click()
+        dlg = pg.get_by_role("dialog", name="打开 CC Frontstage 链接")
         field = dlg.get_by_role("textbox", name="会话或消息链接")
         field.fill("https://example.invalid/#key=invalid")
         btn(dlg, "打开链接").click()

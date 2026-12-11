@@ -10,13 +10,13 @@ struct Command {
     int id;
     PCWSTR arg, label;
 };
-static const Command commands[] = {{Open, L"open", L"打开墨港"},
+static const Command commands[] = {{Open, L"open", L"打开 CC Frontstage"},
                                    {New, L"new", L"新建对话"},
                                    {Project, L"project", L"添加项目文件夹…"},
                                    {Search, L"search", L"搜索会话"},
                                    {Settings, L"settings", L"连接与设置"},
                                    {Updates, L"updates", L"软件更新"},
-                                   {Quit, L"quit", L"退出墨港…"}};
+                                   {Quit, L"quit", L"退出 CC Frontstage…"}};
 const wchar_t *actionName(int id) {
     for (auto &c : commands)
         if (c.id == id)
@@ -68,7 +68,7 @@ static bool shortcut(const ShellSpec &s) {
         PWSTR dir = nullptr;
         if (FAILED(SHGetKnownFolderPath(FOLDERID_Programs, KF_FLAG_CREATE, nullptr, &dir)))
             return false;
-        path = std::wstring(dir) + L"\\墨港 InkHarbor.lnk";
+        path = std::wstring(dir) + L"\\CC Frontstage.lnk";
         CoTaskMemFree(dir);
     }
     ComPtr<IShellLinkW> l;
@@ -122,7 +122,7 @@ ShellStatus registerShell(HWND window, const ShellSpec &s) {
         std::wstring command = L"\"" + s.exe + L"\"" + (s.args.empty() ? L"" : L" " + s.args);
         prop(ps.Get(), PKEY_AppUserModel_RelaunchCommand, command.c_str());
         std::wstring resource = s.exe;
-        if (s.exe != s.icon) { // Source launch: the Python executable has no InkHarbor string table.
+        if (s.exe != s.icon) { // Source launch: the Python executable has no application string table.
             HMODULE mod = nullptr;
             wchar_t path[32768]{};
             if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |

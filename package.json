@@ -1,6 +1,6 @@
 {
-  "name": "inkharbor-local",
-  "version": "1.10.5",
+  "name": "cc-frontstage",
+  "version": "1.11.0",
   "private": true,
   "type": "module",
   "scripts": {

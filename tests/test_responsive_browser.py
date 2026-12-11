@@ -153,3 +153,50 @@ def test_native_scroll_thumb_and_turn_rail_are_drag_targets_not_overlays(lab, th
         pg.get_by_role('tab', name='轨迹', exact=True).click()
         assert pg.locator('.dshTrajectory').evaluate("(el) => getComputedStyle(el, '::-webkit-scrollbar').width") == '11px'
         br.close()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_desktop_titlebar_reserves_caption_and_keeps_actions_reachable(lab, theme):
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        pg = browser.new_page(color_scheme=theme, locale="zh-CN")
+        def desktop_health(route):
+            response = route.fetch(); body = response.json(); body["desktop"] = True
+            route.fulfill(response=response, json=body)
+        pg.route("**/api/health", desktop_health)
+        pg.add_init_script("""let receive;
+          window.chrome ??= {};
+          window.chrome.webview = {
+            addEventListener: (_, fn) => receive = fn,
+            removeEventListener: () => {}, postMessage: msg => {
+                if (msg === 'ready') receive({data:'frame:1:0:1'});
+                else window.lastFrameCommand=msg;
+            }
+          };
+          window.frameQA = (z,a) => receive({data:`frame:${z}:0:${a}`});
+        """)
+        pg.goto(lab.origin + "/#key=" + lab.key)
+        bar = pg.get_by_role("banner",name="CC Frontstage 标题栏")
+        expect(bar).to_be_visible()
+        for width, height, dpi, zoom in [(720,600,1,1),(900,600,1.25,1),(1100,800,1.5,1.25),
+                (1366,800,1,1),(1920,1080,2,1),(720,600,1,2),(900,600,1,1.5)]:
+            pg.set_viewport_size({"width": int(width/(dpi*zoom)),"height":int(height/(dpi*zoom))})
+            pg.evaluate("z=>window.frameQA(z,0)",zoom)
+            expect(bar).to_have_attribute("data-active","false")
+            expect(pg.locator(".desktopFrame .brand")).to_have_count(0)  # one brand, one title row
+            assert bar.evaluate("""(bar)=>{
+              const row=bar.getBoundingClientRect(), w=parseFloat(getComputedStyle(bar).paddingRight);
+              const buttons=[...bar.querySelectorAll(':scope .crumb button,:scope .righthead button')].map(n=>n.getBoundingClientRect()).filter(r=>r.width&&r.height);
+              return buttons.every((b,i)=>b.left>=row.left&&b.right<=row.right-w+1&&
+                  b.top>=row.top-1&&b.bottom<=row.bottom+1&&buttons.slice(i+1).every(c=>b.right<=c.left+.5));
+            }"""), (width,height,dpi,zoom)
+            projects = bar.get_by_role("button",name="切换项目")
+            projects.click()
+            expect(pg.get_by_role("dialog", name="项目文件夹")).to_be_visible()
+            pg.get_by_role("button",name="关闭弹窗").click()
+            bar.get_by_role("button",name="打开侧栏").click()
+            bar.get_by_role("button",name="打开侧栏").click()
+        bar.get_by_role("button",name="最大化窗口").focus()
+        pg.keyboard.press("Enter")
+        assert pg.evaluate("window.lastFrameCommand") == "frame:toggle"
+        browser.close()

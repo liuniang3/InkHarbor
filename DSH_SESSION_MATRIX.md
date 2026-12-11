@@ -1,15 +1,15 @@
 # DeepSeek Harness 会话界面适配清单
 
-上游基线：[DeepSeek Harness Web UI `841f76d3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)，MIT。`ui/dsh/` 中的 `*.module.css` 和主题令牌来自该版本；`SessionRows.jsx`、`SessionMenu.jsx`、`Conversation.jsx` 是上游对应组件的 React 适配。项目数据库、界面导航及更新仍由墨港维护，**没有运行或分发 dsh 后端**。墨港品牌和中文用词不照抄上游。
+上游基线：[DeepSeek Harness Web UI `841f76d3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)，MIT。`ui/dsh/` 中的 `*.module.css` 和主题令牌来自该版本；`SessionRows.jsx`、`SessionMenu.jsx`、`Conversation.jsx` 是上游对应组件的 React 适配。项目数据库、界面导航及更新仍由CC Frontstage维护，**没有运行或分发 dsh 后端**。CC Frontstage品牌和中文用词不照抄上游。
 
-| 上游会话界面来源 | 墨港可用功能 | 自动验收 |
+| 上游会话界面来源 | CC Frontstage可用功能 | 自动验收 |
 | --- | --- | --- |
 | `ui-sidebar`、`ui-workspace/rows`；`sidebar-browser`、`workspace-management` | 可展开、缩放、收为窄栏；项目工作区树、按项目分组、单一列表；置顶项目/会话、手动拖动排序或按最近更新、正文/标题/项目搜索、行悬浮信息 | `test_sidebar.py`、`test_dsh_browser.py`、`test_dsh_sessions.py` |
 | `ui-workspace/session-actions`；`context-menus`、`session-reading`、`session-unarchive`、`session-archive-active` | 会话菜单和右键；重命名、标记已读/未读、会话 ID、进入项目目录、归档筛选、归档只读查看、停止并归档、恢复；项目重命名、打开所在文件夹、移除登记但保留原目录与历史 | `test_dsh_browser.py`、`test_dsh_sessions.py`、`test_native_picker.py` |
 | `ui-workspace` 的 fork 动作与 `ui-chat` 回合尾部 | 会话菜单从最近已完成回合分叉，也可从对话或轨迹选择此前已完成回合；首次主动发送才调用 `--resume` / `--fork-session` / `--session-id` / `--resume-session-at`，独立继续分支。原生编号与路由不复用到别的供应商 | `test_dsh_sessions.py` 实走正式 CLI 与隔离 loopback 服务，验证旧回合不含来源后续消息、分支能独立续聊、分叉与重启持久性 |
 | `ui-conversation/skeleton`、`ui-chat/TurnNavigator`、`ui-trajectory` | 对话/轨迹标签、回合预览和跳转、回到最新、状态/时间、复制/导出、展开/折叠轨迹、轨迹正文搜索和状态筛选、从轨迹回到原消息；Markdown 保留，外部图片不自动加载 | `test_dsh_browser.py`、`test_browser.py`、`test_reference_browser.py` |
 | `ui-session-panel` 与会话局部统计 | 右侧/全屏详情；消息轮数、原生 CLI 提供的输入输出/耗时、归档状态、项目、附件名、回到发送附件的消息。轨迹显示原生可见工具名、模型和缓存统计。不推测历史缺失数据 | `test_dsh_browser.py`、`test_dsh_sessions.py`、`test_projects.py` |
-| 墨港独有兼容项 | `inkharbor://session/…` 定位整段会话并可返回；旧的 `…/chat/…/message/…` 与选区授权继续有效；附件不代写提示词；原生文件夹选择置于前面；设置反馈在活跃对话框内 | `test_reference_browser.py`、`test_dsh_browser.py`、`test_dsh_sessions.py`、`test_native_picker.py`、真实签名更新验证 |
+| CC Frontstage独有兼容项 | `ccfrontstage://session/…` 定位整段会话并可返回；旧的 `…/chat/…/message/…` 与选区授权继续有效；附件不代写提示词；原生文件夹选择置于前面；设置反馈在活跃对话框内 | `test_reference_browser.py`、`test_dsh_browser.py`、`test_dsh_sessions.py`、`test_native_picker.py`、真实签名更新验证 |
 
 ## 刻意保留的运行时边界
 
@@ -23,8 +23,8 @@
 ## v1.7.1 输入与文件动作
 
 - 输入框支持文件选择、拖放、浏览器图片粘贴和 Windows 资源管理器文件粘贴。附件通过 Claude Code 原生内容块或 `@` 文件引用进入同一回合，不拼接助理指令。
-- 参照上游 `apps/web/tests/markdown-file-links.e2e.ts` 与 `apps/web/tests/context-menus.e2e.ts` 的文件交互：本机输出文件卡及已验证的 Markdown 文件链接可左键打开，右键弹出路径操作。墨港使用 Windows 默认程序和 Explorer 文件选中，不启动 dsh 后端。仅支持经本轮工具结果或文件变动核实的项目内输出；脚本等仅能定位。
-- 权限选择取自本机 CLI，不复刻 DSH 后端权限。墨港附加的仅列原生权限，默认手动审批；`dontAsk` 不等于只读。
+- 参照上游 `apps/web/tests/markdown-file-links.e2e.ts` 与 `apps/web/tests/context-menus.e2e.ts` 的文件交互：本机输出文件卡及已验证的 Markdown 文件链接可左键打开，右键弹出路径操作。CC Frontstage使用 Windows 默认程序和 Explorer 文件选中，不启动 dsh 后端。仅支持经本轮工具结果或文件变动核实的项目内输出；脚本等仅能定位。
+- 权限选择取自本机 CLI，不复刻 DSH 后端权限。CC Frontstage附加的仅列原生权限，默认手动审批；`dontAsk` 不等于只读。
 
 ## v1.9 会话仪表和原生终端
 

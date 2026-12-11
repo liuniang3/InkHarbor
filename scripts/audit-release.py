@@ -7,7 +7,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
-from app_version import VERSION
+from app_version import EXE, LEGACY_EXE, PRODUCT, REPOSITORY, UPDATE_STEM, VERSION
 from update_crypto import manifest, sha_file, verified_signature
 
 # Explicit formats, plus credential literals around common model configuration keys.
@@ -81,8 +81,8 @@ def bundle_audit(d):
     if not verified_signature(raw, sig):
         fail("Download package signature failed.")
     found = json.loads(raw)
-    names = {f"InkHarbor-Setup-{VERSION}-x64.exe", f"InkHarbor-{VERSION}-Windows.zip"}
-    expected = {"schema": 1, "product": "InkHarbor", "repository": "liuniang3/InkHarbor",
+    names = {f"{PRODUCT}-Setup-{VERSION}-x64.exe", f"{PRODUCT}-{VERSION}-Windows.zip"}
+    expected = {"schema": 1, "product": PRODUCT, "repository": REPOSITORY,
                 "platform": "windows-x64", "version": VERSION,
                 "assets": {n: {"bytes": (d/n).stat().st_size, "sha256": sha_file(d/n)} for n in names}}
     if found != expected:
@@ -94,8 +94,14 @@ def asset_audit(d):
     from PyInstaller.archive.readers import CArchiveReader
 
     bundle_audit(d)
-    exe = d / "InkHarbor.exe"
-    raw, sig = (d / "update.json").read_bytes(), (d / "update.sig").read_bytes()
+    exe = d / EXE
+    raw, sig = (d / (UPDATE_STEM + ".json")).read_bytes(), (d / (UPDATE_STEM + ".sig")).read_bytes()
+    old_raw, old_sig = (d / "update.json").read_bytes(), (d / "update.sig").read_bytes()
+    old = manifest(old_raw, old_sig, "v" + VERSION, legacy=True)
+    old_exe = d / LEGACY_EXE
+    if old_exe.stat().st_size != old["bytes"] or sha_file(old_exe) != old["sha256"] or old["sha256"] != sha_file(exe):
+        fail("Legacy alias differs from the canonical executable.")
+    scan("legacy manifest", old_raw)
     m = manifest(raw, sig, "v" + VERSION)
     if sha_file(exe) != m["sha256"] or exe.stat().st_size != m["bytes"]:
         fail("Wrong signed executable.")
@@ -112,8 +118,8 @@ def asset_audit(d):
     actual_web = {n.replace("\\", "/") for n in car.toc if n.startswith(("web\\", "web/"))}
     if actual_web != expected_web:
         fail("Packed web assets differ from the publication allowlist.")
-    if "InkHarborNative.dll" not in car.toc or not car.extract("InkHarborNative.dll").startswith(b"MZ"):
-        fail("Signed executable is missing the native desktop host.")
+    if any(n not in car.toc or not car.extract(n).startswith(b"MZ") for n in ("CCFrontstageNative.dll", "LegacyShell.exe")):
+        fail("Signed executable is missing its desktop host or registration bridge.")
     terminal_bins = {n.replace("\\", "/") for n in car.toc}
     if not {"winpty/OpenConsole.exe", "winpty/conpty.dll", "winpty/winpty.dll"} <= terminal_bins or not any(n.startswith("winpty/_winpty.") and n.endswith(".pyd") for n in terminal_bins):
         fail("Packaged native terminal is incomplete.")
@@ -133,21 +139,21 @@ def asset_audit(d):
                 b"\r\n", b"\n"
             ):
                 fail("Bundled web asset differs from source.")
-    installer = d / f"InkHarbor-Setup-{VERSION}-x64.exe"
+    installer = d / f"{PRODUCT}-Setup-{VERSION}-x64.exe"
     seven = shutil.which("7z") or str(Path(os.getenv("ProgramFiles", "")) / "7-Zip/7z.exe")
     names = subprocess.check_output([seven, "l", "-slt", "-ba", "-sccUTF-8", str(installer)]).decode("utf-8")
     packed = {line[7:].replace("\\", "/") for line in names.splitlines() if line.startswith("Path = ")}
-    if packed != {"$PLUGINSDIR/modern-wizard.bmp", "$PLUGINSDIR/nsDialogs.dll", "$PLUGINSDIR/System.dll", "InkHarbor-install.tmp", "Uninstall.exe"}:
+    if packed != {"$PLUGINSDIR/modern-wizard.bmp", "$PLUGINSDIR/nsDialogs.dll", "$PLUGINSDIR/System.dll", "CCFrontstage-install.tmp", "Uninstall.exe"}:
         fail("Unexpected NSIS installer contents.")
     scan("setup", installer.read_bytes())
     for n in sorted(packed):
         body = subprocess.check_output([seven, "x", "-so", str(installer), n])
-        if not body or n == "InkHarbor-install.tmp" and hashlib.sha256(body).hexdigest() != m["sha256"]:
+        if not body or n == "CCFrontstage-install.tmp" and hashlib.sha256(body).hexdigest() != m["sha256"]:
             fail("Installer payload is not the signed application.")
         scan("setup:" + n, body)
-    with zipfile.ZipFile(d / f"InkHarbor-{VERSION}-Windows.zip") as kit:
+    with zipfile.ZipFile(d / f"{PRODUCT}-{VERSION}-Windows.zip") as kit:
         expected = {
-            "InkHarbor.exe",
+            EXE,
             "使用说明.md",
             "第三方许可.txt",
         }
@@ -157,9 +163,9 @@ def asset_audit(d):
             or kit.testzip() is not None
         ):
             fail("Unexpected portable ZIP contents.")
-        if hashlib.sha256(kit.read("InkHarbor.exe")).hexdigest() != m["sha256"]:
+        if hashlib.sha256(kit.read(EXE)).hexdigest() != m["sha256"]:
             fail("Wrong EXE in portable ZIP.")
-        for n in expected - {"InkHarbor.exe"}:
+        for n in expected - {EXE}:
             scan(n, kit.read(n))
     print(
         "Release signature, sha256, desktop ZIP,",

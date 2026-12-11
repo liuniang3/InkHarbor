@@ -11,6 +11,7 @@ import sys
 import threading
 
 from engine import Problem
+from app_version import LEGACY_EXE
 
 ACTIONS = {"open": 1, "new": 2, "project": 3, "search": 4, "settings": 5, "updates": 6}
 
@@ -19,7 +20,8 @@ def launch_spec(root, default, *, frozen=None, executable=None):
     frozen = getattr(sys, "frozen", False) if frozen is None else frozen
     exe = Path(executable or sys.executable).resolve()
     isolated = root != default
-    app_id = "InkHarbor.Desktop" + ("" if frozen else ".Source")
+    # Keep the frozen AUMID stable for taskbar pins and Jump Lists through renaming.
+    app_id = "InkHarbor.Desktop" if frozen and not isolated else "CCFrontstage.Desktop" + ("" if frozen else ".Source")
     args = []
     if not frozen:
         pythonw = exe.with_name("pythonw.exe")
@@ -30,9 +32,31 @@ def launch_spec(root, default, *, frozen=None, executable=None):
             "." + hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:16]
         )
         args.extend(["--data-dir", str(root)])
-    icon = exe if frozen else Path(__file__).parent / "packaging" / "inkharbor.ico"
-    shortcut = str(root / "墨港 InkHarbor.lnk") if isolated or not frozen else ""
+    icon = exe if frozen else Path(__file__).parent / "packaging" / "ccfrontstage.ico"
+    shortcut = str(root / "CC Frontstage.lnk") if isolated or not frozen else ""
     return str(exe), subprocess.list2cmdline(args), str(icon), app_id, shortcut
+
+
+def refresh_legacy_install():
+    """Refresh visible shell entries for a legacy install updated in place."""
+    if not getattr(sys, "frozen", False) or Path(sys.executable).name != LEGACY_EXE:
+        return
+    import winreg
+
+    exe = Path(sys.executable).resolve()
+    entry = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\InkHarbor"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, entry, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            path = Path(winreg.QueryValueEx(key, "InstallLocation")[0]).resolve()
+            if path != exe.parent:
+                return  # Never register an arbitrary portable or test copy.
+        helper = Path(sys._MEIPASS) / "LegacyShell.exe"
+        # Run before the one-file bundle can close; silent and current-user only.
+        subprocess.run(f'"{helper}" /S /D={exe.parent}', cwd=exe.parent,
+                       timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # The old launcher still works if Windows refuses to rewrite a shortcut.
 
 
 def activate_existing(info, command):
@@ -68,7 +92,7 @@ class Desktop:
         bundle = Path(
             getattr(sys, "_MEIPASS", Path(__file__).resolve().parent / ".native")
         )
-        self.lib = ctypes.WinDLL(str(bundle / "InkHarborNative.dll"))
+        self.lib = ctypes.WinDLL(str(bundle / "CCFrontstageNative.dll"))
         self.notify_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int)
         self.lib.InkRun.argtypes = [ctypes.c_wchar_p] * 8 + [
             ctypes.c_int,
@@ -147,7 +171,7 @@ class Desktop:
                 on_ready()
             elif code == 3:
                 with self.desk.lock:
-                    if self.desk.active and self.desk.active.state == "running" or getattr(self.desk,"terminal",None) and not self.desk.terminal.released:
+                    if self.desk.has_activity():
                         return 0
                     self.desk.closing = True
                 threading.Thread(target=server.shutdown, daemon=True).start()
