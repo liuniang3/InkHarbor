@@ -5,7 +5,9 @@ import os
 import re
 import stat
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
+from activity import ident, question_receipt
 from attachments import MAX_TURN_BODY
 from metrics import Meter, totals, model_id, number
 
@@ -106,7 +108,7 @@ def visible(content):
 
 
 def records(path, folder):
-    """Return the latest main branch only. Never persist raw JSON, attachments, tool I/O or hidden thought."""
+    """Return the latest main branch, with only the redacted question receipts from tool I/O."""
     sid = path.stem.lower()
     title = ""
     ledger = {}
@@ -141,7 +143,12 @@ def records(path, folder):
             ):
                 return None
             if typ == "cost-state":
+                # A tool receipt can be the last parent, but the accounting
+                # checkpoint is projected onto its assistant row.
                 ledger_anchor = last
+                parent, row = nodes.get(ledger_anchor, (None, None))
+                if row and row[0] == "question" and parent in nodes:
+                    ledger_anchor = parent
                 models = r.get("modelUsage")
                 windows = {k: v["contextWindow"] for k, v in models.items() if model_id(k) and isinstance(v, dict) and number(v.get("contextWindow"))} if isinstance(models, dict) and len(models) <= 128 else {}
 
@@ -190,16 +197,15 @@ def records(path, folder):
                         chars += len(text)
                         if chars > MAX_VISIBLE:
                             raise ValueError("oversize text")
-                    # Tool-only assistant requests still contribute to the following visible response.
-                    if text or typ == "assistant":
-                        row = (
-                            typ,
-                            text,
-                            uid,
-                            stamp(r.get("timestamp")),
-                            {k: msg[k] for k in ("id", "model", "usage") if k in msg},
-                        )
-                    if text:
+                    # Keep structured AskUserQuestion receipts, not raw tool results.
+                    questions = question_receipt(r.get("toolUseResult")) if typ == "user" else []
+                    if questions and any("answer" in q for q in questions):
+                        row = ("question", "", uid, stamp(r.get("timestamp")), questions)
+                    elif text or typ == "assistant":
+                        # Tool-only assistant requests still contribute to the visible response.
+                        row = (typ, text, uid, stamp(r.get("timestamp")),
+                               {k: msg[k] for k in ("id", "model", "usage") if k in msg})
+                    if text or row and row[0] == "question":
                         last = uid
             nodes[uid] = (parent, row)
             if len(nodes) > 100_000:
@@ -216,14 +222,17 @@ def records(path, folder):
     branch.reverse()
     rows = []
     meter = Meter()
-    answer = []
+    answer, questions = [], []
     turn_start = None
+    last_assistant = None
 
     def flush():
-        if answer:
-            _, _, anchor, when, _ = answer[-1]
+        if answer or questions and last_assistant:
+            _, _, anchor, when, _ = answer[-1] if answer else last_assistant
             meta = meter.snapshot()
             meta["source"] = "native"
+            if questions:
+                meta["questionHistory"] = questions.copy()
             if turn_start and when and 0 < when - turn_start <= 86400000:
                 meta["durationMs"] = when - turn_start  # recorded user -> main assistant wall time
             if meta.get("contextModel"):
@@ -232,6 +241,7 @@ def records(path, folder):
                 (anchor, "assistant", "\n\n".join(r[1] for r in answer), when, meta)
             )
             answer.clear()
+        questions.clear()
 
     for item in branch:
         role, text, uid, when, msg = item
@@ -239,8 +249,12 @@ def records(path, folder):
             flush()
             meter = Meter()
             turn_start = when
+            last_assistant = None
             rows.append((uid, role, text, when, {"source": "native"}))
+        elif role == "question":
+            questions.append({"id": uid, "questions": msg, "questionState": "answered"})
         else:
+            last_assistant = item
             meter.observe({"type": "assistant", "message": msg})
             if text:
                 answer.append(item)
@@ -323,6 +337,89 @@ def transcript_paths(folder, sid):
     if not isinstance(sid, str) or not UUID.fullmatch(sid):
         return []
     return [p for b in buckets(folder) if local_entry(p := b / (sid.lower() + '.jsonl'), stat.S_ISREG)]
+
+
+@lru_cache(maxsize=24)
+def _legacy_question_receipts(path, mark, wanted):
+    result = {}
+    with path.open("rb") as f:
+        while len(result) < len(wanted) and (line := f.readline(LINE_LIMIT + 1)):
+            if len(line) > LINE_LIMIT:
+                while line and not line.endswith(b"\n"):
+                    line = f.readline(LINE_LIMIT)
+                continue
+            if b'"toolUseResult"' not in line or b'"answers"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or (row.get("type"), row.get("sessionId")) != ("user", path.stem):
+                continue
+            message = row.get("message")
+            blocks = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error"):
+                    continue
+                key = "tool:" + ident(block.get("tool_use_id"))
+                if key in wanted and (questions := question_receipt(row.get("toolUseResult"))) and any("answer" in q for q in questions):
+                    result[key] = {"id": key, "questions": questions, "questionState": "answered"}
+    return result
+
+
+def restore_question_receipts(messages, folder, sid):
+    # Older builds kept only the flattened tool result. Recover the structured
+    # native receipt by its tool ID, without parsing its ambiguous display text.
+    pending = [(row, tuple(e["id"] for e in row["meta"]["activity"].get("events", [])
+                           if e.get("label") == "AskUserQuestion" and e.get("status") == "成功" and not e.get("questionState")))
+               for row in messages if row.get("meta", {}).get("activity")]
+    wanted = frozenset(key for _, keys in pending for key in keys)
+    if not wanted:
+        return
+    receipts = {}
+    for path in transcript_paths(folder, sid):
+        try:
+            st = path.stat()
+            receipts.update(_legacy_question_receipts(path, (st.st_size, st.st_mtime_ns), wanted))
+        except OSError:
+            continue
+    for row, keys in pending:
+        items = [receipts[key] for key in keys if key in receipts]
+        if items:
+            m = row["meta"]
+            row["meta"] = {**m, "questionHistory": [*m["activity"].get("questionHistory", []), *items]}
+
+
+def saved_cost(folder, sid):
+    # CLI 2.1.337 restores the last native cost-state even in a fresh --resume
+    # process. This is read before launching it, not from another writer.
+    for path in transcript_paths(folder, sid):
+        try:
+            with path.open("rb") as f:
+                # CLI writes cost-state near the tail on shutdown. No baseline
+                # in this small tail means estimate, not a guessed zero.
+                offset = max(0, path.stat().st_size - LINE_LIMIT)
+                if offset:
+                    f.seek(offset - 1)
+                    if f.read(1) != b"\n":
+                        f.readline()
+                found = None
+                for line in f:
+                    if b'"cost-state"' not in line or not line.endswith(b"\n"):
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(r, dict) and (r.get("type"), r.get("sessionId")) == ("cost-state", sid):
+                        found = r
+                if found:
+                    return totals(None, found.get("totalCostUSD"), found.get("hasUnknownModelCost") is True).get("costUsd")
+        except OSError:
+            continue
+    return None
 
 
 def display_path(path):

@@ -39,12 +39,32 @@ def text_content(content):
                            if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str)), 650)
 
 
+def question_receipt(arguments):
+    """Keep only redacted questions and answers, not raw native tool JSON."""
+    args = obj(arguments)
+    answers = obj(args.get("answers"))
+    rows = []
+    for q in seq(args.get("questions")):
+        q = obj(q)
+        text = q.get("question")
+        if not isinstance(text, str) or not (question := clean(text, 1400)):
+            continue
+        row = {"question": question}
+        if header := clean(q.get("header"), 160):
+            row["header"] = header
+        if answer := clean(answers.get(text), 1900):
+            row["answer"] = answer
+        rows.append(row)
+    return rows
+
+
 class Activity:
     def __init__(self, capture_images=None):
         self.capture_images = capture_images
         self.started = time.monotonic()
         self.started_at = int(time.time() * 1000)
         self.rows = OrderedDict()
+        self.question_history = {}
         self.stream = OrderedDict()
         # Do not tie process lifetime to the bounded UI projection.
         self.tasks = set()
@@ -67,6 +87,8 @@ class Activity:
                 row['parent'] = parent
         row = {**row, **({'status': status} if status else {}), **(detail or {})}
         self.rows[key] = row
+        if row.get('questionState'):
+            self.question_history[key] = {k: row[k] for k in ('id', 'questions', 'questionState')}
         self.current = key
         return key
 
@@ -84,6 +106,10 @@ class Activity:
             elif type(v) in (int, bool):
                 preview[k] = v
         extra = {'input': preview} if preview else {}
+        if name == 'AskUserQuestion' and (questions := question_receipt(args)):
+            # Do not overwrite a receipt if the tool block is replayed.
+            old = self.rows.get('tool:' + tid, {})
+            extra['questions'] = old.get('questions') or questions
         if name == 'TodoWrite' and isinstance(args.get('todos'), list):
             extra['todos'] = [{'text': clean(t.get('content'), 160), 'status': t.get('status')}
                 for t in args['todos'][:15] if isinstance(t, dict)
@@ -139,6 +165,17 @@ class Activity:
                     key = 'tool:' + tid
                     row = self.rows.get(key, {})
                     body = b.get('content')
+                    result = item.get('tool_use_result')
+                    questions = question_receipt(result) if row.get('label') in (None, 'AskUserQuestion') else []
+                    if not any('answer' in q for q in questions):
+                        questions = row.get('questions', [])
+                    if questions:
+                        state = 'answered' if any('answer' in q for q in questions) else 'skipped' if b.get('is_error') else None
+                        if state:
+                            self.add(key, 'tool', 'AskUserQuestion', parent,
+                                     '已回答' if state == 'answered' else '已跳过',
+                                     {'questions': questions, 'questionState': state, 'output': ''})
+                            continue
                     images = self.capture_images(body) if self.capture_images else []
                     self.add(key, row.get('kind', 'tool'), row.get('label', '工具结果'), parent,
                              '失败' if b.get('is_error') else '成功',
@@ -217,4 +254,5 @@ class Activity:
             events.append(row)
         return {'events': events[::-1], 'current': self.current, 'startedAt': self.started_at,
                 'backgroundTasks': len(self.tasks),
-                'elapsedMs': self.finished, 'truncated': self.partial or len(events) < len(self.rows)}
+                'elapsedMs': self.finished, 'truncated': self.partial or len(events) < len(self.rows),
+                **({'questionHistory': list(self.question_history.values())} if self.question_history else {})}

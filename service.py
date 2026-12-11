@@ -5,6 +5,7 @@ from pathlib import Path
 from diagnostics import clean
 from activity import ident
 from collections import deque
+from copy import deepcopy
 from types import SimpleNamespace
 from app_version import VERSION
 from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments, decode_attachments
@@ -31,9 +32,9 @@ from engine import (
     user_turn,
 )
 from native_models import model_catalogue, session_context
-from metrics import model_id
+from metrics import ReplyLedger, historical_reply_costs, model_id
 from image_preview import ImageVault, project_image
-from native_history import confirmed_turn, discover
+from native_history import confirmed_turn, discover, restore_question_receipts, saved_cost
 from native_console import Console, INPUT_STATUS, native_status, attach_target, registration
 from terminal_journal import TerminalJournal
 from quota import Quota
@@ -305,9 +306,9 @@ class Job:
             if item["tool"] == "AskUserQuestion" and decision == "allow":
                 questions = args.get("questions")
                 names = [q.get("question") for q in questions if isinstance(q, dict)] if isinstance(questions, list) else []
-                if not names or not all(isinstance(n, str) for n in names) or not isinstance(answers, dict) or set(answers) != set(names) or not all(isinstance(v, str) and v.strip() for v in answers.values()):
-                    raise Problem("请先填写 CLI 提出的每个问题。")
-                args = {**args, "answers": answers}
+                if not names or not isinstance(answers, dict) or not all(isinstance(n, str) and isinstance(answers.get(n), str) and answers[n].strip() for n in names):
+                    raise Problem("请先回答每个问题。")
+                args = {**args, "answers": {name: answers[name] for name in names}}
             elif answers is not None:
                 raise Problem("此请求不接受附加答复。")
             self.pending.pop(key)
@@ -734,7 +735,10 @@ class Desk:
                 for row in r["messages"]:
                     row.update(updates.get(row["id"], {}))
                 r["messages"] = order_messages(r["messages"])
-            return r
+            historical_reply_costs(r["messages"])
+        if r["nativeReady"]:
+            restore_question_receipts(r["messages"], Path(folder), r["nativeId"])
+        return r
 
     def model_names(self, folder):
         return model_catalogue(self.cmd, folder)
@@ -991,13 +995,14 @@ class Desk:
         initialized = False
         native_foreground = False
         user_id = None
+        costs = ReplyLedger(None if "--resume" in args else 0)
 
         def reply(mid, slash=None, skill=None):
             images = getattr(self, "images", None)
             capture = (lambda blocks: images.blocks(j.chat, blocks)) if images else None
             turn = SimpleNamespace(mid=mid, out=Transcript(j.access, capture), slash=slash, skill=skill,
                 state="running", note="", users=[], outputs=[], changed=True, started=False, selection=j.selection.copy(),
-                tracker=OutputTracker(folder, WIN))
+                tracker=OutputTracker(folder, WIN), reply_meter=None)
             if last_init:
                 turn.out.feed(last_init)
             replies.append(turn)
@@ -1032,6 +1037,8 @@ class Desk:
                 meta["nativeResults"] = total_results
             if goodnative and turn.slash != "context":
                 meta["nativeSession"] = goodnative
+            if turn.reply_meter:
+                meta["replyMeter"] = turn.reply_meter.snapshot()
             return meta
 
         def emit_frame(force=False):
@@ -1160,6 +1167,8 @@ class Desk:
             emit_frame()
             if foreground.tracker.can_write:
                 foreground.tracker.baseline = file_snapshot(folder)
+            if "--resume" in args and "--fork-session" not in args:
+                costs.baseline = saved_cost(folder, native)
             proc = subprocess.Popen(args, cwd=folder, env=cli_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, creationflags=HIDDEN, start_new_session=not WIN)
             tree = ProcessTree(proc)
@@ -1216,10 +1225,15 @@ class Desk:
                         # Some native inputs can be picked up at a tool boundary
                         # rather than after result. Future frames belong to them.
                         foreground.state = "done"
+                        # No result separates the two replies. Estimate that
+                        # interval instead of billing all of it to the next one.
+                        costs.baseline = None
                         if not foreground.out.activity.tasks:
                             foreground.out.activity.finish()
                         foreground.changed = True
                     if foreground.state != "running" and (delivery or followup):
+                        if any(foreground.out.meter.snapshot().get("unsettledUsage", {}).values()):
+                            costs.baseline = None  # A prior reply still has post-result charges.
                         drain_input(None)
                         foreground = open_reply(*(delivery[1:] if delivery else ()), user=delivered if delivery else None)
                     if delivery:
@@ -1258,11 +1272,22 @@ class Desk:
                 if isinstance(child, str) and (owner := ownership.get(child)) is not None and owner is not foreground:
                     owner.out.activity.feed(ev)
                     owner.changed = True
-                    # Current output owns unsettled usage; the original timeline owns activity.
+                    # Keep the session meter's existing routing. The receipt
+                    # stays with the reply that owns this background request.
+                    if typ in ("assistant", "stream_event"):
+                        for turn in (owner, foreground):
+                            if turn.reply_meter is None:
+                                turn.reply_meter = deepcopy(turn.out.meter)
+                        owner.reply_meter.observe(ev)
+                        costs.baseline = None  # A result spanning two replies cannot price either one.
                     foreground.out.meter.observe(ev)
                 else:
                     dest.out.feed(ev)
                     dest.tracker.feed(ev)
+                    if dest.reply_meter:
+                        # Native result usage may span both owners; use its
+                        # clock but the reply's own sampled usage for the receipt.
+                        dest.reply_meter.observe({"type": "result", "duration_ms": ev.get("duration_ms")} if typ == "result" else ev)
                 dest.changed = foreground.changed = True
                 if dest is not foreground and dest.state != "running" and not dest.out.activity.tasks:
                     dest.out.activity.finish()
@@ -1275,8 +1300,14 @@ class Desk:
                     total_results += 1
                     native_foreground = False
                     out = foreground.out
-                    if foreground.slash != "context" and out.init_sid == out.sid == native:
-                        goodnative = native
+                    if out.init_sid == out.sid == native:
+                        out.meter.reply_cost = costs.result(ev)
+                        if foreground.reply_meter:
+                            foreground.reply_meter.reply_cost = out.meter.reply_cost
+                        if foreground.slash != "context":
+                            goodnative = native
+                    else:
+                        costs.baseline = None
                     update_inputs(foreground)
                     settle(foreground)
                     drain_input(PRINT_IDLE_SECONDS if j.replay and not (j.read_only or j.literal_one) else .25)

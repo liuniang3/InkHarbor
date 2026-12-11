@@ -14,6 +14,7 @@ import { parseRef, refParts, refUrlTransform, remarkInternalLinks, RefButton, ur
 import { ImageThumb, markdownImage, MessageImages, OutputPreview } from "../ImagePreview.jsx";
 import { Activity } from "../Activity.jsx";
 import { ReplyUsage } from "../Metrics.jsx";
+import { QuestionHistory } from "../NativeQuestions.jsx";
 import { FileAction, outputAt } from "./FileAction.jsx";
 import { accessName } from "../permissions.js";
 import shell from "./ConversationRoot.module.css";
@@ -163,7 +164,8 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               {!!m.files?.length && <div className="inlinefiles">{m.files.filter(n => !m.meta?.images?.some(image => image.name === n)).map((n, i) => <span key={i}><Paperclip size={12}/>{n}</span>)}</div>}
               {!user && m.state === "running" && <span className="typing"><span />{text ? "正在生成" : "正在等待 CLI 回复"}</span>}
               {!user && <Activity chat={detail.id} value={m.meta?.activity} running={m.state === "running"} awaitingApproval={m.meta?.awaitingApproval} />}
-              {!user && <ReplyUsage value={m.meta} running={m.state === "running"} />}
+              {!user && <QuestionHistory activity={m.meta?.activity} imported={m.meta?.questionHistory}/>}
+              {!user && <ReplyUsage value={m.meta} />}
               {m.note && <div className={cx("notebox", m.state === "error" && "warn")}>{m.note.split("\n").map((line, i) => <div key={i}>{line}</div>)}</div>}
               {!!m.meta?.sendAdditions?.length && <details className="sendReceipt"><summary>发送回执 · 查看附加给 CLI 的内容</summary>
                 {m.meta.sendAdditions.map((entry, i) => <pre key={i}>{entry}</pre>)}

@@ -860,7 +860,8 @@ def test_print_supplement_moves_live_reply_below_its_last_native_input(lab, coun
             expect(receipt).to_contain_text("API ≈$")
             expect(receipt).to_contain_text("tok/s")
             expect(receipt).to_contain_text("缓存命中")
-            expect(replies.first.get_by_role("group", name="此回复用量")).to_contain_text("累计 API $")
+            first_meta = lab.api(chat)["messages"][1]["meta"]
+            expect(replies.first.get_by_role("group", name="此回复用量")).to_contain_text(f"API ${first_meta['replyCostUsd']:g}")
             if count == 2:
                 expect(user_rows.nth(1)).to_contain_text("已合并到下一轮")
             next_gate.set()
@@ -875,7 +876,11 @@ def test_print_supplement_moves_live_reply_below_its_last_native_input(lab, coun
             pg.reload()
             expect(replies.last).to_have_attribute("data-reply-for", last_user_id)
             expect(replies.last).to_contain_text("补充轮已完成。")
-            expect(receipt).to_contain_text("累计 API $")
+            last_meta = original[-1]["meta"]
+            total = last_meta["reportedTotals"]["costUsd"]
+            assert last_meta["replyCostUsd"] == round(total - first_meta["reportedTotals"]["costUsd"], 9)
+            expect(receipt).to_contain_text(f"API ${last_meta['replyCostUsd']:g}")
+            expect(pg.get_by_label("会话用量")).to_contain_text(f"API ${total:g}")
             assert [m["id"] for m in lab.api(chat)["messages"]] == [m["id"] for m in original] and not errors
         finally:
             first_gate.set(); next_gate.set(); br.close()
@@ -924,7 +929,12 @@ def test_terminal_native_queue_keeps_two_user_messages_and_one_group_reply(lab):
             expect(btn(pg, "发送")).to_be_visible(timeout=15000)
             pg.reload()
             expect(replies.last).to_have_attribute("data-reply-for", last)
-            expect(replies.last.get_by_role("group", name="此回复用量")).to_contain_text("累计 API $")
+            last_meta = lab.api(chat)["messages"][-1]["meta"]
+            # Closing publishes a session-wide terminal cost-state, not a
+            # single reply cost. The receipts remain individual estimates.
+            assert last_meta["replyCostUsd"] is None
+            expect(replies.last.get_by_role("group", name="此回复用量")).to_contain_text(f"API ≈${last_meta['replyEstimatedCostUsd']:g}")
+            expect(pg.get_by_label("会话用量")).to_contain_text(f"API ${last_meta['reportedTotals']['costUsd']:g}")
             expect(replies.first.get_by_role("group", name="此回复用量")).to_contain_text("API ≈$")
             assert not errors
         finally:

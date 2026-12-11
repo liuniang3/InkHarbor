@@ -160,11 +160,14 @@ __pycache__/
 !/tests/test_turn_browser.py
 
 !/tests/test_responsive_browser.py
+!/tests/test_reply_questions.py
 
 !/profiles.py
 !/desktop/frame.h
 !/desktop/frame.cpp
 !/ui/window-frame.css
+!/ui/NativeQuestions.jsx
+!/ui/native-questions.css
 !/web/frontstage.png
 !/tests/test_profiles.py
 !/scripts/verify-bridge-upgrade.py

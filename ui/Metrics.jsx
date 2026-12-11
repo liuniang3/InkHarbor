@@ -78,25 +78,23 @@ function ContextRing({ pct }) {
 
 // This receipt follows the reply, whereas the bar below the composer always
 // represents the whole session. The CLI's cost checkpoint is cumulative.
-export function ReplyUsage({ value: m, running }) {
-  if (!m || ![m.input, m.output, m.contextUsed, m.estimatedCostUsd, m.reportedTotals?.costUsd].some(good)) return null;
+export function ReplyUsage({ value }) {
+  const m = value?.replyMeter || value;
+  if (!m || ![m.input, m.output, m.replyCostUsd, m.replyEstimatedCostUsd, m.estimatedCostUsd].some(good)) return null;
   const ms = m.liveMs || m.durationMs;
   const speed = good(m.output) && ms > 0 ? +(1000 * m.output / ms).toFixed(1) : null;
   const input = good(m.input) ? m.input + (m.cacheRead || 0) + (m.cacheWrite || 0) : null;
-  const used = good(m.contextUsed) ? m.contextUsed + (running ? m.contextOutput || 0 : 0) : null;
-  const cap = m.contextWindow;
-  const pct = good(used) && cap > 0 ? 100 * used / cap : null;
-  const reported = m.reportedTotals?.costUsd, pending = m.estimatedCostUsd;
-  const cost = good(reported) ? reported + (good(pending) ? pending : 0) : pending ?? m.replyEstimatedCostUsd;
-  const approximate = !good(reported) || good(pending) || m.reportedCostIncomplete;
+  const reported = m.replyCostUsd;
+  const pending = !m.reportedTotals || good(reported) ? m.estimatedCostUsd : null;
+  const cost = good(reported) ? reported + (good(pending) ? pending : 0) : m.replyEstimatedCostUsd ?? pending;
+  const approximate = !good(reported) || good(pending) || m.estimateIncomplete;
+  const partial = approximate && (good(reported) ? m.estimateIncomplete : m.replyEstimateIncomplete || m.estimateIncomplete);
+  const basis = !good(cost) ? "CLI 没有报告这条回复的可用费用"
+    : approximate ? `${partial ? "按已知用量部分估算" : "按这条回复的用量和模型费率估算"}，不是实扣`
+    : "这条回复的 CLI 费用差额，不是实扣";
   return <div className="replyUsage" role="group" aria-label="此回复用量">
-    <span className="contextBadge" title={`上下文：已用 ${fmt(used)} tokens · 上限 ${cap > 0 ? fmt(cap) + " tokens" : "CLI 未报告"}`}>
-      <ContextRing pct={pct}/>{pct === null ? `${short(used)} ctx` : percent(used, cap)}
-    </span>
     <span>{speed ?? "—"} tok/s</span>
-    <span title={good(reported) ? "原生 CLI 报告的累计 API 费用，不是实扣" : "按这条回复的用量和模型费率估算，不是实扣"}>
-      {good(reported) ? "累计 API" : "API"} {good(cost) ? `${approximate ? "≈" : ""}$${+cost.toFixed(6)}` : "—"}
-    </span>
+    <span title={basis}>API {good(cost) ? `${approximate ? "≈" : ""}$${+cost.toFixed(6)}` : "—"}</span>
     <span>缓存命中 {percent(m.cacheRead, input)}</span>
   </div>;
 }

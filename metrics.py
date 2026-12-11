@@ -65,6 +65,57 @@ def totals(models, cost, unknown=False):
     return out
 
 
+def cost_delta(total, baseline):
+    total, baseline = number(total, money=True), number(baseline, money=True)
+    if total is None or baseline is None or total < baseline - 1e-9:
+        return None
+    return round(max(0, total - baseline), 9)
+
+
+class ReplyLedger:
+    """Result checkpoints include all earlier work in the native cost ledger."""
+
+    def __init__(self, baseline=0):
+        self.baseline = baseline
+
+    def result(self, frame):
+        total = totals(None, frame.get("total_cost_usd"), frame.get("hasUnknownModelCost") is True).get("costUsd")
+        delta = cost_delta(total, self.baseline)
+        self.baseline = total
+        return delta
+
+
+def historical_reply_costs(rows):
+    """Project old receipts without treating a checkpoint as an individual bill."""
+    by_session = {}
+    for row in rows:
+        if row["role"] != "assistant" or not (m := row.get("meta")):
+            continue
+        session = m.get("nativeSession")
+        ledger = m.get("reportedTotals") or {}
+        total = number(ledger.get("costUsd"), money=True)
+        old = m.get("source") not in ("terminal", "native") and "replyCostUsd" not in m
+        if old and total is not None:
+            previous = by_session.get(session)
+            # A first checkpoint is attributable only if the total usage is
+            # demonstrably the same as this one reply (not a resume/fork).
+            if session and session not in by_session and all(k in m and ledger.get(k) == m[k] for k in FIELDS):
+                previous = 0
+            row["meta"] = m = {**m, "replyCostUsd": cost_delta(total, previous)}
+        if session and total is not None:
+            by_session[session] = total
+        elif session and any(m.get(k) for k in FIELDS):
+            # The next cumulative result may include this unpriced reply too.
+            by_session[session] = None
+        if (total is not None and m.get("replyCostUsd") is None and "replyEstimatedCostUsd" not in m
+                and m.get("steps") == 1 and model_id(m.get("contextModel")) and not m.get("reportedCostIncomplete")):
+            # Earlier builds only kept the unsettled estimate after a result.
+            # A single known request can be estimated from its saved counters.
+            if (value := estimate(m["contextModel"], m)) is not None:
+                row["meta"] = {**m, "replyEstimatedCostUsd": round(value, 9)}
+    return rows
+
+
 # USD per million for the standard token tiers reported by the official CLI.
 # Bases verified offline against Claude Code 2.1.337's result with one usage
 # field at a time. An unknown model or special tariff is not priced as an alias.
@@ -118,6 +169,7 @@ class Meter:
         self.latest = None
         self.first = self.last_output = None
         self.final = None
+        self.reply_cost = None
         self.settled = {}
         self.init_model = None
 
@@ -211,13 +263,15 @@ class Meter:
                 out["estimatedCostUsd"] = round(sum(v for v in estimates if v is not None), 9)
             if not all(v is not None for v in estimates):
                 out["estimateIncomplete"] = True
-        if self.settled and self.final is None:
-            # A terminal cost checkpoint settles several replies at once.
-            # Retain their own estimates for individual receipts, but never
-            # add those estimates to the already reported session total.
-            price = [estimate(r["model"], r) for r in rows if any(r.get(k, 0) for k in FIELDS)]
-            if known := [v for v in price if v is not None]:
-                out["replyEstimatedCostUsd"] = round(sum(known), 9)
+        if self.final is not None:
+            # None explicitly means the reported interval is not attributable
+            # (e.g. terminal checkpoint covering several replies).
+            out["replyCostUsd"] = self.reply_cost
+        prices = [estimate(r["model"], r) for r in rows if any(r.get(k, 0) for k in FIELDS)]
+        if known := [v for v in prices if v is not None]:
+            out["replyEstimatedCostUsd"] = round(sum(known), 9)
+        if any(v is None for v in prices):
+            out["replyEstimateIncomplete"] = True
         if res.get("hasUnknownModelCost") is True:
             out["reportedCostIncomplete"] = True
         last = self.requests.get(self.latest, {})

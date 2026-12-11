@@ -1,0 +1,85 @@
+/* Native structured questions: only the answer pane scrolls. */
+.dshShell .questionDialog {
+  --question-selected: color-mix(in srgb, var(--green) 12%, var(--bg));
+  --question-hover: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  --question-pad: clamp(10px, 3.7vw, 23px);
+  width: min(590px, calc(100vw - 22px));
+  max-height: calc(100dvh - 18px);
+  border-radius: 15px;
+  overflow: hidden;
+}
+.questionDialog .dshDialogShell { max-height: calc(100dvh - 20px); max-height: min(720px, calc(100dvh - 20px)); }
+.questionDialog .dshDialogShell .modaltop { padding: 13px var(--question-pad) 8px; align-items: center; gap: 8px; }
+.questionDialog .modaltop > div { min-width: 0; }
+.questionDialog .modaltop .eyebrow { color: var(--green); }
+.questionDialog .modaltop h2 { font-size: clamp(17px, 4vw, 23px); letter-spacing: 0; line-height: 1.3; margin: 3px 0 0; }
+.questionDialog .modaltop .icon { flex: none; }
+.questionDialog .dshDialogShell .modalCard { padding: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.questionDialog .dshDialogHasFeedback .modalFeedback:empty { position: absolute; min-height: 0; margin: 0; }
+.questionForm { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.questionNavigation { min-width: 0; padding: 10px var(--question-pad) 8px; }
+.questionProgress { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+.questionProgress span { min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.questionProgress strong { white-space: nowrap; color: var(--ink); }
+.questionTabs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.questionTabs button {
+  border: 1px solid var(--line); color: var(--ink); background: var(--bg); border-radius: 7px;
+  padding: 4px 7px; display: inline-flex; gap: 5px; align-items: center; font-size: 11px; min-height: 26px; max-width: 100%;
+}
+.questionTabs button > :first-child { flex: none; color: var(--green); min-width: 1em; }
+.questionTabs button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.questionTabs button[aria-selected=true] { background: var(--question-selected); border-color: var(--green); font-weight: 650; }
+.questionScroll { overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 4px max(4px, calc(var(--question-pad) - 10px)) 13px var(--question-pad); }
+.questionHeading { display: flex; align-items: center; gap: 7px; color: var(--muted); }
+.questionTag { display: inline-block; background: color-mix(in srgb, var(--green) 13%, var(--bg)); color: var(--ink); border-radius: 5px; padding: 2px 6px; font-size: 11px; overflow-wrap: anywhere; }
+.questionHeading small { flex: none; }
+.questionSection h3 { margin: 7px 0 12px; font-size: clamp(14px, 3.5vw, 17px); line-height: 1.45; overflow-wrap: anywhere; }
+.questionOptions { display: grid; gap: 6px; }
+.questionOptionRow { min-width: 0; border-radius: 9px; }
+.questionOption {
+  width: 100%; min-width: 0; min-height: 38px; display: grid; align-items: start;
+  grid-template-columns: auto minmax(0, 1fr) auto; gap: 9px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--bg); color: var(--ink);
+  text-align: start; cursor: pointer; scroll-margin-block: 4px;
+}
+.questionTabs button:hover, .questionOption:hover { background: var(--question-hover); }
+.questionOption[aria-pressed=true] { border-color: var(--green); background: var(--question-selected); }
+.questionDialog :is(button, textarea):focus-visible, .questionTerminalHint:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.questionOptionMark {
+  display: grid; place-items: center; width: 17px; height: 17px; margin-top: 1px;
+  border: 1px solid var(--muted); border-radius: 50%; color: var(--bg);
+}
+.questionOption[data-multi=true] .questionOptionMark { border-radius: 4px; }
+.questionOption[aria-pressed=true] .questionOptionMark { background: var(--green); border-color: var(--green); }
+.questionOptionCopy { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.questionOptionCopy strong { font-weight: 630; font-size: 13px; }
+.questionOptionCopy small { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.questionOption kbd { font-size: 11px; padding: 1px 4px; margin-top: 1px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); }
+.questionPreview {
+  margin: 4px 0 0 min(25px, 6vw); padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--panel); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, Consolas, monospace;
+}
+.dshShell dialog .questionOther { width: 100%; min-width: 0; resize: vertical; min-height: 60px; padding: 8px 10px; margin-top: 4px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: var(--bg); font: inherit; }
+.questionFooter { border-top: 1px solid var(--line); padding: 7px var(--question-pad) 9px; display: grid; gap: 6px; }
+.questionKeys { font-size: 11px; color: var(--muted); }
+.questionActions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 5px; }
+.questionActions button { margin: 0; }
+.questionActions .primary { margin-inline-start: auto; }
+.questionActions .primary:disabled { opacity: .6; cursor: default; }
+.questionLater, .questionTerminalHint { color: var(--muted); border: 0; border-radius: 5px; background: transparent; padding: 5px; font: inherit; font-size: 12px; cursor: pointer; }
+.questionLater:hover, .questionTerminalHint:hover { color: var(--ink); text-decoration: underline; }
+.questionTerminalHint { text-align: start; color: var(--green); align-self: flex-start; }
+.questionHistory { display: grid; gap: 7px; margin: 7px 0; max-width: 570px; overflow-wrap: anywhere; }
+.questionHistory section { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
+.questionHistoryTitle { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--ink); font-size: 12px; font-weight: 600; }
+.questionHistoryTitle svg { color: var(--green); flex: none; }
+.questionHistoryTitle small { color: var(--muted); margin-inline-start: auto; }
+.questionHistory dl { display: grid; gap: 4px; margin: 7px 0 0; font-size: 12px; }
+.questionHistory dt { color: var(--muted); }
+.questionHistory dd { margin: 0 0 4px; color: var(--ink); white-space: pre-wrap; }
+.questionHistory dt .questionTag { margin-inline-end: 6px; }
+@media (max-height: 450px), (pointer: coarse) {
+  .questionKeys { display: none; }
+  .questionDialog .dshDialogShell .modaltop { padding-block: 6px; }
+  .questionNavigation, .questionFooter { padding-block: 5px; }
+}

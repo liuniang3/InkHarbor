@@ -50,13 +50,10 @@
 .inkMeter button:hover,.inkMeter button:focus-visible {color:var(--ink);background:var(--dsw-alias-interactive-bg-hover,#edf0ef)}
 .contextBadge svg {width:18px;height:18px;fill:none;stroke-width:2.6}.ringTrack{stroke:#c3c9c7}.ringValue{stroke:var(--green,#397554)} .meterSummary {gap:8px}
 .meterPopover {position:absolute;z-index:24;bottom:calc(100% + 4px);left:0;background:var(--bg,#fff);color:var(--ink);border:1px solid var(--line);box-shadow:0 4px 18px #0002;border-radius:8px;padding:9px 12px;display:grid;gap:4px;width:max-content;max-width:min(100%,360px);overflow-wrap:anywhere;text-align:left;font:12px/1.45 system-ui,sans-serif}.meterPopover small{color:var(--muted)}.meterPopover button{border:1px solid var(--line);border-radius:5px;padding:4px}
-.nativeQuestion {display:grid;gap:4px;margin-bottom:10px}.nativeQuestion input{width:100%}
 
 .composerSendActions{display:flex;align-items:center;gap:6px;flex-shrink:0}.backgroundStatus{font-size:12px;color:var(--muted);margin:3px 4px}.backgroundStatus summary{cursor:pointer}.backgroundStatus>div{display:flex;align-items:center;gap:8px}.backgroundStatus>div span{overflow-wrap:anywhere}
 
 .replyUsage {display:flex;align-items:center;flex-wrap:wrap;gap:2px 9px;color:var(--muted);font:11px/1.35 system-ui,sans-serif;margin:2px 0}
-.replyUsage .contextBadge {padding:0}
-.replyUsage .contextBadge svg {width:14px;height:14px}
 
 /* Images use authenticated blob URLs for local files and ordinary img requests for web URLs. */
 .imageThumb {display:inline-grid;place-items:center;vertical-align:middle;max-width:100%;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);cursor:zoom-in;overflow:hidden;min-width:62px;min-height:48px}

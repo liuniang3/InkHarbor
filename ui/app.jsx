@@ -42,6 +42,7 @@ import { WorkspaceSidebar, sidebarKey, DEFAULT_VIEW } from "./sidebar.jsx";
 import { captureMenu, PopupMenu, sessionMenu, projectMenu, viewMenu } from "./dsh/SessionMenu.jsx";
 import { ComposerTools } from "./ComposerTools.jsx";
 import { Metrics } from './Metrics.jsx';
+import { NativeQuestions } from "./NativeQuestions.jsx";
 import { QuotaCard } from './QuotaCard.jsx';
 import { NativeTerminal } from './NativeTerminal.jsx';
 import { SessionTabs, Transcript, SessionDetails } from "./dsh/Conversation.jsx";
@@ -62,6 +63,7 @@ import "./dsh/adapter.css";
 import "./desktop-sidebar.css";
 import "./responsive.css";
 import "./window-frame.css";
+import "./native-questions.css";
 const readSession = (key, fallback) => {
   try { return JSON.parse(sessionStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 };
@@ -201,28 +203,19 @@ function modelLabels(rows, saved) {
   return Object.fromEntries(Object.entries(saved && !Object.hasOwn(rows, saved) ? {...rows, [saved]: null} : rows).map(([key, id]) =>
     [key, key === "default" ? `跟随 CLI · ${id || "型号未报告"}` : id || `${key}（型号未报告）`]));
 }
-function NativeQuestions({input, respond, busy}) {
-  const [answers,set] = useState({});
-  const qs = JSON.parse(input).questions || [];
-  return <form onSubmit={e=>{e.preventDefault();respond("allow", answers);}}>
-    {qs.map((q,i)=><label className="nativeQuestion" key={i}><strong>{q.question}</strong>
-      <small>{q.options?.map(o=>o.label).join(" / ")}</small>
-      <input required value={answers[q.question] || ""} onChange={e=>set({...answers,[q.question]:e.target.value})}/></label>)}
-    <div className="modalActions"><button type="button" disabled={busy} onClick={()=>respond("deny")}>拒绝</button><button disabled={busy || !qs.length}>提交回答</button></div>
-  </form>;
-}
 function Mark({ small = false }) {
   return (
     <img className={"mark " + (small ? "small" : "")} src="/mark.svg" alt="" draggable={false} />
   );
 }
 const ModalFeedback = createContext("");
-function Modal({ title, eyebrow, close, children, reserveFeedback = false }) {
+function Modal({ title, eyebrow, close, children, className, reserveFeedback = false }) {
   const r = useRef(null);
   const feedback = useContext(ModalFeedback);
   useEffect(() => {
     const d = r.current;
     d.showModal();
+    d.querySelector("[data-question-autofocus]")?.focus();
     return () => {
       if (d.open) d.close();
     };
@@ -230,6 +223,7 @@ function Modal({ title, eyebrow, close, children, reserveFeedback = false }) {
   return (
     <dialog
       ref={r}
+      className={className}
       aria-label={title}
       onCancel={(e) => {
         e.preventDefault();
@@ -1762,6 +1756,8 @@ function App() {
             </details>}
             {!!nativeTerminal?.background && <button type="button" className="backgroundStatus quiet" title="在原生终端打开 /tasks，可单独停止任务"
               disabled={posting} onClick={() => !busy.current && sendToTerminal("/tasks")}>后台任务 {nativeTerminal.background} 项运行中 · 管理</button>}
+            {terminalBusy && ["waiting", "waiting_for_input", "blocked", "needs_attention"].includes(nativeTerminal?.status) &&
+              <button type="button" className="questionTerminalHint" onClick={revealTerminal}>Claude Code 等待操作 · 去原生终端处理</button>}
             <div className="composerfoot compactFoot">
               {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${terminalBusy}`}
                 detail={detail} selection={terminalBusy ? null : draft.model} selectedLabel={terminalBusy ? "原生终端" : modelNames[draft.model]}
@@ -2116,13 +2112,16 @@ function App() {
         <p className="desc">首次启用须确认，CC Frontstage 会记住这项确认。新会话默认手动审批；此会话的选项在当前窗口刷新时保留，不会提升 Windows 系统权限。</p>
         <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
       </Modal>}
-      {requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
+      {requestedApproval?.tool === "AskUserQuestion" ? <Modal key={requestedApproval.id} className="questionDialog"
+        title="Claude Code 有问题想确认" eyebrow="CLAUDE CODE · 提问" reserveFeedback close={() => respondApproval("deny")}>
+        <NativeQuestions input={requestedApproval.input} respond={respondApproval} busy={!!approvalBusy}
+          session={titles.get(requestedApproval.chat) || (requestedApproval.chat === cid ? title : "其他会话")}
+          waiting={approvalQueue.length} defer={deferApproval}/>
+      </Modal> : requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
         <p className="desc">会话：{titles.get(requestedApproval.chat) || (requestedApproval.chat === cid ? title : "其他会话")} · 工具：<strong>{requestedApproval.tool}</strong></p>
         <p className="desc">请完整核对以下原生参数。仅允许此次不会修改 Claude Code 的长期授权；关闭弹窗会拒绝此次调用，CC Frontstage 不会替你同意。</p>
-        {requestedApproval.tool === "AskUserQuestion" ? <NativeQuestions key={requestedApproval.id} input={requestedApproval.input} respond={respondApproval} busy={!!approvalBusy}/> : <>
         <pre className="approvalInput" aria-label="工具调用参数">{requestedApproval.input}</pre>
         <div className="modalactions"><button className="quiet" disabled={!!approvalBusy} onClick={() => respondApproval("deny")} autoFocus>拒绝</button><button className="primary" disabled={!!approvalBusy} onClick={() => respondApproval("allow")}>仅允许此次</button></div>
-        </>}
         <div className="approvalQueueFooter">
           <small>{approvalQueue.length > 1 && `另有 ${approvalQueue.length - 1} 项待审批。`}</small>
           <button type="button" className="quiet" onClick={deferApproval} disabled={!!approvalBusy}>稍后处理</button>

@@ -12,6 +12,23 @@ MARKDOWN_STREAM_PREFIX = "## 流式预览\n\n完整行内公式 $x^2$。\n\n$$\n
 MARKDOWN_STREAM_END = "}{2}\n$$\n\n排版完成。"
 MARKDOWN_STREAM_PROMPT = "MARKDOWN_STREAM_QA"
 
+QUESTIONS_PROMPT = "NATIVE_QUESTIONS_QA"
+NATIVE_QUESTIONS = [
+    {"header": "工作方式", "question": "你想采用哪种工作方式？", "multiSelect": False, "options": [
+        {"label": "快速验证", "description": "先完成最小可运行版本，再通过测试逐步完善。", "preview": "draft -> check -> iterate\nfast: true"},
+        {"label": "完整审查", "description": "先通读需求，再逐项验证实现和边界情况。"},
+        {"label": "根据需要", "description": "按具体任务调整工作节奏。"},
+    ]},
+    {"header": "交付内容", "question": "需要保留哪些交付内容？", "multiSelect": True, "options": [
+        {"label": "测试结果", "description": "列明通过的测试和还需要关注的场景。"},
+        {"label": "变更说明", "description": "简要概括用户可见的变化。"},
+    ]},
+    {"header": "展示风格", "question": "你喜欢哪种展示风格？", "multiSelect": False, "options": [
+        {"label": "简洁", "description": "只保留关键结论。"},
+        {"label": "详尽", "description": "补充背景和使用示例。"},
+    ]},
+]
+
 
 class Mock(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -158,6 +175,14 @@ class Mock(BaseHTTPRequestHandler):
             else:
                 project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Bash", "input": {
                     "command": "cp './相对图.png' './生成图 像.png'"}}
+                txt = ""
+        elif QUESTIONS_PROMPT in (prior_input if permission_result else last):
+            if permission_result:
+                self.server.calls[-1]["question_result"] = permission_result
+                txt = "已收到你的选择。" if not permission_result.get("is_error") else "已跳过提问。"
+            else:
+                project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "AskUserQuestion",
+                                "input": {"questions": getattr(self.server, "questions", NATIVE_QUESTIONS)}}
                 txt = ""
         elif "LINK_READ_QA" in last or "LINK_READ_QA" in prior_input:
             if permission_result:

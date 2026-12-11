@@ -113,7 +113,8 @@ class Turn:
     def frame(self, row, child=None):
         msg = row["message"]
         error = row.get("error") or row.get("isApiErrorMessage")
-        event = {"type": row["type"], "message": msg, "parent_tool_use_id": child, "error": error}
+        event = {"type": row["type"], "message": msg, "parent_tool_use_id": child, "error": error,
+                 "tool_use_result": row.get("toolUseResult")}
         self.meter.observe(event)
         self.activity.feed(event)
         if self.tracker:
@@ -389,7 +390,8 @@ class TerminalJournal:
             if typ == "assistant" and isinstance(msg, dict):
                 turn.frame(row, group)
             elif typ == "user" and isinstance(msg, dict):
-                turn.activity.feed({"type": "user", "message": msg, "parent_tool_use_id": group})
+                turn.activity.feed({"type": "user", "message": msg, "parent_tool_use_id": group,
+                                    "tool_use_result": row.get("toolUseResult")})
             else:
                 return
         elif typ in ("user", "assistant") and isinstance(msg, dict):
