@@ -12,26 +12,26 @@ function answerFor(q, choice) {
   return picks.map(i => i === q.options.length ? other : q.options[i].label).join(", ");
 }
 
-export function NativeQuestions({ input, respond, busy, session, waiting, defer }) {
+export function NativeQuestions({ input, respond, busy, session, waiting, defer, draft, saveDraft }) {
   const [qs] = useState(() => questionsFrom(input));
-  const [choices, setChoices] = useState({});
-  const [active, setActive] = useState(0);
-  const [cursor, setCursor] = useState(0);
+  const { choices = {}, active = 0 } = draft || {};
+  const [cursor, setCursor] = useState(() => choices[active]?.picks[0] ?? 0);
   const form = useRef(null), otherInput = useRef(null), scroller = useRef(null), changeFocus = useRef(false), submitButton = useRef(null);
   const base = useId();
   const q = qs[active];
   const selection = choices[active] || { picks: [], other: "" };
   const options = q ? [...q.options, { label: "其他…" }] : [];
   const other = q?.options.length;
+  const setChoices = values => saveDraft({ active, choices: values });
   const focusChoice = i => form.current?.querySelector(`[data-choice="${i}"]`)?.focus();
   const replies = values => qs.map((question, i) => answerFor(question, values[i]));
   const answered = replies(choices).filter(Boolean).length;
-  function go(i) {
+  function go(i, values = choices) {
     if (i < 0 || i >= qs.length) return;
     if (active === i) { focusChoice(cursor); return; }
     changeFocus.current = true;
-    setCursor(choices[i]?.picks[0] ?? 0);
-    setActive(i);
+    setCursor(values[i]?.picks[0] ?? 0);
+    saveDraft({ active: i, choices: values });
   }
   useLayoutEffect(() => {
     if (!changeFocus.current) return;
@@ -59,7 +59,7 @@ export function NativeQuestions({ input, respond, busy, session, waiting, defer 
     if (!answers[active]) return;
     const next = answers.findIndex((value, i) => !value && i > active);
     const open = next >= 0 ? next : answers.findIndex(value => !value);
-    if (open >= 0) go(open); else submit(values);
+    if (open >= 0) go(open, values); else submit(values);
   }
   function onChoiceKey(e, i) {
     if (e.isComposing || e.nativeEvent.isComposing || e.keyCode === 229 || e.altKey || e.metaKey || e.ctrlKey) return;
@@ -109,7 +109,7 @@ export function NativeQuestions({ input, respond, busy, session, waiting, defer 
             const picked = selection.picks.includes(i);
             return <div className="questionOptionRow" key={i}>
               <button type="button" className="questionOption" aria-pressed={picked} aria-label={option.label} aria-describedby={option.description ? `${base}-desc${i}` : undefined} data-choice={i}
-                data-question-autofocus={i === 0 ? "" : undefined} data-multi={!!q.multiSelect} tabIndex={cursor === i ? 0 : -1}
+                data-question-autofocus={i === cursor ? "" : undefined} data-multi={!!q.multiSelect} tabIndex={cursor === i ? 0 : -1}
                 aria-expanded={i === other ? picked : undefined} aria-controls={i === other && picked ? `${base}-other` : undefined}
                 onFocus={() => setCursor(i)} onClick={() => choose(i)} onKeyDown={e => onChoiceKey(e, i)} disabled={busy}>
                 <span className="questionOptionMark" aria-hidden="true">{picked && <Check size={13}/>}</span>
@@ -133,7 +133,7 @@ export function NativeQuestions({ input, respond, busy, session, waiting, defer 
     <div className="questionFooter">
       <small className="questionKeys">方向键移动 · 数字键选择 · Tab 切题 · Enter 确认</small>
       <div className="questionActions">
-        <button type="button" className="quiet" onClick={() => respond("deny")} disabled={busy}>跳过</button>
+        <button type="button" className="quiet questionSkip" onClick={() => respond("deny")} disabled={busy}>跳过</button>
         <button type="button" className="questionLater" onClick={defer} disabled={busy} title={waiting > 1 ? `另有 ${waiting - 1} 项待处理` : undefined}>稍后处理</button>
         <button type="submit" className="primary" ref={submitButton} disabled={busy || !qs.length || answered !== qs.length}>{busy ? "提交中…" : "提交回答"}</button>
       </div>

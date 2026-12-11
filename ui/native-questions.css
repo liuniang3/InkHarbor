@@ -64,6 +64,11 @@
 .questionKeys { font-size: 11px; color: var(--muted); }
 .questionActions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 5px; }
 .questionActions button { margin: 0; }
+body[data-ds-dark-theme] .questionActions .questionSkip {
+  color: var(--ink); background: var(--dsw-alias-bg-layer-2); box-shadow: inset 0 0 0 1px var(--line);
+}
+body[data-ds-dark-theme] .questionActions .questionSkip:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-3); }
+body[data-ds-dark-theme] .questionActions .primary { color: var(--bg); }
 .questionActions .primary { margin-inline-start: auto; }
 .questionActions .primary:disabled { opacity: .6; cursor: default; }
 .questionLater, .questionTerminalHint { color: var(--muted); border: 0; border-radius: 5px; background: transparent; padding: 5px; font: inherit; font-size: 12px; cursor: pointer; }

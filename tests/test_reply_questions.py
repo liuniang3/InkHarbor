@@ -153,8 +153,17 @@ def test_native_question_dialog_wire_history_and_layout(lab):
             pg.keyboard.press("2")
             expect(btn(dlg, "完整审查")).to_have_attribute("aria-pressed", "true")
             expect(btn(dlg, "快速验证")).to_have_attribute("aria-pressed", "false")
+            skip = btn(dlg, "跳过")
             for color in ("light", "dark"):
                 pg.emulate_media(color_scheme=color)
+                if color == "dark":
+                    expect(skip).to_have_css("background-color", "rgb(44, 44, 46)")
+                    expect(skip).to_have_css("color", dlg.evaluate("el => getComputedStyle(el).color"))
+                    skip.hover()
+                    expect(skip).to_have_css("background-color", "rgb(53, 54, 56)")
+                    pg.mouse.move(1, 1)
+                else:
+                    expect(skip).to_have_css("background-color", "rgb(237, 241, 233)")
                 for width, height, screen in [(1366, 840, "宽"), (412, 530, "窄")]:
                     pg.set_viewport_size({"width": width, "height": height})
                     assert_fitted(pg, dlg, submit)
@@ -183,6 +192,12 @@ def test_native_question_dialog_wire_history_and_layout(lab):
             expect(submit).to_be_disabled()
             custom.fill("自定义风格：只保留可操作建议")
             expect(submit).to_be_enabled()
+            expect(dlg.get_by_text("已答 3 / 3")).to_be_visible()
+            btn(dlg, "稍后处理").click()
+            expect(dlg).to_have_count(0)
+            pg.set_viewport_size({"width": 1366, "height": 840})
+            btn(pg, "待审批 1").click()
+            expect(custom).to_have_value("自定义风格：只保留可操作建议")
             expect(dlg.get_by_text("已答 3 / 3")).to_be_visible()
             custom.press("Enter")
             expect(dlg).to_have_count(0)
@@ -217,24 +232,60 @@ def test_native_question_dialog_wire_history_and_layout(lab):
             br.close()
 
 
-def test_native_question_escape_denies_and_empty_answers_do_not_consume_tool(lab):
-    cid = new(lab, "跳过问题")
+def test_native_question_dismissal_keeps_draft_and_only_skip_denies(lab):
+    cid = new(lab, "稍后回答问题")
     with sync_playwright() as pw:
         br = browser(pw)
         pg, errors = window(br, lab)
         try:
-            btn(pg, "跳过问题").click()
+            btn(pg, "稍后回答问题").click()
             rid = lab.turn(cid, QUESTIONS_PROMPT)
-            approval = await_approval(lab,rid)
+            approval = await_approval(lab, rid)
             endpoint = f"runs/{rid}/approval/{approval['id']}"
-            reject(400, lambda: lab.api(endpoint,"POST",{"decision":"allow","answers":{NATIVE_QUESTIONS[0]["question"]:" "}}))
+            reject(400, lambda: lab.api(endpoint, "POST", {"decision":"allow","answers":{NATIVE_QUESTIONS[0]["question"]:" "}}))
+            requests = []
+            pg.on("request", lambda req: requests.append(req.post_data_json["decision"])
+                  if req.method == "POST" and req.url.endswith(endpoint) else None)
             dlg = pg.get_by_role("dialog", name="Claude Code 有问题想确认")
-            expect(btn(dlg,"跳过")).to_be_visible(timeout=15000)
-            pg.keyboard.press("Escape")
-            expect(dlg).to_have_count(0)
+            expect(btn(dlg, "跳过")).to_be_visible(timeout=15000)
+            btn(dlg, "完整审查").click()
+            dlg.get_by_role("tab", name=re.compile("第 2 题")).click()
+            btn(dlg, "测试结果").click()
+            btn(dlg, "其他…").click()
+            custom = dlg.get_by_role("textbox", name="自定义答案")
+            custom.fill("稍后补充的内容")
+
+            # Chromium retargets a click outside a modal to the dialog itself.
+            assert dlg.bounding_box()["x"] > 10
+            pg.mouse.click(8, 8)
+            expect(dlg).to_be_visible()
+            expect(custom).to_have_value("稍后补充的内容")
+            expect(dlg.get_by_text("已答 2 / 3")).to_be_visible()
+            assert not requests
+
+            def reopen():
+                expect(dlg).to_have_count(0)
+                assert await_approval(lab, rid)["id"] == approval["id"]
+                assert not requests
+                btn(pg, "待审批 1").click()
+                expect(dlg.get_by_role("tab", name=re.compile("第 2 题"))).to_have_attribute("aria-selected", "true")
+                expect(btn(dlg, "测试结果")).to_have_attribute("aria-pressed", "true")
+                expect(btn(dlg, "其他…")).to_have_attribute("aria-pressed", "true")
+                expect(custom).to_have_value("稍后补充的内容")
+                expect(dlg.get_by_text("已答 2 / 3")).to_be_visible()
+
+            custom.press("Escape")
+            reopen()
+            btn(dlg, "关闭弹窗").click()
+            reopen()
+            dlg.get_by_role("tab", name=re.compile("第 1 题")).click()
+            expect(btn(dlg, "完整审查")).to_have_attribute("aria-pressed", "true")
+            btn(dlg, "跳过").click()
             assert lab.finish(rid)[0]["text"] == "已跳过提问。"
+            expect(dlg).to_have_count(0)
+            assert requests == ["deny"]
             assert lab.mock.calls[-1]["question_result"].get("is_error") is True
-            expect(pg.get_by_role("group",name="Claude Code 提问记录")).to_contain_text("未作答")
+            expect(pg.get_by_role("group", name="Claude Code 提问记录")).to_contain_text("未作答")
             assert not errors
         finally:
             br.close()

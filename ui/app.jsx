@@ -209,7 +209,7 @@ function Mark({ small = false }) {
   );
 }
 const ModalFeedback = createContext("");
-function Modal({ title, eyebrow, close, children, className, reserveFeedback = false }) {
+function Modal({ title, eyebrow, close, children, className, reserveFeedback = false, closeOnBackdrop = true }) {
   const r = useRef(null);
   const feedback = useContext(ModalFeedback);
   useEffect(() => {
@@ -230,7 +230,7 @@ function Modal({ title, eyebrow, close, children, className, reserveFeedback = f
         close();
       }}
       onClick={(e) => {
-        if (e.target === r.current) close();
+        if (closeOnBackdrop && e.target === r.current) close();
       }}
     >
       <div className={cx("dshDialogShell", reserveFeedback && "dshDialogHasFeedback")}>
@@ -399,6 +399,7 @@ function App() {
     [runIndex, setRunIndex] = useState(null),
     [approvalFocus, setApprovalFocus] = useState(null),
     [deferredApprovals, setDeferredApprovals] = useState(() => new Set()),
+    [questionDrafts, setQuestionDrafts] = useState({}),
     [approvalBusy, setApprovalBusy] = useState(""),
     [query, Q] = useState(""),
     [modal, M] = useState(""),
@@ -477,6 +478,15 @@ function App() {
     .sort((a, b) => a.at - b.at);
   const requestedApproval = !modal && (approvalQueue.find(item => item.id === approvalFocus) ||
     approvalQueue.find(item => item.chat === cid && !deferredApprovals.has(item.id)));
+  const questionId = requestedApproval?.tool === "AskUserQuestion" ? requestedApproval.id : null;
+  useEffect(() => {
+    if (!runIndex) return;
+    const pending = new Set(runIndex.runs.flatMap(run => (run.approvals || []).map(item => item.id)));
+    setQuestionDrafts(old => {
+      const ids = Object.keys(old);
+      return ids.every(id => pending.has(id)) ? old : Object.fromEntries(ids.filter(id => pending.has(id)).map(id => [id, old[id]]));
+    });
+  }, [runIndex]);
   const sessionView = panelState[cid]?.view || "chat";
   const detailsMode = panelState[cid]?.details || "";
   const detailsTab = panelState[cid]?.detailsTab || "details";
@@ -2112,10 +2122,11 @@ function App() {
         <p className="desc">首次启用须确认，CC Frontstage 会记住这项确认。新会话默认手动审批；此会话的选项在当前窗口刷新时保留，不会提升 Windows 系统权限。</p>
         <div className="modalactions"><button className="quiet" onClick={() => { setFullRequest(null); M(""); }}>取消</button><button className="destructive" onClick={confirmAccess}>确认完全访问</button></div>
       </Modal>}
-      {requestedApproval?.tool === "AskUserQuestion" ? <Modal key={requestedApproval.id} className="questionDialog"
-        title="Claude Code 有问题想确认" eyebrow="CLAUDE CODE · 提问" reserveFeedback close={() => respondApproval("deny")}>
+      {questionId ? <Modal key={questionId} className="questionDialog" closeOnBackdrop={false}
+        title="Claude Code 有问题想确认" eyebrow="CLAUDE CODE · 提问" reserveFeedback close={deferApproval}>
         <NativeQuestions input={requestedApproval.input} respond={respondApproval} busy={!!approvalBusy}
           session={titles.get(requestedApproval.chat) || (requestedApproval.chat === cid ? title : "其他会话")}
+          draft={questionDrafts[questionId]} saveDraft={draft => setQuestionDrafts(old => ({ ...old, [questionId]: draft }))}
           waiting={approvalQueue.length} defer={deferApproval}/>
       </Modal> : requestedApproval && <Modal key={requestedApproval.id} title="Claude Code 请求工具权限" eyebrow="PERMISSION REQUEST" reserveFeedback close={() => respondApproval("deny")}>
         <p className="desc">会话：{titles.get(requestedApproval.chat) || (requestedApproval.chat === cid ? title : "其他会话")} · 工具：<strong>{requestedApproval.tool}</strong></p>
