@@ -64,7 +64,8 @@ def main():
     shutil.copyfile(old,alias); (prior/'Uninstall.exe').write_bytes(b'legacy remover fixture; never executed')
     nsis=args.make_nsis.resolve(strict=True)
     reg_options=(f'/DSCOPE={uninstall}',f'/DRUN_KEY={runkey}',f'/DTEST_LINK_ROOT={shell}')
-    common=('/INPUTCHARSET','UTF8','/V2',f'/DVERSION={VERSION}',f'/DICON={ROOT / "packaging/ccfrontstage.ico"}',*reg_options)
+    icon=ROOT/'packaging/ccfrontstage.ico'; icon_name='ccfrontstage-'+sha_file(icon)[:16]+'.ico'
+    common=(f'/DICON_NAME={icon_name}','/INPUTCHARSET','UTF8','/V2',f'/DVERSION={VERSION}',f'/DICON={ROOT / "packaging/ccfrontstage.ico"}',*reg_options)
     bridge=q/'bridge-fixture.exe'; fixture=q/'setup-fixture.exe'
     run(nsis,*common,f'/DOUTPUT={bridge}','/DLEGACY_BRIDGE',ROOT/'packaging/windows.nsi')
     run(nsis,*common,f'/DOUTPUT={fixture}',f'/DPAYLOAD={src}',ROOT/'packaging/windows.nsi')
@@ -72,7 +73,11 @@ def main():
     def shortcuts(path,name):
         for folder in shellpaths:
             link=folder/name
-            assert link.is_file() and Path(ws.CreateShortcut(str(link)).TargetPath)==path
+            assert link.is_file()
+            item=ws.CreateShortcut(str(link))
+            raw, index=item.IconLocation.rsplit(',',1)
+            assert Path(item.TargetPath)==path and Path(raw.strip('"'))==path.parent/icon_name and int(index)==0
+            assert (path.parent/icon_name).read_bytes()==icon.read_bytes()
     def nsis_install(program, dest):
         subprocess.run(f'"{program}" /S /D={dest}',cwd=q,check=True,timeout=60)
     try:

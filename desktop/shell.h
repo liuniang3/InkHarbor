@@ -6,7 +6,8 @@ namespace ink {
 enum Action : int { Open = 1, New, Project, Search, Settings, Updates, Quit, End, ToTray, ToExit };
 enum Event : int { Window = 1, Ready, TryExit };
 struct ShellSpec {
-    std::wstring exe, args, icon, id, shortcut;
+    std::wstring exe, args, icon, id, shortcut, displayResource;
+    bool newIcon;
 };
 struct ShellStatus {
     bool shortcut = false, tasks = false;

@@ -9,11 +9,36 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from tempfile import NamedTemporaryFile
 
 from engine import Problem
 from app_version import LEGACY_EXE
 
 ACTIONS = {"open": 1, "new": 2, "project": 3, "search": 4, "settings": 5, "updates": 6}
+
+
+def shell_icon(source, folders):
+    """Explorer caches icons by path. Publish complete, content-addressed bytes once."""
+    data = source.read_bytes()
+    name = "ccfrontstage-" + hashlib.sha256(data).hexdigest()[:16] + ".ico"
+    for folder in folders:
+        target = folder / name
+        temp = None
+        try:
+            if target.is_file() and target.read_bytes() == data:
+                return target, False
+            folder.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=folder, prefix=".ccfrontstage-icon-", delete=False) as f:
+                temp = Path(f.name)
+                f.write(data)
+            temp.replace(target)
+            return target, True
+        except OSError:
+            continue  # A read-only portable directory can use its writable profile.
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+    return None, False
 
 
 def launch_spec(root, default, *, frozen=None, executable=None):
@@ -32,9 +57,14 @@ def launch_spec(root, default, *, frozen=None, executable=None):
             "." + hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:16]
         )
         args.extend(["--data-dir", str(root)])
-    icon = exe if frozen else Path(__file__).parent / "packaging" / "ccfrontstage.ico"
+    bundle = Path(__file__).resolve().parent
+    source = bundle / "packaging" / "ccfrontstage.ico"
+    folders = ([exe.parent] if frozen else []) + [root / "shell-icons"]
+    icon, changed = shell_icon(source, folders)
     shortcut = str(root / "CC Frontstage.lnk") if isolated or not frozen else ""
-    return str(exe), subprocess.list2cmdline(args), str(icon), app_id, shortcut
+    # Unlike the one-file unpack directory, the display-name resource must survive exit.
+    display = exe if frozen else bundle / ".native" / "CCFrontstageNative.dll"
+    return str(exe), subprocess.list2cmdline(args), str(icon or (exe if frozen else source)), app_id, shortcut, str(display), changed
 
 
 def refresh_legacy_install():
@@ -94,7 +124,7 @@ class Desktop:
         )
         self.lib = ctypes.WinDLL(str(bundle / "CCFrontstageNative.dll"))
         self.notify_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int)
-        self.lib.InkRun.argtypes = [ctypes.c_wchar_p] * 8 + [
+        self.lib.InkRun.argtypes = [ctypes.c_wchar_p] * 9 + [ctypes.c_int,
             ctypes.c_int,
             self.notify_type,
         ]

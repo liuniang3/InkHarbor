@@ -531,3 +531,74 @@ def test_custom_caption_preserves_window_semantics(desktop):
     assert desktop.second("open") == 0
     until(lambda: g.IsWindowVisible(w))
     assert not desktop.mock.calls
+
+
+def test_hashed_shell_icon_changes_only_with_contents(tmp_path):
+    import hashlib
+    from desktop_host import shell_icon
+
+    source = tmp_path / "source.ico"
+    source.write_bytes(b"first synthetic image")
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_bytes(b"keep me")
+    folders = [blocked, tmp_path / "profile-icons"]
+    first, changed = shell_icon(source, folders)
+    assert changed and first.name == "ccfrontstage-" + hashlib.sha256(source.read_bytes()).hexdigest()[:16] + ".ico"
+    assert first.read_bytes() == source.read_bytes()
+    before = first.stat().st_mtime_ns
+    assert shell_icon(source, folders) == (first, False) and first.stat().st_mtime_ns == before
+    source.write_bytes(b"second synthetic image")
+    second, changed = shell_icon(source, folders)
+    assert changed and second != first and first.read_bytes() == b"first synthetic image"
+    assert blocked.read_bytes() == b"keep me" and second.read_bytes() == source.read_bytes()
+
+
+def test_taskbar_shell_repairs_only_icon_and_is_idempotent(desktop):
+    import hashlib
+    import pythoncom
+    from win32com.shell import shell
+    from win32com.propsys import propsys, pscon
+
+    lab = desktop
+    primary = lab.data / "CC Frontstage.lnk"
+    ico = ROOT / "packaging" / "ccfrontstage.ico"
+    name = "ccfrontstage-" + hashlib.sha256(ico.read_bytes()).hexdigest()[:16] + ".ico"
+    def ready():
+        until(lambda: lab.api("desktop/preferences")["ready"])
+        return propsys.SHGetPropertyStoreForWindow(lab.window(), propsys.IID_IPropertyStore)
+    def link(path=None):
+        item = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        if path: item.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+        return item
+    def snapshot(path):
+        l = link(path)
+        return (l.GetPath(0)[0], l.GetArguments(), l.GetDescription(), l.GetWorkingDirectory(),
+                l.GetHotkey(), l.GetShowCmd(), l.QueryInterface(propsys.IID_IPropertyStore).GetValue(pscon.PKEY_AppUserModel_ID).GetValue())
+    window = ready()
+    exe, args = snapshot(primary)[:2]
+    wanted = (Path(exe).parent if lab.exe else lab.data / "shell-icons") / name
+    assert wanted.read_bytes() == ico.read_bytes()
+    assert window.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue() == str(wanted) + ",0"
+    del window
+    lab.halt()
+    root = lab.data / "Shell"
+    mine = [primary, root / "Desktop" / "renamed.lnk", root / "Programs" / "Sub" / "custom.lnk", root / "User Pinned" / "TaskBar" / "pin.lnk"]
+    other = mine[-1].with_name("unrelated.lnk")
+    for path in [*mine, other]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        l = link()
+        l.SetPath(exe if path != other else str(Path(os.environ['WINDIR']) / 'notepad.exe'))
+        l.SetArguments(args + ' --action settings'); l.SetWorkingDirectory(str(lab.root)); l.SetDescription('User description '+path.stem)
+        l.SetHotkey(0x0231); l.SetShowCmd(3); l.SetIconLocation(exe, 0)
+        store = l.QueryInterface(propsys.IID_IPropertyStore)
+        store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType('Test.Shortcut.'+path.stem)); store.Commit()
+        l.QueryInterface(pythoncom.IID_IPersistFile).Save(str(path), True)
+    before = {p: snapshot(p) for p in mine}; unrelated = other.read_bytes(), other.stat().st_mtime_ns
+    lab.start(); window = ready()
+    assert window.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue() == str(wanted) + ",0"
+    del window
+    assert all(snapshot(p)==before[p] and link(p).GetIconLocation()==(str(wanted),0) for p in mine)
+    assert (other.read_bytes(),other.stat().st_mtime_ns) == unrelated
+    stamp = {p:(p.read_bytes(),p.stat().st_mtime_ns) for p in [*mine, wanted]}
+    lab.halt(); lab.start(); ready()
+    assert {p:(p.read_bytes(),p.stat().st_mtime_ns) for p in stamp} == stamp

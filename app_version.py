@@ -1,6 +1,6 @@
 """Published identities. The original public signing pin is shared across both feeds."""
 
-VERSION = "1.11.1"
+VERSION = "1.11.2"
 PRODUCT = "CCFrontstage"
 DISPLAY_NAME = "CC Frontstage"
 REPOSITORY = "liuniang3/cc-frontstage"

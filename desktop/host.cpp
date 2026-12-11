@@ -620,11 +620,11 @@ extern "C" __declspec(dllexport) BOOL WINAPI InkAction(int id) {
     return w && PostMessageW(w, actionMsg, id, 0);
 }
 extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, PCWSTR profile, PCWSTR exe,
-                                                   PCWSTR args, PCWSTR icon, PCWSTR id, PCWSTR shortcut,
+                                                   PCWSTR args, PCWSTR icon, PCWSTR id, PCWSTR shortcut, PCWSTR displayResource, int newIcon,
                                                    int closeToTray, Notify notify) {
     if (FAILED(OleInitialize(nullptr)))
         return 1;
-    h.spec = {exe, args, icon, id, shortcut};
+    h.spec = {exe, args, icon, id, shortcut, displayResource, newIcon != 0};
     h.notify = notify;
     h.origin = origin;
     h.profile = profile;

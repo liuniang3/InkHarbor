@@ -143,13 +143,20 @@ def asset_audit(d):
     seven = shutil.which("7z") or str(Path(os.getenv("ProgramFiles", "")) / "7-Zip/7z.exe")
     names = subprocess.check_output([seven, "l", "-slt", "-ba", "-sccUTF-8", str(installer)]).decode("utf-8")
     packed = {line[7:].replace("\\", "/") for line in names.splitlines() if line.startswith("Path = ")}
-    if packed != {"$PLUGINSDIR/modern-wizard.bmp", "$PLUGINSDIR/nsDialogs.dll", "$PLUGINSDIR/System.dll", "CCFrontstage-install.tmp", "Uninstall.exe"}:
+    icon = root / 'packaging/ccfrontstage.ico'
+    icon_name = 'ccfrontstage-' + sha_file(icon)[:16] + '.ico'
+    ico_entry = next((n for n in car.toc if n.replace("\\", "/") == "packaging/ccfrontstage.ico"), None)
+    if not ico_entry or car.extract(ico_entry) != icon.read_bytes():
+        fail("Bundled taskbar icon differs from source.")
+    if packed != {icon_name, "$PLUGINSDIR/modern-wizard.bmp", "$PLUGINSDIR/nsDialogs.dll", "$PLUGINSDIR/System.dll", "CCFrontstage-install.tmp", "Uninstall.exe"}:
         fail("Unexpected NSIS installer contents.")
     scan("setup", installer.read_bytes())
     for n in sorted(packed):
         body = subprocess.check_output([seven, "x", "-so", str(installer), n])
         if not body or n == "CCFrontstage-install.tmp" and hashlib.sha256(body).hexdigest() != m["sha256"]:
             fail("Installer payload is not the signed application.")
+        if n == icon_name and body != icon.read_bytes():
+            fail("Installer taskbar icon differs from source.")
         scan("setup:" + n, body)
     with zipfile.ZipFile(d / f"{PRODUCT}-{VERSION}-Windows.zip") as kit:
         expected = {

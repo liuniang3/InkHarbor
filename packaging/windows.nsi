@@ -116,12 +116,13 @@ FunctionEnd
 
 Function Register
   ClearErrors
+  File /oname=${ICON_NAME} "${ICON}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortCut "$linksDesktop\${LINK}" "$INSTDIR\$app" "" "$INSTDIR\$app" 0
-  CreateShortCut "$linksMenu\${LINK}" "$INSTDIR\$app" "" "$INSTDIR\$app" 0
+  CreateShortCut "$linksDesktop\${LINK}" "$INSTDIR\$app" "" "$INSTDIR\${ICON_NAME}" 0
+  CreateShortCut "$linksMenu\${LINK}" "$INSTDIR\$app" "" "$INSTDIR\${ICON_NAME}" 0
   WriteRegStr HKCU "${ENTRY}" "DisplayName" "CC Frontstage"
   WriteRegStr HKCU "${ENTRY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${ENTRY}" "DisplayIcon" "$INSTDIR\$app,0"
+  WriteRegStr HKCU "${ENTRY}" "DisplayIcon" "$INSTDIR\${ICON_NAME},0"
   WriteRegStr HKCU "${ENTRY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${ENTRY}" "ApplicationExe" "$app"
   WriteRegStr HKCU "${ENTRY}" "Publisher" "CC Frontstage contributors"
@@ -168,7 +169,7 @@ Function AdoptLegacyShell
   ${If} ${FileExists} "$linksStartup\${OLD_LINK}"
   ${OrIf} ${FileExists} "$linksStartup\${LINK}"
     ClearErrors
-    CreateShortCut "$linksStartup\${LINK}" "$INSTDIR\$app" "" "$INSTDIR\$app" 0
+    CreateShortCut "$linksStartup\${LINK}" "$INSTDIR\$app" "" "$INSTDIR\${ICON_NAME}" 0
     ${IfNot} ${Errors}
       Delete "$linksStartup\${OLD_LINK}"
     ${EndIf}
@@ -276,6 +277,7 @@ Section "Uninstall"
       DeleteRegKey HKCU "${ENTRY}"
     ${EndIf}
   ${EndIf}
+  Delete "$INSTDIR\${ICON_NAME}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

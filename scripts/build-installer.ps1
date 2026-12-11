@@ -18,6 +18,7 @@ if ($LegacyBridge) {
   $payload=(Get-Item -LiteralPath (Join-Path $dir 'CCFrontstage.exe')).FullName
   $mode=@("/DPAYLOAD=$payload")
 }
-& $compiler /INPUTCHARSET UTF8 /V2 "/DVERSION=$version" "/DOUTPUT=$out" "/DICON=$root\packaging\ccfrontstage.ico" @mode "$root\packaging\windows.nsi"
+$iconHash=(Get-FileHash -LiteralPath (Join-Path $root 'packaging/ccfrontstage.ico')).Hash.Substring(0,16).ToLowerInvariant()
+& $compiler /INPUTCHARSET UTF8 /V2 "/DICON_NAME=ccfrontstage-$iconHash.ico" "/DVERSION=$version" "/DOUTPUT=$out" "/DICON=$root\packaging\ccfrontstage.ico" @mode "$root\packaging\windows.nsi"
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out)) {throw 'Installer build failed'}
 Get-Item -LiteralPath $out | Select-Object Name,Length
